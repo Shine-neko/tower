@@ -113,6 +113,8 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    use extension_sdk::{WorkspaceApplyEditsRequest, WorkspaceApplyEditsResult};
+
     use super::*;
 
     #[derive(Default)]
@@ -126,6 +128,13 @@ mod tests {
             Ok(WorkspaceReadResult::Ok {
                 content: "unexpected-content".to_owned(),
             })
+        }
+
+        fn request_apply_edits(
+            &mut self,
+            _request: WorkspaceApplyEditsRequest,
+        ) -> Result<WorkspaceApplyEditsResult, HostCallError> {
+            panic!("test plugin must not request edits")
         }
     }
 

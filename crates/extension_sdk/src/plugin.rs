@@ -1,13 +1,23 @@
-use extension_protocol::{Event, InitParams, ProtocolError, WorkspaceReadResult};
+use extension_protocol::{
+    Capability, Event, InitParams, ProtocolError, WorkspaceApplyEditsRequest,
+    WorkspaceApplyEditsResult, WorkspaceReadResult,
+};
 use serde_json::Value;
 use thiserror::Error;
 
 pub trait HostContext {
     fn read_file(&mut self, path: &str) -> Result<WorkspaceReadResult, HostCallError>;
+
+    fn request_apply_edits(
+        &mut self,
+        request: WorkspaceApplyEditsRequest,
+    ) -> Result<WorkspaceApplyEditsResult, HostCallError>;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum HostCallError {
+    #[error("host capability denied")]
+    CapabilityDenied { capability: Capability },
     #[error("host call transport failed")]
     Transport,
     #[error("host call failed")]
@@ -83,6 +93,13 @@ mod tests {
 
     impl HostContext for UnusedHost {
         fn read_file(&mut self, _path: &str) -> Result<WorkspaceReadResult, HostCallError> {
+            Err(HostCallError::Rejected)
+        }
+
+        fn request_apply_edits(
+            &mut self,
+            _request: WorkspaceApplyEditsRequest,
+        ) -> Result<WorkspaceApplyEditsResult, HostCallError> {
             Err(HostCallError::Rejected)
         }
     }
