@@ -2,9 +2,14 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
-use extension_protocol::{HostCall, WorkspaceReadResult};
+use extension_protocol::{
+    Capability, HostCall, WorkspaceApplyEditsRequest, WorkspaceApplyEditsResult,
+    WorkspaceReadResult,
+};
 use extension_sidecar_harness::jsonrpc::HarnessError;
-use extension_sidecar_harness::{HostCallIdAllocator, QueuedFrame, host_call};
+use extension_sidecar_harness::{
+    HostCallIdAllocator, QueuedFrame, host_call, read_host_response, write_envelope,
+};
 
 use crate::{HostCallError, HostContext};
 
@@ -54,15 +59,54 @@ where
             },
             &mut self.queued,
         )
-        .map_err(|error| match error {
-            HarnessError::Io(_) => HostCallError::Transport,
-            HarnessError::HostError(_) => HostCallError::Rejected,
-            HarnessError::Parse(_) | HarnessError::MalformedResponse => {
-                HostCallError::MalformedResponse
-            }
-        })?;
+        .map_err(|error| map_host_error(error, Capability::ReadFile))?;
 
         serde_json::from_value(result).map_err(|_| HostCallError::InvalidResult)
+    }
+
+    fn request_apply_edits(
+        &mut self,
+        request: WorkspaceApplyEditsRequest,
+    ) -> Result<WorkspaceApplyEditsResult, HostCallError> {
+        let id = self.ids.next_id();
+        write_envelope(
+            &self.out,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "workspace/applyEdits",
+                "params": request,
+            }),
+        )
+        .map_err(|error| map_host_error(error, Capability::RequestApplyEdits))?;
+        let result = read_host_response(&mut self.lines, id, &mut self.queued)
+            .map_err(|error| map_host_error(error, Capability::RequestApplyEdits))?;
+
+        serde_json::from_value(result).map_err(|_| HostCallError::InvalidResult)
+    }
+}
+
+fn map_host_error(error: HarnessError, capability: Capability) -> HostCallError {
+    match error {
+        HarnessError::Io(_) => HostCallError::Transport,
+        HarnessError::HostError(error)
+            if error.get("message").and_then(serde_json::Value::as_str)
+                == Some(capability_denied_message(&capability)) =>
+        {
+            HostCallError::CapabilityDenied { capability }
+        }
+        HarnessError::HostError(_) => HostCallError::Rejected,
+        HarnessError::Parse(_) | HarnessError::MalformedResponse => {
+            HostCallError::MalformedResponse
+        }
+    }
+}
+
+fn capability_denied_message(capability: &Capability) -> &'static str {
+    match capability {
+        Capability::ReadFile => "capability 'read_file' not declared",
+        Capability::RequestApplyEdits => "capability 'request_apply_edits' not declared",
+        _ => "",
     }
 }
 
@@ -72,7 +116,10 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::vec::IntoIter;
 
-    use extension_protocol::WorkspaceReadResult;
+    use extension_protocol::{
+        Capability, PerFileEditResult, WorkspaceApplyEditsRequest, WorkspaceApplyEditsResult,
+        WorkspaceEditSpan, WorkspaceReadResult,
+    };
     use extension_sidecar_harness::{HostCallIdAllocator, QueuedFrame};
     use serde_json::Value;
 
@@ -248,5 +295,100 @@ mod tests {
         assert_eq!(error, HostCallError::InvalidResult);
         assert_eq!(error.to_string(), "invalid host response");
         assert!(!error.to_string().contains("sentinel"));
+    }
+
+    #[test]
+    fn capability_denial_preserves_the_requested_read_capability() {
+        let (mut context, _) = runtime(
+            81,
+            vec![Ok(
+                r#"{"jsonrpc":"2.0","id":81,"error":{"code":-32603,"message":"capability 'read_file' not declared"}}"#
+                    .to_owned(),
+            )],
+        );
+
+        let error = context.read_file("src/private.rs").unwrap_err();
+
+        assert_eq!(
+            error,
+            HostCallError::CapabilityDenied {
+                capability: Capability::ReadFile,
+            }
+        );
+        assert_eq!(error.to_string(), "host capability denied");
+        assert!(!error.to_string().contains("src/private.rs"));
+    }
+
+    #[test]
+    fn apply_edits_uses_the_canonical_batch_and_result() {
+        let response = WorkspaceApplyEditsResult {
+            files_changed: 0,
+            per_file: vec![PerFileEditResult {
+                path: "src/lib.rs".to_owned(),
+                applied: false,
+                edits_applied: 0,
+                edits_skipped: 1,
+                new_version: None,
+                preview: None,
+                error: None,
+            }],
+        };
+        let response_json = serde_json::to_string(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 91,
+            "result": response,
+        }))
+        .unwrap();
+        let (mut context, out) = runtime(91, vec![Ok(response_json)]);
+        let request = WorkspaceApplyEditsRequest {
+            edits: vec![WorkspaceEditSpan {
+                path: "src/lib.rs".to_owned(),
+                start_byte: 1,
+                end_byte: 2,
+                replacement: "replacement-private-sentinel".to_owned(),
+                base_hash: Some(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                ),
+            }],
+            dry_run: Some(true),
+        };
+
+        let result = context.request_apply_edits(request.clone()).unwrap();
+
+        assert_eq!(result, response);
+        assert_eq!(
+            written_envelope(&out),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 91,
+                "method": "workspace/applyEdits",
+                "params": request,
+            })
+        );
+    }
+
+    #[test]
+    fn apply_edits_capability_denial_preserves_the_requested_capability() {
+        let (mut context, _) = runtime(
+            101,
+            vec![Ok(
+                r#"{"jsonrpc":"2.0","id":101,"error":{"code":-32603,"message":"capability 'request_apply_edits' not declared"}}"#
+                    .to_owned(),
+            )],
+        );
+
+        let error = context
+            .request_apply_edits(WorkspaceApplyEditsRequest {
+                edits: Vec::new(),
+                dry_run: None,
+            })
+            .unwrap_err();
+
+        assert_eq!(
+            error,
+            HostCallError::CapabilityDenied {
+                capability: Capability::RequestApplyEdits,
+            }
+        );
     }
 }

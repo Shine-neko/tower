@@ -57,7 +57,10 @@ fn invalid_params() -> PluginError {
 
 #[cfg(test)]
 mod tests {
-    use extension_sdk::{HostCallError, HostContext, WorkspaceReadResult};
+    use extension_sdk::{
+        HostCallError, HostContext, WorkspaceApplyEditsRequest, WorkspaceApplyEditsResult,
+        WorkspaceReadResult,
+    };
 
     use super::*;
 
@@ -68,6 +71,14 @@ mod tests {
 
     impl HostContext for NoCallHost {
         fn read_file(&mut self, _path: &str) -> Result<WorkspaceReadResult, HostCallError> {
+            self.called = true;
+            Err(HostCallError::Rejected)
+        }
+
+        fn request_apply_edits(
+            &mut self,
+            _request: WorkspaceApplyEditsRequest,
+        ) -> Result<WorkspaceApplyEditsResult, HostCallError> {
             self.called = true;
             Err(HostCallError::Rejected)
         }

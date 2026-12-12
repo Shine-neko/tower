@@ -48,10 +48,16 @@
 mod context;
 pub mod plugin;
 mod runtime;
+mod test_host;
 pub mod tool;
 
-pub use extension_protocol::{Event, InitParams, ProtocolError, WorkspaceReadResult};
+pub use extension_protocol::{
+    Capability, Event, InitParams, PerFileEditResult, ProtocolError, WorkspaceApplyEditsError,
+    WorkspaceApplyEditsErrorCode, WorkspaceApplyEditsRequest, WorkspaceApplyEditsResult,
+    WorkspaceEditSpan, WorkspaceReadFailure, WorkspaceReadResult,
+};
 pub use plugin::{HostCallError, HostContext, Plugin, PluginError};
 pub use runtime::{RunError, run};
 pub use serde_json::Value;
+pub use test_host::{InMemoryTestHost, InMemoryTestHostBuildError};
 pub use tool::{DescriptorError, PluginDescriptor};
