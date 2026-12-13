@@ -60,6 +60,7 @@ use super::debounce::debounce_events;
 use super::deferred_reconcile::DeferredReconcile;
 use super::directory_watches::DirectoryWatches;
 use super::error::WatcherError;
+use super::event_backlog::{BacklogItem, EventBacklog, MAX_DRAIN};
 use super::event_processor::{EventProcessor, WatchEvent};
 use crate::adapters::fs::WorkspacePathExclusion;
 use crate::adapters::fs::scan::ScanError;
@@ -72,6 +73,15 @@ enum WorkerMessage {
     Event(WatchEvent),
     CatchUp(Sender<Result<(), WatcherError>>),
     Barrier(Sender<Result<(), WatcherError>>),
+}
+
+impl BacklogItem for WorkerMessage {
+    fn event(&self) -> Option<&WatchEvent> {
+        match self {
+            Self::Event(event) => Some(event),
+            Self::Shutdown | Self::CatchUp(_) | Self::Barrier(_) => None,
+        }
+    }
 }
 
 /// OS-backed filesystem watcher adapter (spec 06).
@@ -125,6 +135,9 @@ pub struct NotifyWatcherAdapter {
     /// Catch-up reconciliations requested by directory watch changes.
     #[cfg(feature = "testing")]
     watch_reconciliations: Arc<std::sync::atomic::AtomicUsize>,
+    /// `Modify` events skipped because a newer one for the same file was queued.
+    #[cfg(feature = "testing")]
+    coalesced_modifies: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl std::fmt::Debug for NotifyWatcherAdapter {
@@ -272,6 +285,10 @@ impl NotifyWatcherAdapter {
         let watch_reconciliations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         #[cfg(feature = "testing")]
         let worker_watch_reconciliations = Arc::clone(&watch_reconciliations);
+        #[cfg(feature = "testing")]
+        let coalesced_modifies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        #[cfg(feature = "testing")]
+        let worker_coalesced_modifies = Arc::clone(&coalesced_modifies);
 
         // Build the notify watcher.
         //
@@ -363,38 +380,60 @@ impl NotifyWatcherAdapter {
             .name("tower-watcher".to_owned())
             .spawn(move || {
                 let mut deferred = DeferredReconcile::default();
+                let mut backlog = EventBacklog::default();
                 loop {
-                    let message = match deferred.wait_budget(Instant::now()) {
-                        None => match rx.recv() {
-                            Ok(message) => message,
-                            Err(_) => break,
-                        },
-                        Some(budget) => match rx.recv_timeout(budget) {
-                            Ok(message) => message,
-                            Err(RecvTimeoutError::Timeout) => {
-                                run_deferred_reconcile(&mut deferred, &mut processor);
-                                continue;
-                            }
-                            Err(RecvTimeoutError::Disconnected) => break,
+                    // Checked every turn: a long run of events must not push a
+                    // pending catch-up past its deadline.
+                    if deferred.is_overdue(Instant::now()) {
+                        run_deferred_reconcile(&mut deferred, &mut processor);
+                    }
+                    let message = match backlog.pop() {
+                        Some(message) => message,
+                        None => match deferred.wait_budget(Instant::now()) {
+                            None => match rx.recv() {
+                                Ok(message) => message,
+                                Err(_) => break,
+                            },
+                            Some(budget) => match rx.recv_timeout(budget) {
+                                Ok(message) => message,
+                                Err(RecvTimeoutError::Timeout) => {
+                                    run_deferred_reconcile(&mut deferred, &mut processor);
+                                    continue;
+                                }
+                                Err(RecvTimeoutError::Disconnected) => break,
+                            },
                         },
                     };
                     if worker_cancelled.load(Ordering::Acquire) { break; }
                     match message {
                         WorkerMessage::Shutdown => break,
                         WorkerMessage::Event(event) => {
+                            // Queue what already arrived behind this event, so that
+                            // a processed modification can absorb its duplicates.
+                            backlog.extend(rx.try_iter().take(MAX_DRAIN));
+                            let modified = match &event {
+                                WatchEvent::Modify(path) => Some(path.clone()),
+                                _ => None,
+                            };
                             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 let reconcile = watches.update(&event)?;
                                 processor.process_event(event)?;
                                 Ok::<bool, WatcherError>(reconcile)
                             }));
                             match result {
-                                Ok(Ok(true)) => {
-                                    if deferred.request(Instant::now()) {
+                                Ok(Ok(reconcile)) => {
+                                    if reconcile && deferred.request(Instant::now()) {
                                         #[cfg(feature = "testing")]
                                         worker_watch_reconciliations.fetch_add(1, Ordering::Relaxed);
                                     }
+                                    // The file was read after every queued write of it:
+                                    // their modifications are already covered.
+                                    if let Some(path) = modified {
+                                        let _absorbed = backlog.absorb_duplicates(&path);
+                                        #[cfg(feature = "testing")]
+                                        worker_coalesced_modifies.fetch_add(_absorbed, Ordering::Relaxed);
+                                    }
                                 }
-                                Ok(Ok(false)) => {}
                                 Ok(Err(e)) => {
                                     eprintln!("[tower/watcher] process_event error: {e}");
                                 }
@@ -404,9 +443,6 @@ impl NotifyWatcherAdapter {
                                         panic_message(payload.as_ref())
                                     );
                                 }
-                            }
-                            if deferred.is_overdue(Instant::now()) {
-                                run_deferred_reconcile(&mut deferred, &mut processor);
                             }
                         }
                         WorkerMessage::CatchUp(acknowledgement) => {
@@ -438,6 +474,8 @@ impl NotifyWatcherAdapter {
             observed_paths,
             #[cfg(feature = "testing")]
             watch_reconciliations,
+            #[cfg(feature = "testing")]
+            coalesced_modifies,
         })
     }
 
@@ -459,6 +497,12 @@ impl NotifyWatcherAdapter {
     #[cfg(feature = "testing")]
     pub fn watch_reconciliations(&self) -> usize {
         self.watch_reconciliations.load(Ordering::Relaxed)
+    }
+
+    /// `Modify` events skipped because a newer one for the same file was queued.
+    #[cfg(feature = "testing")]
+    pub fn coalesced_modifies(&self) -> usize {
+        self.coalesced_modifies.load(Ordering::Relaxed)
     }
 
     pub fn request_catch_up(&self) -> Result<(), WatcherError> {
