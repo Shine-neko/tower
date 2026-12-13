@@ -496,3 +496,5 @@
 {"ts":1797159098,"op":"assert","clause":"trigger('capped_search_delegation_contract','',project)"}
 {"ts":1797159099,"op":"assert","clause":"rule('public_text_search_skips_invalid_utf8',pitfall,'Ensure public tower_search_text continues searching valid files when indexed files contain invalid UTF-8.',high,'implement')"}
 {"ts":1797159099,"op":"assert","clause":"trigger('public_text_search_skips_invalid_utf8','',project)"}
+{"ts":1797173428,"op":"assert","clause":"rule('daemon_control_subprocess_cleanup_on_all_returns',pitfall,'Ensure daemon control subprocess helpers terminate and reap the child and join both pipe-reader threads on every return path, including try_wait, kill, and wait errors.',high,'implement')"}
+{"ts":1797173428,"op":"assert","clause":"trigger('daemon_control_subprocess_cleanup_on_all_returns','crates/core_engine/tests/daemon_e2e.rs',file)"}

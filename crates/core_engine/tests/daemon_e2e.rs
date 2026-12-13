@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -97,10 +97,129 @@ fn run_production(binary: &Path, workspace: &Path, command: &str) -> Output {
         .expect("run production tower binary")
 }
 
+enum CommandOutput {
+    Completed(Output),
+    TimedOut(Output),
+}
+
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
+
+fn terminate_and_reap(child: &mut Child) {
+    let started = Instant::now();
+    loop {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let _ = child.kill();
+        if started.elapsed() >= CLEANUP_TIMEOUT {
+            let _ = child.try_wait();
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+struct ControlChild(Child);
+
+impl Drop for ControlChild {
+    fn drop(&mut self) {
+        terminate_and_reap(&mut self.0);
+    }
+}
+
+fn wait_for_control(
+    mut child: ControlChild,
+    timeout: Duration,
+    mut poll: impl FnMut(&mut Child) -> std::io::Result<Option<ExitStatus>>,
+    kill: impl FnOnce(&mut Child) -> std::io::Result<()>,
+) -> std::io::Result<(ExitStatus, bool)> {
+    let started = Instant::now();
+    loop {
+        if let Some(status) = poll(&mut child.0)? {
+            return Ok((status, false));
+        }
+        if started.elapsed() >= timeout {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    kill(&mut child.0)?;
+    let started = Instant::now();
+    loop {
+        if let Some(status) = poll(&mut child.0)? {
+            return Ok((status, true));
+        }
+        if started.elapsed() >= CLEANUP_TIMEOUT {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn run_control_command(
+    command: &mut Command,
+    timeout: Duration,
+) -> std::io::Result<(ExitStatus, bool)> {
+    let child = ControlChild(command.spawn()?);
+    wait_for_control(child, timeout, Child::try_wait, Child::kill)
+}
+
+fn command_output_with_timeout(
+    command: &mut Command,
+    timeout: Duration,
+) -> std::io::Result<CommandOutput> {
+    // Anonymous files avoid pipe backpressure and waiting for inherited writers at teardown.
+    let mut stdout_file = tempfile::tempfile()?;
+    let mut stderr_file = tempfile::tempfile()?;
+    command
+        .stdout(stdout_file.try_clone()?)
+        .stderr(stderr_file.try_clone()?);
+    let (status, timed_out) = run_control_command(command, timeout)?;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    stdout_file.rewind()?;
+    stderr_file.rewind()?;
+    stdout_file.read_to_end(&mut stdout)?;
+    stderr_file.read_to_end(&mut stderr)?;
+    let output = Output {
+        status,
+        stdout,
+        stderr,
+    };
+    Ok(if timed_out {
+        CommandOutput::TimedOut(output)
+    } else {
+        CommandOutput::Completed(output)
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn command_output_timeout_kills_and_reaps_the_child_with_captured_output() {
+    let mut command = Command::new("sh");
+    command.args([
+        "-c",
+        "printf stdout-before-timeout; printf stderr-before-timeout >&2; exec sleep 60",
+    ]);
+
+    let started = Instant::now();
+    let outcome = command_output_with_timeout(&mut command, Duration::from_millis(100))
+        .expect("run bounded command");
+
+    let CommandOutput::TimedOut(output) = outcome else {
+        panic!("hanging command completed before its deadline");
+    };
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(!output.status.success());
+    assert_eq!(output.stdout, b"stdout-before-timeout");
+    assert_eq!(output.stderr, b"stderr-before-timeout");
+}
+
 struct ProductionDaemonGuard {
     child: Option<Child>,
     binary: PathBuf,
     workspace: PathBuf,
+    runtime_dir: Option<PathBuf>,
 }
 
 impl ProductionDaemonGuard {
@@ -109,7 +228,13 @@ impl ProductionDaemonGuard {
             child: Some(child),
             binary: binary.to_path_buf(),
             workspace: workspace.to_path_buf(),
+            runtime_dir: None,
         }
+    }
+
+    fn with_runtime_dir(mut self, runtime_dir: &Path) -> Self {
+        self.runtime_dir = Some(runtime_dir.to_path_buf());
+        self
     }
 
     fn wait_and_disarm(&mut self) -> std::process::ExitStatus {
@@ -122,6 +247,28 @@ impl ProductionDaemonGuard {
         self.child = None;
         status
     }
+
+    fn wait_and_disarm_with_timeout(&mut self, timeout: Duration) -> std::process::ExitStatus {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self
+                .child
+                .as_mut()
+                .expect("daemon guard is armed")
+                .try_wait()
+                .expect("poll daemon exit")
+            {
+                Some(status) => {
+                    self.child = None;
+                    return status;
+                }
+                None if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                None => panic!("daemon did not exit within {timeout:?}"),
+            }
+        }
+    }
 }
 
 impl Drop for ProductionDaemonGuard {
@@ -130,7 +277,8 @@ impl Drop for ProductionDaemonGuard {
             return;
         };
 
-        let _ = Command::new(&self.binary)
+        let mut shutdown = Command::new(&self.binary);
+        shutdown
             .arg("shutdown")
             .arg("--workspace-dir")
             .arg(&self.workspace)
@@ -139,8 +287,11 @@ impl Drop for ProductionDaemonGuard {
             .env("HOME", &self.workspace)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .stderr(Stdio::null());
+        if let Some(runtime_dir) = &self.runtime_dir {
+            shutdown.env("XDG_RUNTIME_DIR", runtime_dir);
+        }
+        let _ = run_control_command(&mut shutdown, CLEANUP_TIMEOUT);
 
         let deadline = Instant::now() + Duration::from_secs(1);
         while Instant::now() < deadline {
@@ -150,29 +301,72 @@ impl Drop for ProductionDaemonGuard {
                 Err(_) => break,
             }
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        terminate_and_reap(child);
+    }
+}
+
+#[cfg(unix)]
+fn assert_reaped(pid: &str) {
+    let status = Command::new("kill")
+        .args(["-0", pid])
+        .stderr(Stdio::null())
+        .status()
+        .expect("probe guarded process");
+    assert!(!status.success(), "guarded process {pid} was not reaped");
+}
+
+#[cfg(unix)]
+#[test]
+fn control_errors_reap_the_child_before_returning() {
+    for failure in ["poll", "kill", "reap"] {
+        let child = ControlChild(Command::new("sleep").arg("60").spawn().unwrap());
+        let pid = child.0.id().to_string();
+        let mut first_poll = true;
+        let result = wait_for_control(
+            child,
+            Duration::ZERO,
+            |child| {
+                if failure == "poll" || !first_poll {
+                    return Err(std::io::Error::other(failure));
+                }
+                first_poll = false;
+                child.try_wait()
+            },
+            |child| {
+                if failure == "kill" {
+                    return Err(std::io::Error::other(failure));
+                }
+                child.kill()
+            },
+        );
+        assert_eq!(result.unwrap_err().to_string(), failure);
+        assert_reaped(&pid);
     }
 }
 
 #[cfg(unix)]
 #[test]
 fn production_daemon_guard_reaps_child_on_failure_path() {
-    let child = Command::new("sh")
-        .args(["-c", "sleep 60"])
-        .spawn()
-        .expect("spawn guarded process");
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let workspace = tempdir().unwrap();
+    let binary = workspace.path().join("hanging-shutdown");
+    fs::write(
+        &binary,
+        "#!/bin/sh\necho $$ > \"$HOME/shutdown.pid\"\nexec sleep 60\n",
+    )
+    .unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let child = Command::new("sleep").arg("60").spawn().unwrap();
     let pid = child.id().to_string();
-    let guard = ProductionDaemonGuard::new(child, Path::new("/bin/true"), Path::new("/tmp"));
+    let guard = ProductionDaemonGuard::new(child, &binary, workspace.path());
 
+    let started = Instant::now();
     drop(guard);
-
-    let status = Command::new("kill")
-        .args(["-0", &pid])
-        .stderr(Stdio::inherit())
-        .status()
-        .expect("probe guarded process");
-    assert!(!status.success(), "guarded process {pid} was not reaped");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let shutdown_pid = fs::read_to_string(workspace.path().join("shutdown.pid")).unwrap();
+    assert_reaped(shutdown_pid.trim());
+    assert_reaped(&pid);
 }
 
 fn selected_binary(selector: &str) -> PathBuf {
@@ -2198,6 +2392,157 @@ async fn control_status_reports_a_snapshot() {
             _ => panic!("expected indexed status snapshot before deadline"),
         }
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn daemon_commands_share_socket_across_absolute_relative_and_symlink_workspace_paths() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    const UNIX_SOCKET_PATH_LIMIT: usize = 107;
+    const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+
+    let fixture = tempdir().expect("create daemon workspace fixture");
+    let workspace = fixture.path().join("long-workspace-component".repeat(4));
+    fs::create_dir_all(&workspace).expect("create long daemon workspace");
+    let canonical_workspace = workspace
+        .canonicalize()
+        .expect("canonicalize long daemon workspace");
+    let local_socket = canonical_workspace.join(".tower/daemon.sock");
+    assert!(
+        local_socket.as_os_str().len() > UNIX_SOCKET_PATH_LIMIT,
+        "fixture must require runtime socket fallback: {}",
+        local_socket.display()
+    );
+
+    let aliases = tempdir().expect("create daemon workspace alias fixture");
+    let symlink_workspace = aliases.path().join("workspace-alias");
+    symlink(&canonical_workspace, &symlink_workspace).expect("create short workspace symlink");
+
+    let runtime = tempdir().expect("create private runtime fixture");
+    let runtime_root = runtime
+        .path()
+        .canonicalize()
+        .expect("canonicalize private runtime fixture");
+    assert!(runtime_root.is_absolute());
+    let digest = Sha256::digest(canonical_workspace.as_os_str().as_encoded_bytes());
+    let hash: String = digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(hash.len(), 16);
+    assert!(
+        hash.bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    );
+    let expected_socket = runtime_root.join("tower").join(format!("{hash}.sock"));
+    assert!(
+        expected_socket.as_os_str().len() <= UNIX_SOCKET_PATH_LIMIT,
+        "runtime socket must fit the Unix socket limit: {}",
+        expected_socket.display()
+    );
+
+    let binary = selected_production_binary();
+    let command = |subcommand: &str, workspace_arg: &Path, current_dir: &Path| {
+        let mut command = Command::new(&binary);
+        command
+            .arg(subcommand)
+            .arg("--workspace-dir")
+            .arg(workspace_arg)
+            .current_dir(current_dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &canonical_workspace)
+            .env("XDG_RUNTIME_DIR", &runtime_root)
+            .stdin(Stdio::null());
+        command
+    };
+    let spawn_daemon = |workspace_arg: &Path, current_dir: &Path| {
+        let child = command("daemon", workspace_arg, current_dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn production daemon");
+        ProductionDaemonGuard::new(child, &binary, &canonical_workspace)
+            .with_runtime_dir(&runtime_root)
+    };
+    let run_control = |subcommand: &str, workspace_arg: &Path, current_dir: &Path| {
+        let mut process = command(subcommand, workspace_arg, current_dir);
+        match command_output_with_timeout(&mut process, COMMAND_TIMEOUT)
+            .unwrap_or_else(|error| panic!("run tower {subcommand}: {error}"))
+        {
+            CommandOutput::Completed(output) => output,
+            CommandOutput::TimedOut(output) => {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                panic!(
+                    "tower {subcommand} did not exit within {COMMAND_TIMEOUT:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                );
+            }
+        }
+    };
+    let assert_status = |output: &Output| {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "status failed with {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+        assert!(stdout.starts_with("tower daemon: up "), "{stdout}");
+        assert!(!stdout.contains("no running tower daemon for this workspace"));
+        assert!(!stderr.contains("no running tower daemon for this workspace"));
+    };
+    let assert_shutdown = |output: &Output| {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "shutdown failed with {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+        assert!(
+            stdout.contains("tower daemon: shutdown requested"),
+            "{stdout}"
+        );
+    };
+    let assert_live_runtime_socket = || async {
+        drop(
+            wait_for_socket(&expected_socket, Duration::from_secs(5))
+                .await
+                .expect("daemon binds independently derived runtime socket"),
+        );
+        let mode = fs::metadata(expected_socket.parent().expect("runtime socket parent"))
+            .expect("inspect daemon-created runtime socket directory")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "runtime socket directory must be private");
+    };
+
+    let mut absolute_daemon = spawn_daemon(&canonical_workspace, &canonical_workspace);
+    assert_live_runtime_socket().await;
+    let relative_status = run_control("status", Path::new("."), &canonical_workspace);
+    assert_status(&relative_status);
+    let symlink_shutdown = run_control("shutdown", &symlink_workspace, &symlink_workspace);
+    assert_shutdown(&symlink_shutdown);
+    let status = absolute_daemon.wait_and_disarm_with_timeout(COMMAND_TIMEOUT);
+    assert!(
+        status.success(),
+        "absolute-started daemon exited with {status}"
+    );
+
+    let mut relative_daemon = spawn_daemon(Path::new("."), &canonical_workspace);
+    assert_live_runtime_socket().await;
+    let absolute_status = run_control("status", &canonical_workspace, &canonical_workspace);
+    assert_status(&absolute_status);
+    let absolute_shutdown = run_control("shutdown", &canonical_workspace, &canonical_workspace);
+    assert_shutdown(&absolute_shutdown);
+    let status = relative_daemon.wait_and_disarm_with_timeout(COMMAND_TIMEOUT);
+    assert!(
+        status.success(),
+        "relative-started daemon exited with {status}"
+    );
 }
 
 #[tokio::test]
