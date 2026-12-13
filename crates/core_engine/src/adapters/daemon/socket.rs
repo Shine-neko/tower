@@ -330,16 +330,16 @@ pub fn socket_path(workspace_root: &Path) -> PathBuf {
 fn socket_path_in(workspace_root: &Path, runtime_dir: Option<&Path>) -> PathBuf {
     use sha2::{Digest as _, Sha256};
 
-    let in_workspace = workspace_root.join(".tower").join("daemon.sock");
+    let workspace_identity =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.into());
+    let in_workspace = workspace_identity.join(".tower").join("daemon.sock");
     let Some(runtime_dir) = runtime_dir.filter(|dir| dir.is_absolute()) else {
         return in_workspace;
     };
     if in_workspace.as_os_str().len() <= MAX_SOCKET_PATH_BYTES {
         return in_workspace;
     }
-    // Hash the canonical root so every spelling of one workspace meets the same daemon.
-    let canonical = std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.into());
-    let digest = Sha256::digest(canonical.as_os_str().as_encoded_bytes());
+    let digest = Sha256::digest(workspace_identity.as_os_str().as_encoded_bytes());
     let name: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
     runtime_dir.join("tower").join(format!("{name}.sock"))
 }
@@ -607,6 +607,7 @@ mod connect_error_tests {
 #[cfg(test)]
 mod socket_path_tests {
     use super::*;
+    use std::os::unix::fs::symlink;
 
     fn long_root() -> PathBuf {
         PathBuf::from("/home/someone").join("deeply-nested-directory-name".repeat(4))
@@ -650,5 +651,82 @@ mod socket_path_tests {
             socket_path_in(&root, None),
             root.join(".tower").join("daemon.sock")
         );
+    }
+
+    #[test]
+    fn equivalent_workspace_spellings_select_the_same_socket() {
+        let fixture = tempfile::Builder::new()
+            .prefix("socket-path-")
+            .tempdir_in(".")
+            .unwrap();
+        let workspace = fixture
+            .path()
+            .join("deeply-nested-directory-name".repeat(4));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let canonical_workspace = workspace.canonicalize().unwrap();
+        assert!(
+            canonical_workspace
+                .join(".tower/daemon.sock")
+                .as_os_str()
+                .len()
+                > MAX_SOCKET_PATH_BYTES
+        );
+
+        let current_dir = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let relative_workspace = canonical_workspace.strip_prefix(current_dir).unwrap();
+        let aliases = tempfile::tempdir().unwrap();
+        let symlink_workspace = aliases.path().join("workspace-alias");
+        symlink(&canonical_workspace, &symlink_workspace).unwrap();
+        assert!(
+            symlink_workspace
+                .join(".tower/daemon.sock")
+                .as_os_str()
+                .len()
+                <= MAX_SOCKET_PATH_BYTES
+        );
+        let runtime_dir = tempfile::tempdir().unwrap();
+        let runtime = runtime_dir.path().canonicalize().unwrap();
+
+        let absolute_path = socket_path_in(&canonical_workspace, Some(&runtime));
+        assert_eq!(
+            socket_path_in(relative_workspace, Some(&runtime)),
+            absolute_path
+        );
+        assert_eq!(
+            socket_path_in(&symlink_workspace, Some(&runtime)),
+            absolute_path
+        );
+        assert!(absolute_path.starts_with(runtime.join("tower")));
+        assert!(absolute_path.as_os_str().len() <= MAX_SOCKET_PATH_BYTES);
+        let filename = absolute_path.file_name().unwrap().to_str().unwrap();
+        let hash = filename.strip_suffix(".sock").unwrap();
+        assert_eq!(hash.len(), 16);
+        assert!(
+            hash.bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        );
+    }
+
+    #[test]
+    fn short_equivalent_workspace_spellings_select_the_canonical_workspace_socket() {
+        let workspace = tempfile::tempdir().unwrap();
+        let canonical_workspace = workspace.path().canonicalize().unwrap();
+        let expected = canonical_workspace.join(".tower/daemon.sock");
+        assert!(expected.as_os_str().len() <= MAX_SOCKET_PATH_BYTES);
+
+        let aliases = tempfile::tempdir().unwrap();
+        let symlink_workspace = aliases.path().join("workspace-alias");
+        symlink(&canonical_workspace, &symlink_workspace).unwrap();
+        let runtime_dir = tempfile::tempdir().unwrap();
+        let runtime = runtime_dir.path().canonicalize().unwrap();
+
+        assert_eq!(
+            socket_path_in(&canonical_workspace, Some(&runtime)),
+            expected
+        );
+        let symlink_path = socket_path_in(&symlink_workspace, Some(&runtime));
+        assert_eq!(symlink_path, expected);
+        assert!(symlink_path.as_os_str().len() <= MAX_SOCKET_PATH_BYTES);
+        assert!(!symlink_path.starts_with(runtime));
     }
 }
