@@ -791,7 +791,7 @@ timeout_secs = {internal_timeout_secs}
         ),
     )
     .expect("write private Tower lint config");
-        let host_timeout = config::load(workspace.root())
+        let host_timeout = config::load_with_user(workspace.root(), None)
             .expect("load operational lint config")
             .lint_request_timeout()
             .expect("derive operational host deadline")

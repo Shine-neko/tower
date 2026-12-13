@@ -603,7 +603,7 @@ pub fn configure_lint_timeout_and_host_budget(
     contents.push_str("\n[extensions]\nrequest_timeout_secs = 1\n");
     std::fs::write(&path, contents).expect("write lint and host timeouts");
 
-    config::load(workspace.root())
+    config::load_with_user(workspace.root(), None)
         .expect("load lint config")
         .lint_request_timeout()
         .expect("derive lint request timeout")
