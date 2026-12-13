@@ -37,6 +37,7 @@ pub mod debounce;
 mod deferred_reconcile;
 mod directory_watches;
 pub mod error;
+mod event_backlog;
 pub mod event_processor;
 mod notify_watcher;
 mod staged_storage;

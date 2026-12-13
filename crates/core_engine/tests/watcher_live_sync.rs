@@ -391,3 +391,90 @@ fn live_sync_coalesces_catch_ups_for_a_burst_of_new_directories() {
         "{reconciliations} catch-up reconciliations for {DIRECTORIES} new directories"
     );
 }
+
+/// Writers emit one notification per `write()`. Each processed modification
+/// reads and hashes the whole file, so handling every one of them costs
+/// O(size²) for a single large file written in chunks.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_sync_coalesces_queued_modifications_of_a_file_written_in_chunks() {
+    use core_engine::domain::RelativePath;
+    use std::fs;
+    use std::io::Write;
+
+    const CHUNK: usize = 64 * 1024;
+    const CHUNKS: usize = 320;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (storage, workspace, index) = SledStorageAdapter::open(&root.join(".tower/db")).unwrap();
+    let workspace = Arc::new(RwLock::new(workspace));
+    let watcher = start_watcher(
+        root.into(),
+        workspace.clone(),
+        Arc::new(RwLock::new(index)),
+        storage,
+    );
+
+    let received = || {
+        watcher
+            .observed_paths()
+            .iter()
+            .filter(|path| path.file_name().is_some_and(|name| name == "artifact.rlib"))
+            .count()
+    };
+    // Hold the workspace lock while writing: the worker stalls on its first
+    // event, as it does when it falls behind a writer, and the rest queue up.
+    {
+        let _stalled = workspace.write().unwrap();
+        let mut file = fs::File::create(root.join("artifact.rlib")).unwrap();
+        let chunk = vec![b'x'; CHUNK];
+        for _ in 0..CHUNKS {
+            file.write_all(&chunk).unwrap();
+        }
+        drop(file);
+        // Let the notifier deliver every write before the worker resumes: no
+        // new event for 300 ms.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (mut delivered, mut quiet_polls) = (0, 0);
+        while quiet_polls < 3 {
+            std::thread::sleep(Duration::from_millis(100));
+            let now = received();
+            if now > 0 && now == delivered {
+                quiet_polls += 1;
+            } else {
+                (delivered, quiet_polls) = (now, 0);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the notifier kept delivering events"
+            );
+        }
+    }
+
+    let final_size = (CHUNK * CHUNKS) as u64;
+    let indexed_size = || {
+        let workspace = workspace.read().unwrap();
+        workspace
+            .get_by_path(&RelativePath::new("artifact.rlib"))
+            .and_then(|id| workspace.get(id).ok())
+            .map(|file| file.size)
+    };
+    assert!(
+        wait_until(Duration::from_secs(30), INTERVAL, || indexed_size()
+            == Some(final_size)),
+        "the index must end with the final content, got {:?}",
+        indexed_size()
+    );
+    watcher.barrier().unwrap();
+
+    // The kernel already merges identical queued notifications, so count what
+    // the worker received rather than the writes: only a handful of those may
+    // cost a full read, whatever the number of chunks.
+    let received = received();
+    let processed = received - watcher.coalesced_modifies();
+    assert!(
+        processed <= 3,
+        "{processed} of {received} received events for one file were processed"
+    );
+}
