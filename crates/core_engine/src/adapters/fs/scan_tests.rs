@@ -1538,4 +1538,136 @@ mod scan_integration {
             "a storage-boundary survivor rewrite must be observable even for an empty delta"
         );
     }
+
+    /// Build tools create and delete temporary files faster than a walk can
+    /// stat them. A path that is gone by the time its metadata is read is
+    /// simply absent from the workspace, not a reason to abort the inventory.
+    #[test]
+    fn reconciliation_skips_files_that_vanish_before_their_metadata_is_read() {
+        let root = TempDir::new().unwrap();
+        write_file(root.path(), "kept.rs", b"fn kept() {}");
+        let mut storage = CountingStorage::default();
+        let mut workspace = ProjectWorkspace::new();
+        let mut index = InvertedIndex::new();
+        track(
+            "tracked_gone.rs",
+            &mut workspace,
+            &mut index,
+            &mut storage.inner,
+        );
+        let mut operations = ScriptedOperations {
+            paths: vec![
+                root.path().join("kept.rs"),
+                root.path().join("tracked_gone.rs"),
+                root.path().join("untracked_gone.rs"),
+            ],
+            metadata_error: None,
+            content_error: None,
+            content_reads: 0,
+            content_hashes: 0,
+        };
+
+        let report = reconcile_workspace_with(
+            root.path(),
+            &mut storage,
+            &mut workspace,
+            &mut index,
+            &mut operations,
+        )
+        .unwrap();
+
+        assert_eq!((report.added, report.removed, report.unchanged), (1, 1, 0));
+        assert_eq!(storage.reconciliation_calls, 1);
+        assert!(
+            workspace
+                .get_by_path(&RelativePath::new("kept.rs"))
+                .is_some()
+        );
+        assert!(
+            workspace
+                .get_by_path(&RelativePath::new("tracked_gone.rs"))
+                .is_none()
+        );
+        assert!(
+            workspace
+                .get_by_path(&RelativePath::new("untracked_gone.rs"))
+                .is_none()
+        );
+    }
+
+    /// Skipping vanished paths must not turn a vanished workspace into an
+    /// empty inventory: that would drop every indexed file.
+    #[test]
+    fn reconciliation_fails_when_the_workspace_root_vanishes() {
+        let parent = TempDir::new().unwrap();
+        let root = parent.path().join("workspace");
+        write_file(&root, "tracked.rs", b"fn tracked() {}");
+        let mut storage = CountingStorage::default();
+        let mut workspace = ProjectWorkspace::new();
+        let mut index = InvertedIndex::new();
+        track("tracked.rs", &mut workspace, &mut index, &mut storage.inner);
+        let before = workspace.snapshot();
+        // The walk listed the file, then the whole root went away.
+        let mut operations = ScriptedOperations {
+            paths: vec![root.join("tracked.rs")],
+            metadata_error: None,
+            content_error: None,
+            content_reads: 0,
+            content_hashes: 0,
+        };
+        fs::remove_dir_all(&root).unwrap();
+
+        let error = reconcile_workspace_with(
+            &root,
+            &mut storage,
+            &mut workspace,
+            &mut index,
+            &mut operations,
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, ScanError::Metadata { .. }), "{error}");
+        assert_eq!(storage.reconciliation_calls, 0);
+        assert_eq!(workspace.snapshot().files, before.files);
+    }
+
+    #[test]
+    fn reconciliation_skips_additions_that_vanish_before_their_content_is_read() {
+        let root = TempDir::new().unwrap();
+        write_file(root.path(), "kept.rs", b"fn kept() {}");
+        write_file(root.path(), "vanishing.rs", b"fn vanishing() {}");
+        let mut storage = CountingStorage::default();
+        let mut workspace = ProjectWorkspace::new();
+        let mut index = InvertedIndex::new();
+        let vanishing = root.path().join("vanishing.rs");
+        let mut operations = ScriptedOperations {
+            paths: vec![root.path().join("kept.rs"), vanishing.clone()],
+            metadata_error: None,
+            content_error: Some((vanishing, std::io::ErrorKind::NotFound)),
+            content_reads: 0,
+            content_hashes: 0,
+        };
+
+        let report = reconcile_workspace_with(
+            root.path(),
+            &mut storage,
+            &mut workspace,
+            &mut index,
+            &mut operations,
+        )
+        .unwrap();
+
+        assert_eq!((report.added, report.removed, report.unchanged), (1, 0, 0));
+        assert_eq!(storage.reconciliation_calls, 1);
+        assert!(
+            workspace
+                .get_by_path(&RelativePath::new("kept.rs"))
+                .is_some()
+        );
+        assert!(
+            workspace
+                .get_by_path(&RelativePath::new("vanishing.rs"))
+                .is_none()
+        );
+    }
 }

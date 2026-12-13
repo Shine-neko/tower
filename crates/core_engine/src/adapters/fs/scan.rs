@@ -334,10 +334,23 @@ impl ReconciliationOperations for RealReconciliationOperations<'_> {
         let mut paths = Vec::new();
         for entry in WorkspacePathExclusion::walker(root) {
             self.checkpoint()?;
-            let entry = entry.map_err(|source| ScanError::Enumeration {
-                path: ignore_error_path(&source).unwrap_or_else(|| root.to_path_buf()),
-                source,
-            })?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                // A directory removed mid-walk has nothing left to inventory.
+                // The root itself is not: its absence must fail the walk.
+                Err(source)
+                    if vanished_during_walk(&source)
+                        && ignore_error_path(&source).is_some_and(|path| path != root) =>
+                {
+                    continue;
+                }
+                Err(source) => {
+                    return Err(ScanError::Enumeration {
+                        path: ignore_error_path(&source).unwrap_or_else(|| root.to_path_buf()),
+                        source,
+                    });
+                }
+            };
             if matches!(entry.file_type(), Some(file_type) if file_type.is_file()) {
                 paths.push(entry.into_path());
             }
@@ -489,18 +502,32 @@ fn collect_reconciliation_inventory<O: ReconciliationOperations>(
         let Some(relative_path) = eligible_relative_path(root, &absolute_path) else {
             continue;
         };
-        let metadata =
-            operations
-                .metadata(&absolute_path)
-                .map_err(|source| ScanError::Metadata {
+        let metadata = match operations.metadata(&absolute_path) {
+            Ok(metadata) => metadata,
+            // Build tools delete temporary files between the walk and this
+            // stat. A vanished path is absent from disk: leaving it out of the
+            // inventory removes it from the index, which is the truth.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(source) => {
+                return Err(ScanError::Metadata {
                     path: relative_path_buf(&relative_path),
                     source,
-                })?;
+                });
+            }
+        };
         if !metadata.is_file() {
             continue;
         }
         inventory.insert(relative_path, (absolute_path, metadata));
     }
+    // Skipping vanished paths must not turn a vanished workspace into an empty
+    // inventory, which would drop every indexed file.
+    operations
+        .metadata(root)
+        .map_err(|source| ScanError::Metadata {
+            path: root.to_path_buf(),
+            source,
+        })?;
     Ok(inventory)
 }
 
@@ -553,6 +580,8 @@ fn stage_reconciliation<O: ReconciliationOperations>(
             // As in the initial scan, leave an unreadable addition unindexed.
             // A later modify event or reconciliation can pick it up once readable.
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => continue,
+            // Deleted since the inventory: nothing to add.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(source) => {
                 return Err(ScanError::ContentRead {
                     path: relative_path_buf(&path),
@@ -909,6 +938,13 @@ fn relative_path_buf(path: &RelativePath) -> PathBuf {
     PathBuf::from(path.as_str())
 }
 
+/// Whether a walk error only reports an entry deleted after its parent was read.
+fn vanished_during_walk(error: &ignore::Error) -> bool {
+    error
+        .io_error()
+        .is_some_and(|source| source.kind() == std::io::ErrorKind::NotFound)
+}
+
 fn ignore_error_path(error: &ignore::Error) -> Option<PathBuf> {
     match error {
         ignore::Error::WithPath { path, .. } => Some(path.clone()),
@@ -1108,5 +1144,35 @@ mod cancellation_tests {
         assert!(result.is_err());
         assert!(workspace.snapshot().files.is_empty());
         assert!(!storage.is_scan_complete().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod walk_error_tests {
+    use super::vanished_during_walk;
+
+    fn walk_error(kind: std::io::ErrorKind) -> ignore::Error {
+        ignore::Error::WithPath {
+            path: "target/debug/build/out".into(),
+            err: Box::new(ignore::Error::Io(std::io::Error::from(kind))),
+        }
+    }
+
+    #[test]
+    fn a_directory_removed_mid_walk_is_a_vanished_entry() {
+        assert!(vanished_during_walk(&walk_error(
+            std::io::ErrorKind::NotFound
+        )));
+    }
+
+    #[test]
+    fn other_walk_failures_are_not_vanished_entries() {
+        assert!(!vanished_during_walk(&walk_error(
+            std::io::ErrorKind::PermissionDenied
+        )));
+        assert!(!vanished_during_walk(&ignore::Error::Loop {
+            ancestor: "a".into(),
+            child: "a/b".into(),
+        }));
     }
 }
