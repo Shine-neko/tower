@@ -1194,53 +1194,42 @@ mod tests {
 
     // ── TDD step 9/10: search_text_capped (OP1 reachable from trait) ─────────
 
-    /// OP1 — search_text_capped stops early: result count is bounded by cap,
-    /// not the full uncapped total.
-    ///
-    /// Fixture: 10 files × 3 matching lines = 30 total without a cap.
-    /// With cap=5 and Relaxed atomics the overshoot is at most (lines_per_file - 1)
-    /// extra matches from the file that straddles the cap boundary, so the tight
-    /// upper bound is cap + max_lines_per_file = 5 + 3 = 8.
     #[test]
-    fn op1_search_text_capped_stops_before_full_set() {
+    fn search_text_capped_delegates_the_requested_limit() {
         let mut ws = ProjectWorkspace::new();
         let mut fs = InMemoryFs::new();
         let idx = InvertedIndex::new();
+        let file_path = path("searchable.rs");
+        let file_id = ws
+            .insert(file_path.clone(), FileMetadata::default())
+            .unwrap();
+        fs.write(
+            file_path.clone(),
+            b"needle first\nneedle second\nneedle third\n".to_vec(),
+        )
+        .unwrap();
 
-        for i in 0..10u32 {
-            let p = format!("f{i:02}.rs");
-            let rel = RelativePath::new(p.clone());
-            let id = ws.insert(rel.clone(), FileMetadata::default()).unwrap();
-            let _ = id; // index not needed for grep
-            fs.write(rel, b"match line\nmatch line\nmatch line\n".to_vec())
-                .unwrap();
-        }
-
-        let cap = 5usize;
         let results = FileSearch::new(&idx, &ws)
             .with_fs(&fs)
-            .search_text_capped("match", cap)
+            .search_text_capped("needle", 2)
             .unwrap();
 
-        // Must return at least one result.
-        assert!(
-            !results.is_empty(),
-            "capped search must return at least one result"
-        );
-
-        // Must not return the full uncapped total — cap must have had effect.
-        assert!(
-            results.len() < 30,
-            "cap={cap} must stop before full set; got {}",
-            results.len()
-        );
-
-        // Tight upper bound: cap + max_lines_per_file (Relaxed overshoot at most 1 file).
-        let tight_bound = cap + 3;
-        assert!(
-            results.len() <= tight_bound,
-            "results {} must not exceed cap+overshoot={tight_bound}",
-            results.len()
+        assert_eq!(
+            results,
+            vec![
+                Match {
+                    path: file_path.clone(),
+                    line_number: 1,
+                    line_content: "needle first".to_owned(),
+                    file_id,
+                },
+                Match {
+                    path: file_path,
+                    line_number: 2,
+                    line_content: "needle second".to_owned(),
+                    file_id,
+                },
+            ]
         );
     }
 

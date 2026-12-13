@@ -6,11 +6,12 @@ mod support;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Barrier};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde_json::{Value, json};
 use support::{
-    EmbeddingFixture, EmbeddingReply, SEMANTIC_TOOLS, SemanticMcpHarness, invalid_semantic_startup,
+    EmbeddingFixture, EmbeddingReply, HARNESS_TIMEOUT, POLL_INTERVAL, SEMANTIC_TOOLS,
+    SemanticMcpHarness, invalid_semantic_startup,
 };
 
 fn configured_harness() -> (EmbeddingFixture, SemanticMcpHarness) {
@@ -207,7 +208,7 @@ fn provider_failures_return_stable_errors_and_preserve_liveness() {
 
     let init_provider = EmbeddingFixture::start("initialization-failure-sentinel");
     let mut failed_init = SemanticMcpHarness::start_with_store_collision(init_provider.endpoint());
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + HARNESS_TIMEOUT;
     let init_error = loop {
         let frame =
             failed_init.call_frame("tower_semantic_search", json!({"query":"alpha","limit":1}));
@@ -220,7 +221,7 @@ fn provider_failures_return_stable_errors_and_preserve_liveness() {
             Instant::now() < deadline,
             "store collision never surfaced CapabilityInitializationFailed: {frame}"
         );
-        thread::yield_now();
+        thread::sleep(POLL_INTERVAL);
     };
     assert_eq!(init_error["result"]["isError"], true, "{init_error}");
     assert_eq!(
@@ -463,11 +464,13 @@ fn semantic_host_frames_survive_parallel_public_mcp_calls() {
         .map(|iteration| {
             let barrier = Arc::clone(&barrier);
             thread::spawn(move || {
+                // Synchronize before fallible setup so a slow or failed daemon
+                // cannot strand peers while their first provider reply is held.
+                barrier.wait();
                 let provider = EmbeddingFixture::start("queue-safety-sentinel");
                 let (held, release) = EmbeddingFixture::held_reply();
                 provider.enqueue([held]);
                 let mut harness = SemanticMcpHarness::start(true, Some(provider.endpoint()), None);
-                barrier.wait();
                 provider.wait_for_requests(1);
                 let queued_list =
                     harness.send_call("tower_semantic_search", json!({"query":"alpha","limit":1}));

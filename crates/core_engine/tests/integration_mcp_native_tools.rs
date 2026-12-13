@@ -1223,6 +1223,133 @@ fn full_sequence_create_search_delete() {
     });
 }
 
+#[test]
+fn search_text_ignores_invalid_utf8_and_preserves_valid_results() {
+    let _guard = STDERR_CAPTURE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    block_on(async {
+        const PATTERN: &str = "needle";
+        const VALID_LINE_SENTINEL: &str = "PRIVATE_VALID_LINE_SENTINEL";
+        const INVALID_BYTES_SENTINEL: &str = "PRIVATE_INVALID_BYTES_SENTINEL";
+
+        let mut workspace = ProjectWorkspace::new();
+        let mut index = InvertedIndex::new();
+        let mut fs = InMemoryFs::new();
+
+        for (path, content) in [
+            (
+                "src/a.rs",
+                format!("preamble\n{PATTERN} {VALID_LINE_SENTINEL}\n").into_bytes(),
+            ),
+            (
+                "src/middle.bin",
+                [
+                    PATTERN.as_bytes(),
+                    b" ",
+                    INVALID_BYTES_SENTINEL.as_bytes(),
+                    &[0xff],
+                ]
+                .concat(),
+            ),
+            ("src/z.rs", format!("{PATTERN} omega\n").into_bytes()),
+        ] {
+            let path = RelativePath::new(path);
+            let id = workspace
+                .insert(path.clone(), FileMetadata::default())
+                .unwrap();
+            index.insert(id, &tokenize(path.as_str()));
+            fs.write(path, content).unwrap();
+        }
+
+        let state = Arc::new(RwLock::new(EngineState::new(
+            workspace,
+            index,
+            Box::new(InMemoryStorage::new()),
+            Box::new(fs),
+        )));
+        let handler = make_handler(state);
+        let client = start_server(handler).await;
+
+        let listed = client
+            .peer()
+            .list_tools(Default::default())
+            .await
+            .expect("list_tools failed");
+        let descriptor = listed
+            .tools
+            .iter()
+            .find(|tool| tool.name == "tower_search_text")
+            .expect("tools/list must expose tower_search_text");
+        assert_eq!(descriptor.input_schema["required"], json!(["pattern"]));
+        assert_eq!(
+            descriptor.input_schema["examples"],
+            json!([
+                {
+                    "pattern": "needle",
+                    "scope": {"workspace": true, "dependencies": false}
+                },
+                {
+                    "pattern": "needle",
+                    "scope": {"workspace": false, "dependencies": true}
+                }
+            ])
+        );
+        assert!(
+            descriptor.input_schema["properties"].get("limit").is_none(),
+            "the public search descriptor must not expose the internal result cap"
+        );
+
+        let request = json!({"pattern": PATTERN});
+        assert!(request.get("scope").is_none());
+        assert!(request.get("limit").is_none());
+        let mut stderr = gag::BufferRedirect::stderr().expect("stderr capture must install");
+        let result = client
+            .peer()
+            .call_tool(
+                CallToolRequestParams::new("tower_search_text")
+                    .with_arguments(request.as_object().unwrap().clone()),
+            )
+            .await
+            .expect("invalid UTF-8 files must not turn text search into a protocol error");
+        assert_eq!(
+            result.is_error,
+            Some(false),
+            "invalid UTF-8 files must be skipped successfully: {result:?}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(first_text(&result)).unwrap(),
+            json!({
+                "matches": [
+                    {
+                        "path": "src/a.rs",
+                        "line_number": 2,
+                        "line_content": format!("{PATTERN} {VALID_LINE_SENTINEL}")
+                    },
+                    {
+                        "path": "src/z.rs",
+                        "line_number": 1,
+                        "line_content": format!("{PATTERN} omega")
+                    }
+                ]
+            })
+        );
+
+        client.cancel().await.expect("cancel failed");
+
+        let mut captured_stderr = String::new();
+        stderr
+            .read_to_string(&mut captured_stderr)
+            .expect("captured stderr must be readable");
+        for sentinel in [PATTERN, VALID_LINE_SENTINEL, INVALID_BYTES_SENTINEL] {
+            assert!(
+                !captured_stderr.contains(sentinel),
+                "public text search must not emit fixture sentinels to stderr"
+            );
+        }
+    });
+}
+
 // ── tower_global_replace ──────────────────────────────────────────────────────
 
 #[test]

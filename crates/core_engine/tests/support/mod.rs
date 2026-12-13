@@ -16,6 +16,11 @@ use core_engine::adapters::daemon::wire::{ClientRole, Handshake};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+// Wall-clock safety limits for the test processes, independent of the
+// simulated provider and operation deadlines exercised by the tests.
+pub const HARNESS_TIMEOUT: Duration = Duration::from_secs(45);
+pub const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
 pub const SEMANTIC_TOOLS: [&str; 4] = [
     "tower_semantic_reindex",
     "tower_semantic_search",
@@ -54,10 +59,38 @@ fn selected_binary() -> PathBuf {
         .unwrap_or_else(|| workspace_root().join("target/debug/tower"))
 }
 
+#[derive(Default)]
+struct Observations {
+    entries: Mutex<Vec<String>>,
+    changed: Condvar,
+}
+
+impl Observations {
+    fn record(&self, entry: String) {
+        self.entries.lock().unwrap().push(entry);
+        self.changed.notify_all();
+    }
+
+    fn wait_for(&self, count: usize, kind: &str) {
+        let (entries, _) = self
+            .changed
+            .wait_timeout_while(self.entries.lock().unwrap(), HARNESS_TIMEOUT, |entries| {
+                entries.len() < count
+            })
+            .unwrap();
+        let observed = entries.len();
+        drop(entries);
+        assert!(
+            observed >= count,
+            "provider {kind} {count} was not observed within {HARNESS_TIMEOUT:?} (received {observed})"
+        );
+    }
+}
+
 pub struct EmbeddingFixture {
     endpoint: String,
-    requests: Arc<Mutex<Vec<String>>>,
-    logs: Arc<Mutex<Vec<String>>>,
+    requests: Arc<Observations>,
+    logs: Arc<Observations>,
     replies: Arc<Mutex<VecDeque<EmbeddingReply>>>,
     stop: Option<mpsc::Sender<()>>,
     worker: Option<thread::JoinHandle<()>>,
@@ -86,8 +119,8 @@ impl EmbeddingFixture {
             .set_nonblocking(true)
             .expect("make embedding fixture nonblocking");
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let logs = Arc::new(Mutex::new(Vec::new()));
+        let requests = Arc::new(Observations::default());
+        let logs = Arc::new(Observations::default());
         let replies = Arc::new(Mutex::new(VecDeque::new()));
         let observed = Arc::clone(&requests);
         let observed_logs = Arc::clone(&logs);
@@ -108,7 +141,9 @@ impl EmbeddingFixture {
                         &sentinel,
                     ),
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::yield_now();
+                        if stop_rx.recv_timeout(Duration::from_millis(2)).is_ok() {
+                            break;
+                        }
                     }
                     Err(_) => break,
                 }
@@ -134,33 +169,19 @@ impl EmbeddingFixture {
     }
 
     pub fn requests(&self) -> Vec<String> {
-        self.requests.lock().unwrap().clone()
+        self.requests.entries.lock().unwrap().clone()
     }
 
     pub fn wait_for_requests(&self, count: usize) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while self.requests.lock().unwrap().len() < count {
-            assert!(
-                Instant::now() < deadline,
-                "provider request {count} was not observed"
-            );
-            thread::yield_now();
-        }
+        self.requests.wait_for(count, "request");
     }
 
     pub fn logs(&self) -> Vec<String> {
-        self.logs.lock().unwrap().clone()
+        self.logs.entries.lock().unwrap().clone()
     }
 
     pub fn wait_for_logs(&self, count: usize) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while self.logs.lock().unwrap().len() < count {
-            assert!(
-                Instant::now() < deadline,
-                "provider log {count} was not observed"
-            );
-            thread::yield_now();
-        }
+        self.logs.wait_for(count, "log");
     }
 
     pub fn enqueue(&self, replies: impl IntoIterator<Item = EmbeddingReply>) {
@@ -194,8 +215,8 @@ impl Drop for EmbeddingFixture {
 
 fn serve_embedding(
     mut stream: TcpStream,
-    requests: &Arc<Mutex<Vec<String>>>,
-    logs: &Arc<Mutex<Vec<String>>>,
+    requests: &Observations,
+    logs: &Observations,
     replies: &Arc<Mutex<VecDeque<EmbeddingReply>>>,
     sentinel: &str,
 ) {
@@ -226,10 +247,8 @@ fn serve_embedding(
         }
     }
     let request = String::from_utf8_lossy(&bytes).into_owned();
-    requests.lock().unwrap().push(request.clone());
-    logs.lock()
-        .unwrap()
-        .push(format!("provider request bytes={}", request.len()));
+    requests.record(request);
+    logs.record(format!("provider request bytes={}", bytes.len()));
     let body = bytes
         .windows(4)
         .position(|part| part == b"\r\n\r\n")
@@ -284,9 +303,7 @@ fn serve_embedding(
             write_response(&mut stream, "200 OK", &body)
         }
     }; // An expired client may close its socket before a held reply is released.
-    logs.lock()
-        .unwrap()
-        .push("provider response complete".to_owned());
+    logs.record("provider response complete".to_owned());
 }
 
 fn fixture_embedding(input: &str) -> [f64; 3] {
@@ -368,13 +385,20 @@ impl SemanticMcpHarness {
                 .join(".tower/extensions/semantic_context/extension.toml"),
         )
         .expect("install semantic manifest");
-        fs::copy(
-            workspace_root().join("target/debug/semantic_context_extension"),
+        // Share the executable across concurrent daemons even when the temporary
+        // workspace is on a different filesystem. Each daemon owns its store.
+        let executable = workspace_root().join("target/debug/semantic_context_extension");
+        assert!(
+            executable.is_file(),
+            "build semantic_context_extension before running semantic tests"
+        );
+        std::os::unix::fs::symlink(
+            executable,
             workspace
                 .path()
                 .join(".tower/extensions/semantic_context/semantic_context_extension"),
         )
-        .expect("install semantic binary");
+        .expect("link semantic binary");
         fs::write(
             workspace.path().join("src.rs"),
             "pub fn alpha_ranked_symbol() -> usize { 7 }\n",
@@ -420,6 +444,9 @@ impl SemanticMcpHarness {
             .arg(workspace.path())
             .arg("--extensions-dir")
             .arg(workspace.path().join(".tower/extensions"))
+            // Twenty daemons start concurrently in the multiplexing test.
+            .env("TOKIO_WORKER_THREADS", "2")
+            .env("RAYON_NUM_THREADS", "2")
             .env("SEMANTIC_TEST_API_KEY", "semantic-api-key-sentinel")
             .env("TOWER_SEMANTIC_TEST_CLOCK", &clock_path)
             .env("TOWER_SEMANTIC_TEST_OBSERVER", "1")
@@ -428,7 +455,7 @@ impl SemanticMcpHarness {
             .stderr(Stdio::from(stderr))
             .spawn()
             .expect("spawn semantic daemon");
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + HARNESS_TIMEOUT;
         let mut stream = loop {
             match UnixStream::connect(socket_path(workspace.path())) {
                 Ok(stream) => break stream,
@@ -437,13 +464,11 @@ impl SemanticMcpHarness {
                         Instant::now() < deadline,
                         "daemon socket unavailable: {error}"
                     );
-                    thread::yield_now();
+                    thread::sleep(POLL_INTERVAL);
                 }
             }
         };
-        stream
-            .set_read_timeout(Some(Duration::from_secs(15)))
-            .unwrap();
+        stream.set_read_timeout(Some(HARNESS_TIMEOUT)).unwrap();
         stream
             .write_all(Handshake::new(ClientRole::Mcp).to_line().as_bytes())
             .unwrap();
@@ -485,7 +510,7 @@ impl SemanticMcpHarness {
     }
 
     pub fn await_semantic_tools(&mut self) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + HARNESS_TIMEOUT;
         loop {
             let response = self.list_tools();
             let tools = response["result"]["tools"]
@@ -504,7 +529,7 @@ impl SemanticMcpHarness {
                 "semantic tools not published: {response}\ndaemon stderr: {}",
                 self.stderr()
             );
-            thread::yield_now();
+            thread::sleep(POLL_INTERVAL);
         }
     }
 
@@ -582,14 +607,14 @@ impl SemanticMcpHarness {
 
     pub fn await_semantic_observation(&self, marker: &str) {
         let expected = format!("semantic-test-observer {marker}");
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + HARNESS_TIMEOUT;
         while !self.stderr().contains(&expected) {
             assert!(
                 Instant::now() < deadline,
                 "semantic observation {expected:?} was not emitted: {}",
                 self.stderr()
             );
-            thread::yield_now();
+            thread::sleep(POLL_INTERVAL);
         }
     }
 
