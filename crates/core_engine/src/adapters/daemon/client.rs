@@ -1115,7 +1115,7 @@ mod external_query_tests {
         // A missing daemon timeout must not quietly acquire a finite default in
         // the legacy, otherwise-unbounded connect-or-spawn API.
         assert!(
-            crate::adapters::config::load(workspace.path())
+            crate::adapters::config::load_with_user(workspace.path(), None)
                 .expect("default configuration loads")
                 .daemon
                 .connection_timeout()

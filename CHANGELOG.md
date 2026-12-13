@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A user-level configuration is read before the workspace one: `$XDG_CONFIG_HOME/tower/config.toml`, else `~/.config/tower/config.toml`. A key set in both files keeps the workspace value, and tables merge key by key, so a default applies to every workspace until one overrides it.
+
 ### Fixed
 
 - Workspace reconciliation skips files and directories deleted while it runs, instead of failing and leaving the index stale until the next attempt. Build tools that create and delete temporary files under a watched directory no longer make every catch-up fail.

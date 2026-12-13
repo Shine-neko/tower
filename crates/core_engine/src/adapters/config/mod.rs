@@ -1,5 +1,10 @@
 //! Local project configuration: `<workspace>/.tower/config.toml`.
 //!
+//! A user-level file is read first, so a default set once applies to every
+//! workspace: `$XDG_CONFIG_HOME/tower/config.toml`, else
+//! `~/.config/tower/config.toml`. A key set in both files takes the workspace
+//! value; tables merge key by key, deeper settings included.
+//!
 //! Infrastructure concern (reads `std::fs`, parses `toml`). Lives in `adapters/`;
 //! the domain never imports it. First feature: disabling extensions by manifest name.
 //! Second feature (spec 13a): `[formatter.tools.<id>]` for external formatters.
@@ -21,6 +26,8 @@ pub use lsp::{LspConfig, LspServerConfig, parse_lsp_config};
 pub use shell::{AllowedCommand, ShellConfig, ShellConfigurationReason};
 
 use std::collections::BTreeMap;
+use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -865,6 +872,12 @@ pub enum ConfigError {
         path: PathBuf,
         source: toml::de::Error,
     },
+    /// The user-level and workspace files could not be merged back into a
+    /// document.
+    Merge {
+        path: PathBuf,
+        source: toml::ser::Error,
+    },
     InvalidDaemonDeadline {
         field: &'static str,
         value: u64,
@@ -943,6 +956,9 @@ impl std::fmt::Display for ConfigError {
             }
             ConfigError::Parse { path, source } => {
                 write!(f, "invalid config {}: {source}", path.display())
+            }
+            ConfigError::Merge { path, source } => {
+                write!(f, "cannot merge config into {}: {source}", path.display())
             }
             ConfigError::InvalidDaemonDeadline { field, value } => {
                 write!(f, "invalid daemon deadline {field}: {value}")
@@ -1030,65 +1046,181 @@ impl std::fmt::Display for ConfigError {
     }
 }
 
-/// Load `<workspace_root>/.tower/config.toml`.
+/// Load the configuration that applies to `workspace_root`: the user-level
+/// file first, then `<workspace_root>/.tower/config.toml` over it.
 ///
-/// Missing file → `Ok(TowerConfig::default())`. Present but unreadable or
+/// No file at all → `Ok(TowerConfig::default())`. A file that is unreadable or
 /// invalid → `Err`.
 pub fn load(workspace_root: &Path) -> Result<TowerConfig, ConfigError> {
-    load_with_path_canonicalizer(workspace_root, |path| fs::canonicalize(path))
+    load_with_user(workspace_root, user_config_path().as_deref())
 }
 
-/// Loads configuration with its external path-resolution boundary supplied by
-/// the caller. Production uses [`fs::canonicalize`]; co-located tests can
-/// deterministically exercise OS failures that cannot be made portable by
-/// changing filesystem permissions.
-fn load_with_path_canonicalizer(
+/// [`load`] with the user-level path supplied by the caller. `None` reads no
+/// user file, so a test never observes the developer's own configuration.
+///
+/// Tests in other crates and integration tests call this with `None`; the
+/// merged result is the same as `load` when both files are named explicitly.
+pub fn load_with_user(
     workspace_root: &Path,
-    canonicalize_path: impl Fn(&Path) -> io::Result<PathBuf>,
+    user_path: Option<&Path>,
 ) -> Result<TowerConfig, ConfigError> {
-    let path = workspace_root.join(".tower").join("config.toml");
-    let contents = match fs::read_to_string(&path) {
-        Ok(contents) => contents,
-        Err(source) if source.kind() == io::ErrorKind::NotFound => {
-            return Ok(TowerConfig::default());
-        }
-        Err(source) => return Err(ConfigError::Io { path, source }),
-    };
+    load_with_path_canonicalizer(workspace_root, user_path, |path| fs::canonicalize(path))
+}
 
-    // TOML has no null value, but this field has a stricter public error
-    // contract than a generic syntax failure. Classify the assignment before
-    // parsing while accepting TOML-equivalent quoted keys and comments.
-    if agent_memory_provider_timeout_is_null(&contents) {
+/// Path of the user-level configuration, read before the workspace one:
+/// `$XDG_CONFIG_HOME/tower/config.toml`, else `~/.config/tower/config.toml`.
+/// `None` when neither variable names a directory.
+pub fn user_config_path() -> Option<PathBuf> {
+    user_config_path_from(env::var_os("XDG_CONFIG_HOME"), env::var_os("HOME"))
+}
+
+fn user_config_path_from(
+    xdg_config_home: Option<OsString>,
+    home: Option<OsString>,
+) -> Option<PathBuf> {
+    // The XDG Base Directory Specification ignores a relative XDG_CONFIG_HOME:
+    // resolving it against the launch directory would make the file location
+    // depend on where tower happened to start.
+    let xdg_config_home =
+        non_empty(xdg_config_home).filter(|directory| Path::new(directory).is_absolute());
+    let base = match xdg_config_home {
+        Some(directory) => PathBuf::from(directory),
+        None => PathBuf::from(non_empty(home)?).join(".config"),
+    };
+    Some(base.join("tower").join("config.toml"))
+}
+
+fn non_empty(value: Option<OsString>) -> Option<OsString> {
+    value.filter(|value| !value.is_empty())
+}
+
+/// TOML has no null value, but `agent_memory.provider.timeout_ms` has a
+/// stricter public error contract than a generic syntax failure. Checked on
+/// each file, so the message names the value even when a second file merges in.
+fn reject_null_agent_memory_timeout(contents: &str) -> Result<(), ConfigError> {
+    if agent_memory_provider_timeout_is_null(contents) {
         return Err(invalid_agent_memory(
             "agent_memory.provider.timeout_ms",
             AgentMemoryConfigurationReason::InvalidProviderTimeout,
         ));
     }
+    Ok(())
+}
 
-    let raw: toml::Value = toml::from_str(&contents).map_err(|source| {
-        shell_parse_error(&contents, &source).unwrap_or_else(|| ConfigError::Parse {
-            path: path.clone(),
-            source: timeout_parse_error(&contents, &source).unwrap_or(source),
-        })
-    })?;
-
-    if let Some(plugins) = raw.get("plugins") {
-        let table = plugins.as_table();
-        let has_disabled = table.is_some_and(|plugins| plugins.contains_key("disabled"));
-        let has_formatter = table.is_some_and(|plugins| plugins.contains_key("formatter"));
-        let replacements = match (has_disabled, has_formatter) {
-            (true, false) => vec!["[extensions] disabled"],
-            (false, true) => vec!["[formatter.tools.<id>]"],
-            _ => vec!["[extensions] disabled", "[formatter.tools.<id>]"],
-        };
-
-        return Err(ConfigError::LegacySection {
-            path,
-            section: "[plugins]",
-            replacements,
-        });
+/// The configuration text that applies to `workspace_root`, with the path to
+/// name in an error. `None` when no file exists.
+fn effective_source_with_user(
+    workspace_root: &Path,
+    user_path: Option<&Path>,
+) -> Result<Option<(String, PathBuf)>, ConfigError> {
+    let workspace_path = workspace_root.join(".tower").join("config.toml");
+    let workspace = read_optional(&workspace_path)?;
+    let user = match user_path {
+        Some(path) => read_optional(path)?,
+        None => None,
+    };
+    // Check each source before the merge: an overridden user array is discarded
+    // by the merge, and an error must still name the file that holds it.
+    if let (Some(contents), Some(path)) = (user.as_deref(), user_path) {
+        parse_source(contents, path)?;
     }
+    if let Some(contents) = workspace.as_deref() {
+        parse_source(contents, &workspace_path)?;
+    }
+    match (user, workspace) {
+        (None, None) => Ok(None),
+        (None, Some(workspace)) => Ok(Some((workspace, workspace_path))),
+        (Some(user), None) => Ok(Some((
+            user,
+            user_path.map_or(workspace_path, Path::to_path_buf),
+        ))),
+        (Some(user), Some(workspace)) => {
+            let merged = merge_documents(&user, &workspace, user_path, &workspace_path)?;
+            Ok(Some((merged, workspace_path)))
+        }
+    }
+}
 
+/// Parses one source file and attributes every error to `path`: an unknown key,
+/// an invalid value, a legacy section. A required field is not a fault yet:
+/// `[lsp.<language>]` and `[lint.<language>]` merge key by key, so the other
+/// file may supply it. The merged document is parsed again, and a field absent
+/// from both files still fails there.
+fn parse_source(contents: &str, path: &Path) -> Result<(), ConfigError> {
+    reject_null_agent_memory_timeout(contents)?;
+    let raw = parse_document(contents, path)?;
+    reject_legacy_plugins(&raw, path)?;
+    reject_non_json_initialize(&raw)?;
+    check_projects_schema(&raw, path)?;
+    let parsed: Result<TowerConfig, toml::de::Error> = raw.try_into();
+    match parsed {
+        Ok(_) => Ok(()),
+        Err(source) if is_missing_required_field(&source) => Ok(()),
+        Err(source) => Err(ConfigError::Parse {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// `shortcut:` serde reports a missing required field as text and gives no error
+/// kind to match on. A toml or serde upgrade that rewords it makes
+/// `a_partial_lsp_override_inherits_the_fields_the_other_file_supplies` fail, so
+/// add the new wording here.
+fn is_missing_required_field(error: &toml::de::Error) -> bool {
+    error.message().starts_with("missing field")
+}
+
+/// Rejects an unknown key in `[projects]` or in one `[[projects.queryable]]`
+/// entry before the merge. A workspace array replaces the user one, so the
+/// offending key would otherwise disappear without naming its file. Path
+/// resolution and duplicate checks stay on the merged configuration.
+fn check_projects_schema(raw: &toml::Value, path: &Path) -> Result<(), ConfigError> {
+    let Some(projects) = raw.get("projects") else {
+        return Ok(());
+    };
+    let _: RawProjectsConfig =
+        projects
+            .clone()
+            .try_into()
+            .map_err(|source| ConfigError::Parse {
+                path: path.to_path_buf(),
+                source,
+            })?;
+    Ok(())
+}
+
+/// Parses TOML text, keeping the diagnoses that name a specific field.
+fn parse_document(contents: &str, path: &Path) -> Result<toml::Value, ConfigError> {
+    toml::from_str(contents).map_err(|source| {
+        shell_parse_error(contents, &source).unwrap_or_else(|| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source: timeout_parse_error(contents, &source).unwrap_or(source),
+        })
+    })
+}
+
+fn reject_legacy_plugins(raw: &toml::Value, path: &Path) -> Result<(), ConfigError> {
+    let Some(plugins) = raw.get("plugins") else {
+        return Ok(());
+    };
+    let table = plugins.as_table();
+    let has_disabled = table.is_some_and(|plugins| plugins.contains_key("disabled"));
+    let has_formatter = table.is_some_and(|plugins| plugins.contains_key("formatter"));
+    let replacements = match (has_disabled, has_formatter) {
+        (true, false) => vec!["[extensions] disabled"],
+        (false, true) => vec!["[formatter.tools.<id>]"],
+        _ => vec!["[extensions] disabled", "[formatter.tools.<id>]"],
+    };
+
+    Err(ConfigError::LegacySection {
+        path: path.to_path_buf(),
+        section: "[plugins]",
+        replacements,
+    })
+}
+
+fn reject_non_json_initialize(raw: &toml::Value) -> Result<(), ConfigError> {
     if raw
         .get("extensions")
         .and_then(|extensions| extensions.get("initialize"))
@@ -1099,6 +1231,73 @@ fn load_with_path_canonicalizer(
             reason: ExtensionConfigurationReason::NonJsonInitializeValue,
         });
     }
+    Ok(())
+}
+
+fn read_optional(path: &Path) -> Result<Option<String>, ConfigError> {
+    match fs::read_to_string(path) {
+        Ok(contents) => Ok(Some(contents)),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// Renders `workspace` over `user`: a key in both keeps the workspace value, a
+/// table in both merges its entries.
+fn merge_documents(
+    user: &str,
+    workspace: &str,
+    user_path: Option<&Path>,
+    workspace_path: &Path,
+) -> Result<String, ConfigError> {
+    let user = parse_document(user, user_path.unwrap_or(workspace_path))?;
+    let workspace = parse_document(workspace, workspace_path)?;
+    toml::to_string(&overlay(user, workspace)).map_err(|source| ConfigError::Merge {
+        path: workspace_path.to_path_buf(),
+        source,
+    })
+}
+
+fn overlay(base: toml::Value, over: toml::Value) -> toml::Value {
+    match (base, over) {
+        (toml::Value::Table(mut base), toml::Value::Table(over)) => {
+            for (key, value) in over {
+                let merged = match base.remove(&key) {
+                    Some(existing) => overlay(existing, value),
+                    None => value,
+                };
+                base.insert(key, merged);
+            }
+            toml::Value::Table(base)
+        }
+        (_, over) => over,
+    }
+}
+
+/// Loads configuration with its external path-resolution boundary supplied by
+/// the caller. Production uses [`fs::canonicalize`]; co-located tests can
+/// deterministically exercise OS failures that cannot be made portable by
+/// changing filesystem permissions.
+fn load_with_path_canonicalizer(
+    workspace_root: &Path,
+    user_path: Option<&Path>,
+    canonicalize_path: impl Fn(&Path) -> io::Result<PathBuf>,
+) -> Result<TowerConfig, ConfigError> {
+    let (contents, path) = match effective_source_with_user(workspace_root, user_path)? {
+        Some(found) => found,
+        None => return Ok(TowerConfig::default()),
+    };
+
+    reject_null_agent_memory_timeout(&contents)?;
+
+    let raw = parse_document(&contents, &path)?;
+
+    reject_legacy_plugins(&raw, &path)?;
+
+    reject_non_json_initialize(&raw)?;
 
     validate_timeout_values(&raw).map_err(|source| ConfigError::Parse {
         path: path.clone(),
@@ -2301,6 +2500,12 @@ mod tests {
         fs::write(dir.join("config.toml"), body).unwrap();
     }
 
+    /// The production loader without the user file: a developer's own
+    /// `~/.config/tower/config.toml` must not change what a test observes.
+    fn load(workspace_root: &Path) -> Result<TowerConfig, ConfigError> {
+        load_with_user(workspace_root, None)
+    }
+
     fn assert_invalid_semantic_context(
         body: &str,
         expected_field: &'static str,
@@ -2841,6 +3046,325 @@ mod tests {
     }
 
     #[test]
+    fn user_config_path_follows_xdg_then_home() {
+        let xdg = user_config_path_from(Some("/etc/xdg".into()), Some("/home/me".into()));
+        assert_eq!(xdg, Some(PathBuf::from("/etc/xdg/tower/config.toml")));
+        let home = user_config_path_from(None, Some("/home/me".into()));
+        assert_eq!(
+            home,
+            Some(PathBuf::from("/home/me/.config/tower/config.toml"))
+        );
+        let empty_xdg = user_config_path_from(Some("".into()), Some("/home/me".into()));
+        assert_eq!(
+            empty_xdg,
+            Some(PathBuf::from("/home/me/.config/tower/config.toml"))
+        );
+        let relative_xdg = user_config_path_from(Some("xdg".into()), Some("/home/me".into()));
+        assert_eq!(
+            relative_xdg,
+            Some(PathBuf::from("/home/me/.config/tower/config.toml")),
+            "a relative XDG_CONFIG_HOME is ignored"
+        );
+        assert_eq!(user_config_path_from(Some("xdg".into()), None), None);
+        assert_eq!(user_config_path_from(None, None), None);
+    }
+
+    #[test]
+    fn user_configuration_merges_under_the_workspace_one() {
+        let workspace = tempdir().unwrap();
+        write_config(workspace.path(), "[daemon]\nconnection_timeout_secs = 7\n");
+        let user = workspace.path().join("user.toml");
+        fs::write(
+            &user,
+            "[daemon]\nidle_timeout_secs = 5\nconnection_timeout_secs = 99\n",
+        )
+        .unwrap();
+
+        let (merged, path) = effective_source_with_user(workspace.path(), Some(&user))
+            .unwrap()
+            .unwrap();
+        assert_eq!(path, workspace.path().join(".tower").join("config.toml"));
+
+        let config: TowerConfig = toml::from_str(&merged).unwrap();
+        assert_eq!(
+            config.daemon.idle_timeout_secs, 5,
+            "only the user file sets it"
+        );
+        assert_eq!(
+            config.daemon.connection_timeout_secs,
+            Some(7),
+            "the workspace file wins the conflict"
+        );
+    }
+
+    #[test]
+    fn user_configuration_stands_alone_when_the_workspace_has_none() {
+        let workspace = tempdir().unwrap();
+        let user = workspace.path().join("user.toml");
+        fs::write(&user, "[daemon]\nidle_timeout_secs = 5\n").unwrap();
+
+        let (merged, path) = effective_source_with_user(workspace.path(), Some(&user))
+            .unwrap()
+            .unwrap();
+        assert_eq!(path, user);
+        let config: TowerConfig = toml::from_str(&merged).unwrap();
+        assert_eq!(config.daemon.idle_timeout_secs, 5);
+    }
+
+    #[test]
+    fn user_unknown_key_names_the_user_file() {
+        let workspace = tempdir().unwrap();
+        write_config(workspace.path(), "[daemon]\nidle_timeout_secs = 5\n");
+        let user = workspace.path().join("user.toml");
+        fs::write(&user, "[daemon]\nbogus_key = 1\n").unwrap();
+
+        match load_with_user(workspace.path(), Some(&user)) {
+            Err(ConfigError::Parse { path, source }) => {
+                assert_eq!(path, user);
+                assert!(source.to_string().contains("bogus_key"), "{source}");
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn workspace_unknown_key_names_the_workspace_file() {
+        let workspace = tempdir().unwrap();
+        write_config(workspace.path(), "[daemon]\nbogus_key = 1\n");
+        let user = workspace.path().join("user.toml");
+        fs::write(&user, "[daemon]\nidle_timeout_secs = 5\n").unwrap();
+
+        match load_with_user(workspace.path(), Some(&user)) {
+            Err(ConfigError::Parse { path, source }) => {
+                assert_eq!(path, workspace.path().join(".tower").join("config.toml"));
+                assert!(source.to_string().contains("bogus_key"), "{source}");
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn user_unknown_key_is_rejected_when_the_workspace_overrides_its_array() {
+        let workspace = tempdir().unwrap();
+        write_config(workspace.path(), "[shell]\ncommands = []\n");
+        let user = workspace.path().join("user.toml");
+        fs::write(
+            &user,
+            "[[shell.commands]]\nname = \"spellcheck\"\nargv = [\"true\"]\ntimeout_sec = 5\n",
+        )
+        .unwrap();
+
+        match load_with_user(workspace.path(), Some(&user)) {
+            Err(ConfigError::Parse { path, source }) => {
+                assert_eq!(path, user);
+                assert!(source.to_string().contains("timeout_sec"), "{source}");
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_user_project_unknown_key_is_rejected_when_the_workspace_empties_the_array() {
+        let workspace = tempdir().unwrap();
+        write_config(workspace.path(), "[projects]\nqueryable = []\n");
+        let user = workspace.path().join("user.toml");
+        fs::write(
+            &user,
+            "[[projects.queryable]]\nid = \"q\"\nname = \"Q\"\npath = \"../q\"\ntypo = 1\n",
+        )
+        .unwrap();
+
+        match load_with_user(workspace.path(), Some(&user)) {
+            Err(ConfigError::Parse { path, source }) => {
+                assert_eq!(path, user);
+                assert!(source.to_string().contains("typo"), "{source}");
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_user_project_unknown_key_names_the_user_file() {
+        let workspace = tempdir().unwrap();
+        write_config(workspace.path(), "[daemon]\nidle_timeout_secs = 15\n");
+        let user = workspace.path().join("user.toml");
+        fs::write(&user, "[projects]\nbogus_key = 1\n").unwrap();
+
+        match load_with_user(workspace.path(), Some(&user)) {
+            Err(ConfigError::Parse { path, source }) => {
+                assert_eq!(path, user);
+                assert!(source.to_string().contains("bogus_key"), "{source}");
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_user_file_can_configure_a_language_server() {
+        let workspace = tempdir().unwrap();
+        let user = workspace.path().join("user.toml");
+        fs::write(
+            &user,
+            "[lsp.rust]\ncommand = \"rust-analyzer\"\nextensions = [\"rs\"]\n",
+        )
+        .unwrap();
+        write_config(workspace.path(), "[daemon]\nidle_timeout_secs = 5\n");
+
+        let config = load_with_user(workspace.path(), Some(&user))
+            .expect("a user-level [lsp] table merged with a valid workspace file loads");
+        assert!(
+            config.lsp.servers.contains_key("rust"),
+            "the host serializes this map into the LSP initialize payload"
+        );
+    }
+
+    #[test]
+    fn a_partial_lsp_override_inherits_the_fields_the_other_file_supplies() {
+        let workspace = tempdir().unwrap();
+        write_config(workspace.path(), "[lsp.rust]\nargs = [\"--stdio\"]\n");
+        let user = workspace.path().join("user.toml");
+        fs::write(
+            &user,
+            "[lsp.rust]\ncommand = \"/nonexistent/fake-lsp\"\nextensions = [\"rs\"]\n",
+        )
+        .unwrap();
+
+        let config = load_with_user(workspace.path(), Some(&user))
+            .expect("the workspace file may set only args");
+        let server = &config.lsp.servers["rust"];
+        assert_eq!(server.command, "/nonexistent/fake-lsp");
+        assert_eq!(server.extensions, ["rs"]);
+        assert_eq!(server.args, ["--stdio"]);
+
+        write_config(
+            workspace.path(),
+            "[lsp.rust]\ncommand = \"/usr/bin/other-lsp\"\n",
+        );
+        let config = load_with_user(workspace.path(), Some(&user))
+            .expect("the workspace file may override only command");
+        let server = &config.lsp.servers["rust"];
+        assert_eq!(server.command, "/usr/bin/other-lsp");
+        assert_eq!(server.extensions, ["rs"]);
+        assert!(server.args.is_empty());
+    }
+
+    #[test]
+    fn a_partial_lint_override_inherits_the_fields_the_other_file_supplies() {
+        let workspace = tempdir().unwrap();
+        write_config(workspace.path(), "[lint.rust]\ntimeout_secs = 5\n");
+        let user = workspace.path().join("user.toml");
+        fs::write(
+            &user,
+            "[lint.rust]\ncommand = \"clippy\"\nextensions = [\"rs\"]\nformat = \"rustc-json\"\ntarget = \"append\"\n",
+        )
+        .unwrap();
+
+        let config = load_with_user(workspace.path(), Some(&user))
+            .expect("the workspace file may set only timeout_secs");
+        let command = &config.lint.commands["rust"];
+        assert_eq!(command.command, "clippy");
+        assert_eq!(command.extensions, ["rs"]);
+        assert_eq!(command.timeout_secs, Some(5));
+    }
+
+    #[test]
+    fn a_partial_workspace_override_keeps_the_values_it_does_not_name() {
+        let workspace = tempdir().unwrap();
+        write_config(workspace.path(), "[shell]\ntimeout_secs = 20\n");
+        let user = workspace.path().join("user.toml");
+        fs::write(
+            &user,
+            "[shell]\nenabled = true\nstdout_max_bytes = 65536\nstderr_max_bytes = 65536\n[[shell.commands]]\nname = \"ok\"\nargv = [\"true\"]\n",
+        )
+        .unwrap();
+
+        let config = load_with_user(workspace.path(), Some(&user))
+            .expect("a workspace file may set only the keys it overrides");
+        assert_eq!(config.shell.timeout_secs, 20);
+        assert_eq!(config.shell.commands.len(), 1);
+    }
+
+    #[test]
+    fn validation_that_needs_both_files_runs_on_the_merge() {
+        let workspace = tempdir().unwrap();
+        write_config(
+            workspace.path(),
+            "[lsp.rust]\ncommand = \"rust-analyzer\"\nextensions = [\"rs\"]\n",
+        );
+        let user = workspace.path().join("user.toml");
+        fs::write(&user, "[extensions]\nrequest_timeout_secs = 1\n").unwrap();
+
+        assert!(matches!(
+            load_with_user(workspace.path(), Some(&user)),
+            Err(ConfigError::InvalidLspDiagnosticsDeadline {
+                request_timeout_secs: 1,
+                required_margin_secs: 1,
+            })
+        ));
+    }
+
+    #[test]
+    fn timeout_diagnostics_match_whether_or_not_a_user_file_exists() {
+        let invalid = max_seconds_with_representable_millis() + 1;
+        for (body, field) in [
+            (
+                "[shell]\nenabled = true\ntimeout_secs = 18446744073709551615\nstdout_max_bytes = 65536\nstderr_max_bytes = 65536\n[[shell.commands]]\nname = \"ok\"\nargv = [\"true\"]\n"
+                    .to_owned(),
+                "shell.timeout_secs",
+            ),
+            (
+                format!("[extensions]\nrequest_timeout_secs = {invalid}\n"),
+                "extensions.request_timeout_secs",
+            ),
+            (
+                format!(
+                    "[formatter.tools.rustfmt]\nargv = [\"rustfmt\"]\nextensions = [\"rs\"]\ntimeout_secs = {invalid}\n"
+                ),
+                "formatter.tools.rustfmt.timeout_secs",
+            ),
+            (
+                format!(
+                    "[lint.rust]\ncommand = \"cargo\"\ntimeout_secs = {invalid}\nextensions = [\"rs\"]\nformat = \"rustc-json\"\ntarget = \"append\"\n"
+                ),
+                "lint.rust.timeout_secs",
+            ),
+            (
+                format!(
+                    "[debug.rust]\nextensions = [\"rs\"]\ncommand = \"lldb-dap\"\nadapter_type = \"lldb\"\ndefault_timeout_secs = {invalid}\nidle_ttl_secs = 300\n"
+                ),
+                "debug.rust.default_timeout_secs",
+            ),
+        ] {
+            let workspace = tempdir().unwrap();
+            write_config(workspace.path(), &body);
+            let alone = load_with_user(workspace.path(), None)
+                .expect_err("an invalid timeout must fail the load")
+                .to_string();
+
+            let user = workspace.path().join("user.toml");
+            fs::write(&user, "").unwrap();
+            let merged = load_with_user(workspace.path(), Some(&user))
+                .expect_err("an empty user file must not change the diagnosis")
+                .to_string();
+
+            assert_eq!(alone, merged, "{field}: {alone}");
+            assert!(alone.contains(field), "{field}: {alone}");
+        }
+    }
+
+    #[test]
+    fn user_configuration_parse_error_names_the_user_file() {
+        let workspace = tempdir().unwrap();
+        let user = workspace.path().join("user.toml");
+        fs::write(&user, "[daemon\n").unwrap();
+
+        match load_with_user(workspace.path(), Some(&user)) {
+            Err(ConfigError::Parse { path, .. }) => assert_eq!(path, user),
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
     fn dependency_configuration_parses_explicit_settings_and_defaults() {
         let fixture = tempdir().unwrap();
         let workspace = fixture.path().join("workspace");
@@ -3030,7 +3554,7 @@ path = "../library-src"
             workspace.path(),
             "[[dependencies.roots]]\nid = \"unreadable\"\npath = \"unreadable-root\"\n",
         );
-        let error = load_with_path_canonicalizer(workspace.path(), |path| {
+        let error = load_with_path_canonicalizer(workspace.path(), None, |path| {
             if path == unreadable {
                 Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -3155,7 +3679,7 @@ path = "../library-src"
             workspace.path(),
             "[[dependencies.roots]]\nid = \"unreadable\"\npath = \"vendor/unreadable\"\n",
         );
-        let config = load_with_path_canonicalizer(workspace.path(), |path| {
+        let config = load_with_path_canonicalizer(workspace.path(), None, |path| {
             if path == unreadable {
                 Err(io::Error::from(io::ErrorKind::PermissionDenied))
             } else {
@@ -3253,7 +3777,7 @@ path = "../library-src"
         let workspace = tempdir().unwrap();
         write_config(workspace.path(), "[extensions]\ndisabled = [\"ast\"]\n");
 
-        let config = load_with_path_canonicalizer(workspace.path(), |_| {
+        let config = load_with_path_canonicalizer(workspace.path(), None, |_| {
             panic!("zero dependency roots must not invoke path canonicalization")
         })
         .expect("unrelated configuration must load without dependency discovery");
@@ -4514,7 +5038,7 @@ path = "{}"
                 privacy_sentinel.display(),
             ),
         );
-        let error = load_with_path_canonicalizer(tmp.path(), |path| {
+        let error = load_with_path_canonicalizer(tmp.path(), None, |path| {
             if path == permission_denied_path {
                 Err(io::Error::from(io::ErrorKind::PermissionDenied))
             } else {
