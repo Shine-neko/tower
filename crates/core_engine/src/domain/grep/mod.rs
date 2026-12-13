@@ -145,6 +145,32 @@ impl<'a> TextSearch<'a> {
     /// - Binary / non-UTF-8 files are skipped without panicking (UN2).
     /// - Results are sorted by `(path, line_number)` for determinism (AC1).
     pub fn search(&self, pattern: &str, cap: Option<usize>) -> Result<Vec<Match>, DomainError> {
+        self.search_with_validation(pattern, cap, validate_utf8)
+    }
+
+    fn search_with_validation<V>(
+        &self,
+        pattern: &str,
+        cap: Option<usize>,
+        validate_utf8: V,
+    ) -> Result<Vec<Match>, DomainError>
+    where
+        V: Fn(&[u8]) -> Result<(), std::str::Utf8Error> + Sync,
+    {
+        self.search_with_observers(pattern, cap, validate_utf8, || {})
+    }
+
+    fn search_with_observers<V, D>(
+        &self,
+        pattern: &str,
+        cap: Option<usize>,
+        validate_utf8: V,
+        candidate_demand: D,
+    ) -> Result<Vec<Match>, DomainError>
+    where
+        V: Fn(&[u8]) -> Result<(), std::str::Utf8Error> + Sync,
+        D: Fn() + Sync,
+    {
         let file_ids: Vec<FileId> = self.workspace.all_file_ids();
 
         // Shared match counter for the early-stop cap (OP1).
@@ -179,45 +205,23 @@ impl<'a> TextSearch<'a> {
                     Err(_) => return vec![],
                 };
 
-                // The lines holding the pattern, found in the bytes; most
-                // files have none and cost only that scan.
-                let lines = matching_lines(&bytes, &finder, pattern.as_bytes());
-                if lines.is_empty() {
+                let Some(first_candidate) = finder.find(&bytes) else {
                     return vec![];
-                }
-                // Skip binary files (UN2, policy: skip): checked only for the
-                // files that match, as the whole file must be UTF-8.
-                if std::str::from_utf8(&bytes).is_err() {
+                };
+                if validate_utf8(&bytes).is_err() {
                     return vec![];
                 }
 
-                let mut file_matches: Vec<Match> = Vec::new();
-                for (zero_idx, line) in lines {
-                    if counter.load(Ordering::Relaxed) >= effective_cap {
-                        break;
-                    }
-                    if counter
-                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                            (current < effective_cap).then_some(current + 1)
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                    // Saturate at u32::MAX rather than panicking in a Rayon
-                    // worker thread (UN2 / panic-free contract). A file with
-                    // 4 billion lines is pathological; saturating is correct
-                    // enough for any real input.
-                    let line_number = (zero_idx as u64 + 1).min(u64::from(u32::MAX)) as u32;
-                    file_matches.push(Match {
-                        path: path.clone(),
-                        line_number,
-                        // Valid: the file is, and lines end at ASCII bytes.
-                        line_content: String::from_utf8_lossy(line).into_owned(),
-                        file_id,
-                    });
-                }
-                file_matches
+                collect_candidates(
+                    CandidateDemand::new(
+                        CandidateLines::new(&bytes, pattern.as_bytes(), first_candidate),
+                        &candidate_demand,
+                    ),
+                    &path,
+                    file_id,
+                    &counter,
+                    effective_cap,
+                )
             })
             .collect();
 
@@ -228,59 +232,146 @@ impl<'a> TextSearch<'a> {
     }
 }
 
-/// The lines of `bytes` holding `pattern`, as `str::lines` splits them (on
-/// `\n`, a `\r` right before it taken off) and `str::contains` matches them:
-/// their zero-based index and bytes. Only the lines around an occurrence
-/// `finder` finds are looked at, so a file without the pattern costs a
-/// single SIMD scan. The empty pattern matches every line.
-fn matching_lines<'t>(
-    bytes: &'t [u8],
-    finder: &memchr::memmem::Finder<'_>,
-    pattern: &[u8],
-) -> Vec<(usize, &'t [u8])> {
-    let mut found = Vec::new();
-    let (mut line_start, mut line_index, mut from) = (0, 0, 0);
-    while from < bytes.len() {
-        let at = if pattern.is_empty() {
-            from
-        } else {
-            match finder.find(&bytes[from..]) {
-                Some(offset) => from + offset,
-                None => break,
+fn validate_utf8(bytes: &[u8]) -> Result<(), std::str::Utf8Error> {
+    std::str::from_utf8(bytes).map(|_| ())
+}
+
+struct CandidateLines<'a> {
+    bytes: &'a [u8],
+    finder: memchr::memmem::Finder<'a>,
+    next_candidate: Option<usize>,
+    line_start: usize,
+    line_index: usize,
+}
+
+impl<'a> CandidateLines<'a> {
+    fn new(bytes: &'a [u8], pattern: &'a [u8], first_candidate: usize) -> Self {
+        Self {
+            bytes,
+            finder: memchr::memmem::Finder::new(pattern),
+            next_candidate: (!bytes.is_empty()).then_some(first_candidate),
+            line_start: 0,
+            line_index: 0,
+        }
+    }
+}
+
+impl<'a> Iterator for CandidateLines<'a> {
+    type Item = (usize, &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some(candidate) = self.next_candidate {
+            let skipped = &self.bytes[self.line_start..candidate];
+            self.line_index += memchr::memchr_iter(b'\n', skipped).count();
+            if let Some(last_newline) = memchr::memrchr(b'\n', skipped) {
+                self.line_start += last_newline + 1;
             }
+
+            let line_end = memchr::memchr(b'\n', &self.bytes[candidate..])
+                .map_or(self.bytes.len(), |offset| candidate + offset);
+            let mut line = &self.bytes[self.line_start..line_end];
+            if line_end < self.bytes.len()
+                && let Some(without_carriage_return) = line.strip_suffix(b"\r")
+            {
+                line = without_carriage_return;
+            }
+
+            let current_line_index = self.line_index;
+            if line_end == self.bytes.len() {
+                self.next_candidate = None;
+            } else {
+                self.line_start = line_end + 1;
+                self.line_index += 1;
+                self.next_candidate = if self.line_start == self.bytes.len() {
+                    None
+                } else {
+                    self.finder
+                        .find(&self.bytes[self.line_start..])
+                        .map(|offset| self.line_start + offset)
+                };
+            }
+
+            if self.finder.find(line).is_some() {
+                return Some((current_line_index, line));
+            }
+        }
+
+        None
+    }
+}
+
+/// Observes every request for a candidate item without changing candidate
+/// selection. Production uses a no-op observer; tests use it to prove that
+/// invalid UTF-8 is rejected before candidate enumeration begins.
+struct CandidateDemand<I, D> {
+    candidates: I,
+    on_demand: D,
+}
+
+impl<I, D> CandidateDemand<I, D> {
+    fn new(candidates: I, on_demand: D) -> Self {
+        Self {
+            candidates,
+            on_demand,
+        }
+    }
+}
+
+impl<I, D> Iterator for CandidateDemand<I, D>
+where
+    I: Iterator,
+    D: Fn(),
+{
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        (self.on_demand)();
+        self.candidates.next()
+    }
+}
+
+fn collect_candidates<'a, I>(
+    candidates: I,
+    path: &crate::domain::RelativePath,
+    file_id: FileId,
+    counter: &AtomicUsize,
+    effective_cap: usize,
+) -> Vec<Match>
+where
+    I: Iterator<Item = (usize, &'a [u8])>,
+{
+    let mut matches = Vec::new();
+    let mut candidates = candidates;
+    while counter.load(Ordering::Relaxed) < effective_cap {
+        let Some((zero_based_line, line)) = candidates.next() else {
+            break;
         };
-        // Move to the line holding the occurrence.
-        let skipped = &bytes[line_start..at];
-        line_index += memchr::memchr_iter(b'\n', skipped).count();
-        if let Some(last) = memchr::memrchr(b'\n', skipped) {
-            line_start += last + 1;
-        }
-        let end = memchr::memchr(b'\n', &bytes[at..]).map_or(bytes.len(), |i| at + i);
-        let mut line = &bytes[line_start..end];
-        if end < bytes.len()
-            && let Some(stripped) = line.strip_suffix(b"\r")
+        let line_number = (zero_based_line as u64 + 1).min(u64::from(u32::MAX)) as u32;
+        if counter
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                (current < effective_cap).then_some(current + 1)
+            })
+            .is_err()
         {
-            line = stripped;
-        }
-        // The occurrence may span the line's end (a pattern holding `\n`, or
-        // `\r` before it): the line itself must hold the pattern.
-        if pattern.is_empty() || finder.find(line).is_some() {
-            found.push((line_index, line));
-        }
-        if end == bytes.len() {
             break;
         }
-        line_start = end + 1;
-        line_index += 1;
-        from = end + 1;
+
+        matches.push(Match {
+            path: path.clone(),
+            line_number,
+            line_content: String::from_utf8_lossy(line).into_owned(),
+            file_id,
+        });
     }
-    found
+    matches
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Barrier;
+
     use super::*;
     use crate::adapters::InMemoryFs;
     use crate::domain::RelativePath;
@@ -581,7 +672,7 @@ mod tests {
 
     // ── Scanning bytes for the pattern, as `str::lines` + `contains` would ──
 
-    /// The search's former scan, kept as the oracle of [`matching_lines`].
+    /// The search's former scan, kept as the oracle of [`CandidateLines`].
     fn reference(text: &str, pattern: &str) -> Vec<(usize, String)> {
         text.lines()
             .enumerate()
@@ -626,11 +717,14 @@ mod tests {
         for text in texts {
             for pattern in patterns {
                 let finder = memchr::memmem::Finder::new(pattern);
-                let found: Vec<(usize, String)> =
-                    matching_lines(text.as_bytes(), &finder, pattern.as_bytes())
-                        .into_iter()
-                        .map(|(i, line)| (i, String::from_utf8(line.to_vec()).unwrap()))
-                        .collect();
+                let found: Vec<(usize, String)> = finder
+                    .find(text.as_bytes())
+                    .into_iter()
+                    .flat_map(|first_candidate| {
+                        CandidateLines::new(text.as_bytes(), pattern.as_bytes(), first_candidate)
+                    })
+                    .map(|(i, line)| (i, String::from_utf8(line.to_vec()).unwrap()))
+                    .collect();
                 assert_eq!(
                     found,
                     reference(text, pattern),
@@ -693,6 +787,24 @@ mod tests {
 
         let results = TextSearch::new(&ws, &fs).search("zzz", None).unwrap();
         assert!(results.is_empty());
+    }
+
+    #[test]
+    fn search_skips_utf8_validation_when_pattern_is_absent() {
+        let mut ws = ProjectWorkspace::new();
+        let mut fs = InMemoryFs::new();
+        add_file(&mut ws, &mut fs, "invalid.bin", b"unrelated\xffbytes");
+        let validation_calls = AtomicUsize::new(0);
+
+        let results = TextSearch::new(&ws, &fs)
+            .search_with_validation("needle", None, |bytes| {
+                validation_calls.fetch_add(1, Ordering::Relaxed);
+                validate_utf8(bytes)
+            })
+            .unwrap();
+
+        assert!(results.is_empty());
+        assert_eq!(validation_calls.load(Ordering::Relaxed), 0);
     }
 
     // ── TDD step 3/4: multi-file match set ───────────────────────────────────
@@ -778,71 +890,180 @@ mod tests {
         assert_eq!(results[0].path, path("a.rs"));
     }
 
-    /// AC4 — binary (non-UTF-8) file does not cause a panic.
     #[test]
-    fn ac4_binary_file_does_not_unwind() {
-        let mut ws = ProjectWorkspace::new();
-        let mut fs = InMemoryFs::new();
+    fn search_rejects_invalid_utf8_without_collecting_candidate_lines() {
+        let mut cases = vec![
+            ("before first candidate", b"\xffneedle".to_vec(), "needle"),
+            // An invalid byte cannot be part of a candidate equal to a UTF-8 `str`;
+            // placing it between valid occurrences exercises the "within" boundary.
+            (
+                "between valid occurrences",
+                b"needle\xffneedle".to_vec(),
+                "needle",
+            ),
+            ("after last candidate", b"needle\n\xff".to_vec(), "needle"),
+        ];
+        let mut frequent_candidates = b"x\n".repeat(500_000);
+        frequent_candidates.push(0xff);
+        cases.push(("after 500,000 candidate lines", frequent_candidates, "x"));
 
-        // Inject raw bytes that are not valid UTF-8.
-        let binary: Vec<u8> = vec![0xFF, 0xFE, 0x00, 0x01, b't', b'a', b'r', b'g', b'e', b't'];
-        add_file(&mut ws, &mut fs, "binary.bin", &binary);
-        // Also add a plain text file so we confirm that one is still found.
-        add_file(&mut ws, &mut fs, "text.rs", b"target\n");
+        for (case, content, pattern) in cases {
+            let mut ws = ProjectWorkspace::new();
+            let mut fs = InMemoryFs::new();
+            add_file(&mut ws, &mut fs, "invalid.bin", &content);
+            let validation_calls = AtomicUsize::new(0);
+            let candidate_demands = AtomicUsize::new(0);
 
-        let results = TextSearch::new(&ws, &fs).search("target", None).unwrap();
+            let results = TextSearch::new(&ws, &fs)
+                .search_with_observers(
+                    pattern,
+                    None,
+                    |bytes| {
+                        validation_calls.fetch_add(1, Ordering::Relaxed);
+                        validate_utf8(bytes)
+                    },
+                    || {
+                        candidate_demands.fetch_add(1, Ordering::Relaxed);
+                    },
+                )
+                .unwrap();
 
-        // Binary file must be silently skipped (no panic, no result from it).
-        assert_eq!(results.len(), 1, "only the text file should match");
-        assert_eq!(results[0].path, path("text.rs"));
+            assert!(results.is_empty(), "{case}");
+            assert_eq!(
+                validation_calls.load(Ordering::Relaxed),
+                1,
+                "{case} must validate the whole file exactly once"
+            );
+            assert_eq!(
+                candidate_demands.load(Ordering::Relaxed),
+                0,
+                "{case} must not request a candidate before validation succeeds"
+            );
+        }
     }
 
     // ── TDD step 7/8: cancellation / result cap ───────────────────────────────
 
-    /// AC5 — cap stops the search and returns partial results promptly.
     #[test]
-    fn ac5_cap_limits_result_count() {
-        let mut ws = ProjectWorkspace::new();
-        let mut fs = InMemoryFs::new();
-
-        // 10 files, each with 3 matching lines → 30 total without a cap.
-        for i in 0..10u32 {
-            add_file(
-                &mut ws,
-                &mut fs,
-                &format!("f{i:02}.rs"),
-                b"match line\nmatch line\nmatch line\n",
-            );
+    fn search_text_capped_stops_enumerating_when_limit_is_reached() {
+        struct CountingCandidates<'a> {
+            candidates: std::vec::IntoIter<(usize, &'a [u8])>,
+            demands: &'a AtomicUsize,
         }
 
-        let cap = 5usize;
-        // Uncapped total is 30 (10 files × 3 lines each).
-        let uncapped_total = 30usize;
-        let results = TextSearch::new(&ws, &fs)
-            .search("match", Some(cap))
+        impl<'a> Iterator for CountingCandidates<'a> {
+            type Item = (usize, &'a [u8]);
+
+            fn next(&mut self) -> Option<Self::Item> {
+                self.demands.fetch_add(1, Ordering::Relaxed);
+                self.candidates.next()
+            }
+        }
+
+        let mut ws = ProjectWorkspace::new();
+        let mut fs = InMemoryFs::new();
+        let file_id = add_file(
+            &mut ws,
+            &mut fs,
+            "only.rs",
+            b"needle first\nneedle second\n",
+        );
+        let demands = AtomicUsize::new(0);
+        let counter = AtomicUsize::new(0);
+        let candidates = CountingCandidates {
+            candidates: vec![(0, &b"needle first"[..]), (1, &b"needle second"[..])].into_iter(),
+            demands: &demands,
+        };
+
+        let results = collect_candidates(candidates, &path("only.rs"), file_id, &counter, 1);
+
+        assert_eq!(
+            results,
+            vec![Match {
+                path: path("only.rs"),
+                line_number: 1,
+                line_content: "needle first".to_owned(),
+                file_id,
+            }]
+        );
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        assert_eq!(demands.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn capped_search_respects_global_limit_across_parallel_files() {
+        let mut ws = ProjectWorkspace::new();
+        let mut fs = InMemoryFs::new();
+        let id_a = add_file(&mut ws, &mut fs, "a.rs", b"needle alpha\nneedle again\n");
+        let id_b = add_file(&mut ws, &mut fs, "b.rs", b"needle beta\nneedle again\n");
+        let entered = AtomicUsize::new(0);
+        let release = Barrier::new(2);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
             .unwrap();
 
-        // Must return at least one result.
-        assert!(
-            !results.is_empty(),
-            "capped search must return at least one result"
-        );
+        let results = pool
+            .install(|| {
+                TextSearch::new(&ws, &fs).search_with_observers(
+                    "needle",
+                    Some(1),
+                    validate_utf8,
+                    || {
+                        if entered.fetch_add(1, Ordering::Relaxed) < 2 {
+                            release.wait();
+                        }
+                    },
+                )
+            })
+            .unwrap();
 
-        // Must not return the full uncapped total — the cap must have had effect.
+        assert!(entered.load(Ordering::Relaxed) >= 2);
+        assert_eq!(results.len(), 1);
+        let published = &results[0];
         assert!(
-            results.len() < uncapped_total,
-            "cap={cap} must stop before full set of {uncapped_total}; got {}",
-            results.len()
+            published
+                == &Match {
+                    path: path("a.rs"),
+                    line_number: 1,
+                    line_content: "needle alpha".to_owned(),
+                    file_id: id_a,
+                }
+                || published
+                    == &Match {
+                        path: path("b.rs"),
+                        line_number: 1,
+                        line_content: "needle beta".to_owned(),
+                        file_id: id_b,
+                    }
         );
+    }
 
-        // Tight upper bound: Relaxed atomics allow at most (lines_per_file - 1)
-        // extra matches from the file whose read straddles the cap check, so
-        // cap + max_lines_per_file = 5 + 3 = 8 is the sound ceiling.
-        let tight_bound = cap + 3;
-        assert!(
-            results.len() <= tight_bound,
-            "results {} must not exceed cap+overshoot={tight_bound}",
-            results.len()
+    #[test]
+    fn search_text_capped_returns_all_matches_in_order_when_limit_exceeds_total() {
+        let mut ws = ProjectWorkspace::new();
+        let mut fs = InMemoryFs::new();
+        let id_b = add_file(&mut ws, &mut fs, "b.rs", b"needle beta\n");
+        let id_a = add_file(&mut ws, &mut fs, "a.rs", b"skip\nneedle alpha\n");
+
+        let results = TextSearch::new(&ws, &fs).search("needle", Some(3)).unwrap();
+
+        assert_eq!(
+            results,
+            vec![
+                Match {
+                    path: path("a.rs"),
+                    line_number: 2,
+                    line_content: "needle alpha".to_owned(),
+                    file_id: id_a,
+                },
+                Match {
+                    path: path("b.rs"),
+                    line_number: 1,
+                    line_content: "needle beta".to_owned(),
+                    file_id: id_b,
+                },
+            ]
         );
     }
 
@@ -866,15 +1087,77 @@ mod tests {
         assert!(results.is_empty());
     }
 
-    /// Empty pattern matches every line.
     #[test]
-    fn empty_pattern_matches_every_line() {
+    fn search_preserves_empty_pattern_results() {
         let mut ws = ProjectWorkspace::new();
         let mut fs = InMemoryFs::new();
-        add_file(&mut ws, &mut fs, "a.rs", b"line one\nline two\n");
+        let id_a = add_file(&mut ws, &mut fs, "a.rs", b"first\nsecond\n");
+        let id_z = add_file(&mut ws, &mut fs, "z.rs", b"last");
 
         let results = TextSearch::new(&ws, &fs).search("", None).unwrap();
-        assert_eq!(results.len(), 2, "empty pattern must match all lines");
+
+        assert_eq!(
+            results,
+            vec![
+                Match {
+                    path: path("a.rs"),
+                    line_number: 1,
+                    line_content: "first".to_owned(),
+                    file_id: id_a,
+                },
+                Match {
+                    path: path("a.rs"),
+                    line_number: 2,
+                    line_content: "second".to_owned(),
+                    file_id: id_a,
+                },
+                Match {
+                    path: path("z.rs"),
+                    line_number: 1,
+                    line_content: "last".to_owned(),
+                    file_id: id_z,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn search_preserves_crlf_line_contents_and_order() {
+        let mut ws = ProjectWorkspace::new();
+        let mut fs = InMemoryFs::new();
+        let id_a = add_file(
+            &mut ws,
+            &mut fs,
+            "a.rs",
+            b"needle first\r\nignored\r\nneedle final",
+        );
+        let id_z = add_file(&mut ws, &mut fs, "z.rs", b"needle only\r\n");
+
+        let results = TextSearch::new(&ws, &fs).search("needle", None).unwrap();
+
+        assert_eq!(
+            results,
+            vec![
+                Match {
+                    path: path("a.rs"),
+                    line_number: 1,
+                    line_content: "needle first".to_owned(),
+                    file_id: id_a,
+                },
+                Match {
+                    path: path("a.rs"),
+                    line_number: 3,
+                    line_content: "needle final".to_owned(),
+                    file_id: id_a,
+                },
+                Match {
+                    path: path("z.rs"),
+                    line_number: 1,
+                    line_content: "needle only".to_owned(),
+                    file_id: id_z,
+                },
+            ]
+        );
     }
 
     /// First line is reported with line_number = 1 (1-based spec U2).

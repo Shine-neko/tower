@@ -10,7 +10,7 @@
 .PHONY: help
 .PHONY: build release
 .PHONY: run
-.PHONY: test semantic-index-durability-real-disk
+.PHONY: test semantic-index-durability-real-disk text-search-benchmark
 .PHONY: quality fmt fmt-check clippy deny
 .PHONY: dist install install-extensions
 .PHONY: clean
@@ -83,6 +83,9 @@ test: ## Run the workspace test suite (compiles native extensions first)
 # filesystems, and missing filesystem/device provenance.
 semantic-index-durability-real-disk: ## Run the ignored semantic-index durability check on operator-selected TMPDIR
 	cargo test -p semantic_context_extension --test semantic_index_benchmark --release -- --ignored --exact semantic_index_durability_on_real_disk --nocapture
+
+text-search-benchmark: ## Run the ignored release text-search benchmark
+	cargo test -p core_engine --test text_search_benchmark --release --locked -- --ignored --exact release_text_search_preserves_results_and_meets_performance_limits --nocapture
 
 ##@ Code quality
 quality: fmt-check clippy test deny ## Run all CI quality checks locally

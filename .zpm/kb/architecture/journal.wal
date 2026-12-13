@@ -284,3 +284,25 @@
 {"ts":1796304078,"op":"assert","clause":"arch_convention('conv_lsp_indexed_event_is_membership_seed', 'LSP event handling', 'treat FileIndexed as a membership seed and watched-file creation signal without opening documents or starting language servers', 'fix_watcher')"}
 {"ts":1796304078,"op":"retractall","clause":"arch_convention('conv_lsp_registration_updates_atomic', _, _, _)"}
 {"ts":1796304078,"op":"assert","clause":"arch_convention('conv_lsp_registration_updates_atomic', 'LSP dynamic watched-file registrations', 'compile a registration batch before mutating stored registrations so invalid patterns leave prior registrations unchanged', 'fix_watcher')"}
+{"ts":1797161763,"op":"retractall","clause":"arch_component(_,_,_,'feature_144_capped_text_search_without_collecting_')"}
+{"ts":1797161763,"op":"retractall","clause":"arch_port(_,_,'feature_144_capped_text_search_without_collecting_')"}
+{"ts":1797161763,"op":"retractall","clause":"arch_decision(_,_,_,_,'feature_144_capped_text_search_without_collecting_')"}
+{"ts":1797161763,"op":"retractall","clause":"arch_convention(_,_,_,'feature_144_capped_text_search_without_collecting_')"}
+{"ts":1797161763,"op":"retractall","clause":"arch_adr(_,_,'feature_144_capped_text_search_without_collecting_')"}
+{"ts":1797161763,"op":"retractall","clause":"arch_feature('feature_144_capped_text_search_without_collecting_',_,_)"}
+{"ts":1797161764,"op":"retractall","clause":"arch_component('grep', _, _, _)"}
+{"ts":1797161764,"op":"assert","clause":"arch_component('grep', domain, '', 'feature_144_capped_text_search_without_collecting_')"}
+{"ts":1797161764,"op":"retractall","clause":"arch_component('index', _, _, _)"}
+{"ts":1797161764,"op":"assert","clause":"arch_component('index', domain, '', 'feature_144_capped_text_search_without_collecting_')"}
+{"ts":1797161764,"op":"retractall","clause":"arch_decision('dec_private_capped_search', _, _, _, _)"}
+{"ts":1797161764,"op":"assert","clause":"arch_decision('dec_private_capped_search', 'text-search result limit API', 'keep the result cap internal to the SearchUseCase rather than adding it to tower_search_text', 'preserves the existing MCP request and response contract while allowing capped callers to stop work early', 'feature_144_capped_text_search_without_collecting_ma')"}
+{"ts":1797161764,"op":"retractall","clause":"arch_decision('dec_lazy_utf8_gated_candidates', _, _, _, _, _, _)"}
+{"ts":1797161764,"op":"assert","clause":"arch_decision('dec_lazy_utf8_gated_candidates', 'text-search candidate enumeration', 'use byte preflight followed by whole-file UTF-8 validation and lazy candidate enumeration', 'avoids validation when the pattern is absent, rejects invalid matching files before candidate work, and eliminates eager match collection', 'feature_144_capped_text_search_without_collecting_ma')"}
+{"ts":1797161764,"op":"retractall","clause":"arch_decision('dec_preserve_parallel_search_order', _, _, _, _)"}
+{"ts":1797161764,"op":"assert","clause":"arch_decision('dec_preserve_parallel_search_order', 'text-search execution model', 'retain Rayon file-level parallelism and final Match ordering', 'keeps established throughput and deterministic results while changing only candidate materialization', 'feature_144_capped_text_search_without_collecting_ma')"}
+{"ts":1797161764,"op":"retractall","clause":"arch_decision('dec_provenance_bound_search_benchmark', _, _, _, _)"}
+{"ts":1797161764,"op":"assert","clause":"arch_decision('dec_provenance_bound_search_benchmark', 'release search benchmarking', 'build and compare releases from canonical checkout roots in harness-owned target directories', 'prevents stale or substituted binaries from producing misleading performance or parity evidence', 'feature_144_capped_text_search_without_collecting_ma')"}
+{"ts":1797161764,"op":"retractall","clause":"arch_convention('conv_claim_cap_before_candidate_demand', _, _, _)"}
+{"ts":1797161764,"op":"assert","clause":"arch_convention('conv_claim_cap_before_candidate_demand', 'domain text search', 'check and atomically claim the shared result cap before requesting the next candidate', 'feature_144_capped_text_search_without_collecting_ma')"}
+{"ts":1797161764,"op":"retractall","clause":"arch_convention('conv_search_benchmark_isolated_release_cases', _, _, _, _, _)"}
+{"ts":1797161764,"op":"assert","clause":"arch_convention('conv_search_benchmark_isolated_release_cases', 'text-search release benchmark', 'run each release and scenario in an isolated workspace and daemon, validate structured result parity before accepting metrics, and keep the benchmark opt-in', 'feature_144_capped_text_search_without_collecting_ma')"}

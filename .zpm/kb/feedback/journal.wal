@@ -490,3 +490,9 @@
 {"ts":1797010376,"op":"assert","clause":"trigger('extension_discovery_validates_manifest_before_advertising','crates/core_engine/src/adapters/extension/discovery.rs',file)"}
 {"ts":1797109149,"op":"assert","clause":"rule('public_host_mixed_batch_assert_exact_errors',test,'Always assert the exact error fields and ordering for mixed-success and failure batches in public in-memory extension-host scenarios.',high,'implement')"}
 {"ts":1797109150,"op":"assert","clause":"trigger('public_host_mixed_batch_assert_exact_errors','crates/extension_sdk/tests',directory)"}
+{"ts":1797159095,"op":"assert","clause":"rule('lazy_text_search_enumeration',pitfall,'Use UTF-8-gated lazy byte-line enumeration for text matches; never collect all matching lines before applying the result cap.',high,'implement')"}
+{"ts":1797159097,"op":"assert","clause":"trigger('lazy_text_search_enumeration','',project)"}
+{"ts":1797159097,"op":"assert","clause":"rule('capped_search_delegation_contract',test,'Ensure capped-search tests prove exact iterator consumption at the limit and that FileSearch delegates the domain cap without applying a duplicate cap.',high,'implement')"}
+{"ts":1797159098,"op":"assert","clause":"trigger('capped_search_delegation_contract','',project)"}
+{"ts":1797159099,"op":"assert","clause":"rule('public_text_search_skips_invalid_utf8',pitfall,'Ensure public tower_search_text continues searching valid files when indexed files contain invalid UTF-8.',high,'implement')"}
+{"ts":1797159099,"op":"assert","clause":"trigger('public_text_search_skips_invalid_utf8','',project)"}

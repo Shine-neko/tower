@@ -744,7 +744,16 @@ pub(crate) mod test_support {
     const CLEANUP_BUDGET: Duration = Duration::from_secs(2);
 
     pub(crate) fn executable(path: &Path, body: &str) {
-        fs::write(path, body).unwrap();
+        // Only the writer child opens the script for writing. Otherwise a
+        // concurrent fork in another test can inherit the writable descriptor
+        // and make an immediate exec fail with ETXTBSY.
+        let status = Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$2" > "$1""#, "write-fixture"])
+            .arg(path)
+            .arg(body)
+            .status()
+            .expect("start fixture script writer");
+        assert!(status.success(), "fixture script writer failed: {status}");
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 

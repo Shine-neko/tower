@@ -279,12 +279,19 @@ async fn bind_cleans_a_stale_socket_file() {
         let _l = bind_listener(&owner).expect("bind 1");
     }
     // A concurrent fork can temporarily retain the listener descriptor until
-    // exec. Establish that the fixture is actually stale before testing cleanup.
+    // exec. A probe racing the last close can reset. Wait for a fresh probe
+    // to confirm the listener is gone before testing cleanup.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while try_connect(&path).await.unwrap().is_some() {
+    loop {
+        match try_connect(&path).await {
+            Ok(None) => break,
+            Ok(Some(_)) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
+            Err(err) => panic!("failed to probe dropped listener: {err}"),
+        }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "fixture listener remained live after drop"
+            "fixture socket did not become stale after drop"
         );
         tokio::task::yield_now().await;
     }
