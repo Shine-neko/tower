@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Workspace reconciliation skips files and directories deleted while it runs, instead of failing and leaving the index stale until the next attempt. Build tools that create and delete temporary files under a watched directory no longer make every catch-up fail.
+- On Linux, a burst of new or removed directories under the workspace triggers one catch-up reconciliation once the watcher goes quiet, instead of one full workspace walk per directory.
 - The rustfmt formatter seeded by `tower init` formats each file with the edition `cargo fmt` would use, instead of always using the 2021 edition. The edition comes from `cargo metadata`, so explicit workspace roots, target sources outside the package directory, target-specific editions and legacy `[project]` manifests are honored; without Cargo it is read from `Cargo.toml`. Formatter arguments can use the `{rust_edition}` placeholder.
 
 ## [0.1.8] - 2026-12-04

@@ -34,6 +34,7 @@ use crate::domain::refactor::PathMove;
 use crate::domain::{FileMetadata, RelativePath, VirtualFile};
 
 pub mod debounce;
+mod deferred_reconcile;
 mod directory_watches;
 pub mod error;
 pub mod event_processor;

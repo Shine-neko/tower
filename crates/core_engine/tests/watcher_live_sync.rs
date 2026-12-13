@@ -342,3 +342,52 @@ fn live_sync_watches_a_populated_tree_moved_out_of_an_ignored_directory() {
         "project/src/recreated.rs"
     )));
 }
+
+/// A build creates output directories in bursts. Each new directory needs a
+/// catch-up, but one reconciliation covers the whole workspace, so a burst
+/// must not cost one full walk per directory.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_sync_coalesces_catch_ups_for_a_burst_of_new_directories() {
+    use core_engine::domain::RelativePath;
+    use std::fs;
+
+    const DIRECTORIES: usize = 40;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    // Already watched, like an existing `target/`: each new child directory
+    // reaches the worker as its own event.
+    fs::create_dir(root.join("out")).unwrap();
+    let (storage, workspace, index) = SledStorageAdapter::open(&root.join(".tower/db")).unwrap();
+    let workspace = Arc::new(RwLock::new(workspace));
+    let watcher = start_watcher(
+        root.into(),
+        workspace.clone(),
+        Arc::new(RwLock::new(index)),
+        storage,
+    );
+
+    for n in 0..DIRECTORIES {
+        let directory = root.join(format!("out/d{n}"));
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join(format!("f{n}.rs")), "fn f() {}").unwrap();
+    }
+
+    let all_tracked = || {
+        let workspace = workspace.read().unwrap();
+        (0..DIRECTORIES).all(|n| {
+            workspace
+                .get_by_path(&RelativePath::new(format!("out/d{n}/f{n}.rs")))
+                .is_some()
+        })
+    };
+    assert!(wait_until(DEADLINE, INTERVAL, all_tracked));
+    watcher.barrier().unwrap();
+
+    let reconciliations = watcher.watch_reconciliations();
+    assert!(
+        reconciliations < DIRECTORIES / 4,
+        "{reconciliations} catch-up reconciliations for {DIRECTORIES} new directories"
+    );
+}

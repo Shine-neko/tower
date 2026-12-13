@@ -49,13 +49,15 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
+use std::time::Instant;
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use notify::event::{ModifyKind, RenameMode};
 use notify::{Event, EventKind};
 
 use super::RenameCoordinator;
 use super::debounce::debounce_events;
+use super::deferred_reconcile::DeferredReconcile;
 use super::directory_watches::DirectoryWatches;
 use super::error::WatcherError;
 use super::event_processor::{EventProcessor, WatchEvent};
@@ -120,6 +122,9 @@ pub struct NotifyWatcherAdapter {
     registered_root: PathBuf,
     #[cfg(feature = "testing")]
     observed_paths: Arc<Mutex<Vec<PathBuf>>>,
+    /// Catch-up reconciliations requested by directory watch changes.
+    #[cfg(feature = "testing")]
+    watch_reconciliations: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl std::fmt::Debug for NotifyWatcherAdapter {
@@ -263,6 +268,10 @@ impl NotifyWatcherAdapter {
         let observed_paths = Arc::new(Mutex::new(Vec::new()));
         #[cfg(feature = "testing")]
         let callback_observed_paths = Arc::clone(&observed_paths);
+        #[cfg(feature = "testing")]
+        let watch_reconciliations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        #[cfg(feature = "testing")]
+        let worker_watch_reconciliations = Arc::clone(&watch_reconciliations);
 
         // Build the notify watcher.
         //
@@ -353,7 +362,22 @@ impl NotifyWatcherAdapter {
         let worker = thread::Builder::new()
             .name("tower-watcher".to_owned())
             .spawn(move || {
-                for message in rx {
+                let mut deferred = DeferredReconcile::default();
+                loop {
+                    let message = match deferred.wait_budget(Instant::now()) {
+                        None => match rx.recv() {
+                            Ok(message) => message,
+                            Err(_) => break,
+                        },
+                        Some(budget) => match rx.recv_timeout(budget) {
+                            Ok(message) => message,
+                            Err(RecvTimeoutError::Timeout) => {
+                                run_deferred_reconcile(&mut deferred, &mut processor);
+                                continue;
+                            }
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        },
+                    };
                     if worker_cancelled.load(Ordering::Acquire) { break; }
                     match message {
                         WorkerMessage::Shutdown => break,
@@ -361,33 +385,40 @@ impl NotifyWatcherAdapter {
                             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 let reconcile = watches.update(&event)?;
                                 processor.process_event(event)?;
-                                if reconcile {
-                                    reconcile_workspace(&mut processor)?;
-                                }
-                                Ok::<(), WatcherError>(())
+                                Ok::<bool, WatcherError>(reconcile)
                             }));
                             match result {
-                                Ok(Ok(())) => {}
+                                Ok(Ok(true)) => {
+                                    if deferred.request(Instant::now()) {
+                                        #[cfg(feature = "testing")]
+                                        worker_watch_reconciliations.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                                Ok(Ok(false)) => {}
                                 Ok(Err(e)) => {
                                     eprintln!("[tower/watcher] process_event error: {e}");
                                 }
                                 Err(payload) => {
-                                    let msg = payload
-                                        .downcast_ref::<&str>()
-                                        .copied()
-                                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                                        .unwrap_or("(unknown panic payload)");
                                     eprintln!(
-                                        "[tower/watcher] process_event panicked (event dropped): {msg}"
+                                        "[tower/watcher] process_event panicked (event dropped): {}",
+                                        panic_message(payload.as_ref())
                                     );
                                 }
                             }
+                            if deferred.is_overdue(Instant::now()) {
+                                run_deferred_reconcile(&mut deferred, &mut processor);
+                            }
                         }
                         WorkerMessage::CatchUp(acknowledgement) => {
+                            // A full reconciliation also satisfies any pending request.
+                            deferred.take();
                             let result = reconcile_workspace(&mut processor);
                             let _ = acknowledgement.send(result);
                         }
                         WorkerMessage::Barrier(acknowledgement) => {
+                            // Callers rely on a barrier observing every queued
+                            // event's effect, including its catch-up.
+                            run_deferred_reconcile(&mut deferred, &mut processor);
                             let _ = acknowledgement.send(Ok(()));
                         }
                     }
@@ -405,6 +436,8 @@ impl NotifyWatcherAdapter {
             registered_root,
             #[cfg(feature = "testing")]
             observed_paths,
+            #[cfg(feature = "testing")]
+            watch_reconciliations,
         })
     }
 
@@ -419,6 +452,13 @@ impl NotifyWatcherAdapter {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone()
+    }
+
+    /// Catch-up reconciliations scheduled because directory watches changed;
+    /// requests coalesced into one pending run count once.
+    #[cfg(feature = "testing")]
+    pub fn watch_reconciliations(&self) -> usize {
+        self.watch_reconciliations.load(Ordering::Relaxed)
     }
 
     pub fn request_catch_up(&self) -> Result<(), WatcherError> {
@@ -483,6 +523,33 @@ impl Drop for NotifyWatcherAdapter {
             }
         }
     }
+}
+
+/// Run a pending catch-up, if any. A failure is logged and not retried until
+/// the next request, as a failed per-event catch-up was before coalescing.
+fn run_deferred_reconcile(deferred: &mut DeferredReconcile, processor: &mut EventProcessor) {
+    if !deferred.take() {
+        return;
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        reconcile_workspace(processor)
+    }));
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!("[tower/watcher] catch-up error: {e}"),
+        Err(payload) => eprintln!(
+            "[tower/watcher] catch-up panicked: {}",
+            panic_message(payload.as_ref())
+        ),
+    }
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("(unknown panic payload)")
 }
 
 fn reconcile_workspace(processor: &mut EventProcessor) -> Result<(), WatcherError> {
