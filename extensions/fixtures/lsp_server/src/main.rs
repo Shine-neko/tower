@@ -50,6 +50,38 @@ impl DiagnosticsMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InitializeLifecycleMode {
+    ServerTransportError,
+    InitializedNotificationCrash,
+    InitializedNotificationTimeout,
+}
+
+impl InitializeLifecycleMode {
+    fn from_fixture_mode(mode: &str) -> Option<Self> {
+        match mode {
+            "server_transport_error" => Some(Self::ServerTransportError),
+            "initialized_notification_crash" => Some(Self::InitializedNotificationCrash),
+            "initialized_notification_timeout" => Some(Self::InitializedNotificationTimeout),
+            _ => None,
+        }
+    }
+
+    fn pre_response_delay(self) -> Option<Duration> {
+        (self == Self::InitializedNotificationTimeout).then_some(Duration::from_millis(750))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InitializeLifecycleAction {
+    Wait(Duration),
+    DisconnectStdin,
+    ReplyAndFlush,
+    RecordFlushMarker,
+    ExitWithFailure,
+    KeepStdoutOpen,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProcessObservationMode {
     Observe,
     Helper,
@@ -272,6 +304,30 @@ struct Server {
 }
 
 impl Server {
+    fn run_initialize_lifecycle(
+        mode: InitializeLifecycleMode,
+        logged: bool,
+        mut action: impl FnMut(InitializeLifecycleAction) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if let Some(delay) = mode.pre_response_delay() {
+            action(InitializeLifecycleAction::Wait(delay))?;
+        }
+        action(InitializeLifecycleAction::DisconnectStdin)?;
+        action(InitializeLifecycleAction::ReplyAndFlush)?;
+        if logged {
+            action(InitializeLifecycleAction::RecordFlushMarker)?;
+        }
+        action(match mode {
+            InitializeLifecycleMode::InitializedNotificationCrash => {
+                InitializeLifecycleAction::ExitWithFailure
+            }
+            InitializeLifecycleMode::ServerTransportError
+            | InitializeLifecycleMode::InitializedNotificationTimeout => {
+                InitializeLifecycleAction::KeepStdoutOpen
+            }
+        })
+    }
+
     fn trace(&self, event: &str, mut fields: Value) -> io::Result<()> {
         if self.process_observation.is_some() {
             return Ok(());
@@ -339,7 +395,8 @@ impl Server {
                     | DiagnosticsMode::PullTimeout
                     | DiagnosticsMode::PullUnchanged
             )
-        ) {
+        ) || InitializeLifecycleMode::from_fixture_mode(&self.mode).is_some()
+        {
             capabilities["diagnosticProvider"] =
                 json!({"interFileDependencies": false, "workspaceDiagnostics": false});
         }
@@ -564,12 +621,31 @@ impl Server {
                 if self.diagnostics_mode.is_some() {
                     self.trace("initialized", json!({}))?;
                 }
-                wire::reply(id, json!({"capabilities": self.capabilities()}))?;
-                if self.mode == "server_transport_error" {
-                    disconnect_stdin()?;
-                    std::thread::sleep(Duration::from_secs(300));
-                    return Ok(());
+                if let Some(lifecycle) = InitializeLifecycleMode::from_fixture_mode(&self.mode) {
+                    return Self::run_initialize_lifecycle(
+                        lifecycle,
+                        self.log.is_some(),
+                        |action| match action {
+                            InitializeLifecycleAction::Wait(delay) => {
+                                std::thread::sleep(delay);
+                                Ok(())
+                            }
+                            InitializeLifecycleAction::DisconnectStdin => disconnect_stdin(),
+                            InitializeLifecycleAction::ReplyAndFlush => {
+                                wire::reply(id, json!({"capabilities": self.capabilities()}))
+                            }
+                            InitializeLifecycleAction::RecordFlushMarker => {
+                                self.trace("initializeResponseFlushed", json!({"mode": self.mode}))
+                            }
+                            InitializeLifecycleAction::ExitWithFailure => std::process::exit(1),
+                            InitializeLifecycleAction::KeepStdoutOpen => {
+                                std::thread::sleep(Duration::from_secs(300));
+                                Ok(())
+                            }
+                        },
+                    );
                 }
+                wire::reply(id, json!({"capabilities": self.capabilities()}))?;
             } else if method == "shutdown" {
                 if let Some(observation) = &mut self.process_observation {
                     observation.shutdown()?;
@@ -948,7 +1024,7 @@ mod tests {
     use std::fs;
     use std::io::{self, BufReader, Write};
     use std::path::PathBuf;
-    use std::process::{Child, ChildStdin, Command, Output, Stdio};
+    use std::process::{Child, ChildStdin, Command, ExitStatus, Output, Stdio};
     use std::sync::mpsc::{self, Receiver};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
@@ -960,11 +1036,147 @@ mod tests {
     use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 
     use super::{
-        BLOCK_FIRST_HOVER_MARKER, DiagnosticsMode, ProcessObservationMode, Server,
-        validate_process_observation_mode, wire,
+        BLOCK_FIRST_HOVER_MARKER, DiagnosticsMode, InitializeLifecycleAction,
+        InitializeLifecycleMode, ProcessObservationMode, Server, validate_process_observation_mode,
+        wire,
     };
 
     const PROCESS_EVENT_TIMEOUT: Duration = Duration::from_secs(2);
+
+    struct InitializationLifecycleFixture {
+        child: Option<Child>,
+        stdin: Option<ChildStdin>,
+        responses: Receiver<Value>,
+        response_reader: Option<JoinHandle<()>>,
+        _workspace: TempDir,
+        log: PathBuf,
+    }
+
+    impl InitializationLifecycleFixture {
+        fn spawn(mode: &str, logged: bool) -> Self {
+            let workspace = tempfile::tempdir().expect("create initialization lifecycle workspace");
+            let log = workspace.path().join("initialization-lifecycle.jsonl");
+            let mut command = Command::new(fixture_lsp_server::binary_path());
+            command
+                .arg(mode)
+                .arg(if logged {
+                    log.as_os_str()
+                } else {
+                    std::ffi::OsStr::new("-")
+                })
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = command
+                .spawn()
+                .expect("spawn initialization lifecycle fixture");
+            let stdin = child.stdin.take().expect("fixture stdin");
+            let stdout = child.stdout.take().expect("fixture stdout");
+            let (response_tx, responses) = mpsc::channel();
+            let response_reader = std::thread::spawn(move || {
+                let mut stdout = BufReader::new(stdout);
+                while let Ok(Some(message)) = wire::read(&mut stdout) {
+                    if response_tx.send(message).is_err() {
+                        break;
+                    }
+                }
+            });
+            Self {
+                child: Some(child),
+                stdin: Some(stdin),
+                responses,
+                response_reader: Some(response_reader),
+                _workspace: workspace,
+                log,
+            }
+        }
+
+        fn pid(&self) -> u32 {
+            self.child.as_ref().expect("live fixture child").id()
+        }
+
+        fn trace_path(&self) -> PathBuf {
+            PathBuf::from(format!("{}.trace", self.log.display()))
+        }
+
+        fn send(&mut self, message: &Value) -> io::Result<()> {
+            let body = serde_json::to_vec(message)?;
+            let stdin = self.stdin.as_mut().expect("live fixture stdin");
+            write!(stdin, "Content-Length: {}\r\n\r\n", body.len())?;
+            stdin.write_all(&body)?;
+            stdin.flush()
+        }
+
+        fn wait_for_response(&self) -> Value {
+            self.responses
+                .recv_timeout(PROCESS_EVENT_TIMEOUT)
+                .expect("fixture must flush its initialize response")
+        }
+
+        fn status_within(&mut self, timeout: Duration) -> Option<ExitStatus> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                if let Some(status) = self
+                    .child
+                    .as_mut()
+                    .expect("live fixture child")
+                    .try_wait()
+                    .expect("query fixture status")
+                {
+                    return Some(status);
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn trace_records(&self) -> Vec<Value> {
+            let Ok(contents) = fs::read_to_string(self.trace_path()) else {
+                return Vec::new();
+            };
+            contents
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("valid lifecycle trace record"))
+                .collect()
+        }
+
+        fn wait_for_trace_records(&self, expected_count: usize) -> Vec<Value> {
+            let deadline = Instant::now() + PROCESS_EVENT_TIMEOUT;
+            loop {
+                let records = self.trace_records();
+                if records.len() == expected_count || Instant::now() >= deadline {
+                    return records;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn terminate_and_reap(&mut self) {
+            self.stdin.take();
+            let child = self.child.as_mut().expect("live fixture child");
+            if child.try_wait().expect("query fixture status").is_none() {
+                child.kill().expect("terminate lifecycle fixture");
+                child.wait().expect("reap lifecycle fixture");
+            }
+        }
+    }
+
+    impl Drop for InitializationLifecycleFixture {
+        fn drop(&mut self) {
+            self.stdin.take();
+            if let Some(child) = self.child.as_mut()
+                && child.try_wait().ok().flatten().is_none()
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            if let Some(reader) = self.response_reader.take() {
+                let _ = reader.join();
+            }
+        }
+    }
 
     struct ProcessObservationFixture {
         child: Option<Child>,
@@ -1572,6 +1784,156 @@ mod tests {
                 advertises_pull_diagnostics,
                 "{mode} diagnosticProvider advertisement"
             );
+        }
+    }
+
+    fn initialization_lifecycle_cases() -> [(&'static str, InitializeLifecycleMode); 3] {
+        [
+            (
+                "server_transport_error",
+                InitializeLifecycleMode::ServerTransportError,
+            ),
+            (
+                "initialized_notification_crash",
+                InitializeLifecycleMode::InitializedNotificationCrash,
+            ),
+            (
+                "initialized_notification_timeout",
+                InitializeLifecycleMode::InitializedNotificationTimeout,
+            ),
+        ]
+    }
+
+    fn assert_initialization_failure_mode(
+        mode: &str,
+        lifecycle: InitializeLifecycleMode,
+        logged: bool,
+    ) {
+        let mut actions = Vec::new();
+        Server::run_initialize_lifecycle(lifecycle, logged, |action| {
+            actions.push(action);
+            Ok(())
+        })
+        .expect("lifecycle action dispatch");
+        let mut expected = Vec::new();
+        if mode == "initialized_notification_timeout" {
+            expected.push(InitializeLifecycleAction::Wait(Duration::from_millis(750)));
+        }
+        expected.extend([
+            InitializeLifecycleAction::DisconnectStdin,
+            InitializeLifecycleAction::ReplyAndFlush,
+        ]);
+        if logged {
+            expected.push(InitializeLifecycleAction::RecordFlushMarker);
+        }
+        expected.push(if mode == "initialized_notification_crash" {
+            InitializeLifecycleAction::ExitWithFailure
+        } else {
+            InitializeLifecycleAction::KeepStdoutOpen
+        });
+        assert_eq!(actions, expected, "{mode} lifecycle ordering");
+
+        let mut fixture = InitializationLifecycleFixture::spawn(mode, logged);
+        let pid = fixture.pid();
+        fixture
+            .send(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"rootUri": "file:///private-root-must-not-be-logged"},
+            }))
+            .expect("send initialize request");
+
+        let response = fixture.wait_for_response();
+        assert_eq!(response["id"], 1, "{mode} initialize response id");
+        assert!(
+            response["result"]["capabilities"]["diagnosticProvider"].is_object(),
+            "{mode} must advertise diagnosticProvider"
+        );
+        let input_error = fixture
+            .send(&json!({
+                "jsonrpc": "2.0",
+                "method": "initialized",
+                "params": {},
+            }))
+            .expect_err("fixture must close its input before flushing initialize");
+        assert_eq!(input_error.kind(), io::ErrorKind::BrokenPipe, "{mode}");
+
+        match lifecycle {
+            InitializeLifecycleMode::InitializedNotificationCrash => {
+                let status = fixture
+                    .status_within(Duration::from_millis(500))
+                    .expect("crash fixture must exit after flushing initialize");
+                assert_eq!(status.code(), Some(1));
+            }
+            InitializeLifecycleMode::InitializedNotificationTimeout => {
+                assert!(
+                    fixture.status_within(Duration::from_millis(100)).is_none(),
+                    "timeout fixture must keep stdout open after replying"
+                );
+            }
+            InitializeLifecycleMode::ServerTransportError => assert!(
+                fixture.status_within(Duration::from_millis(550)).is_none(),
+                "transport fixture must keep stdout open beyond reader grace"
+            ),
+        }
+
+        fixture.terminate_and_reap();
+        let records = fixture.wait_for_trace_records(usize::from(logged));
+        if logged {
+            assert_eq!(records.len(), 1, "{mode} final marker count");
+            assert_eq!(
+                records[0],
+                json!({
+                    "event": "initializeResponseFlushed",
+                    "pid": pid,
+                    "mode": mode,
+                }),
+                "{mode} final marker payload"
+            );
+        } else {
+            assert!(
+                records.is_empty(),
+                "{mode} must not record an unconfigured marker"
+            );
+            assert!(
+                !fixture.trace_path().exists(),
+                "{mode} must not create an unconfigured trace"
+            );
+        }
+    }
+
+    #[test]
+    fn initialization_failure_modes_close_input_before_publishing_the_initialize_response() {
+        let cases = initialization_lifecycle_cases();
+
+        for (mode, expected) in cases {
+            assert_eq!(
+                InitializeLifecycleMode::from_fixture_mode(mode),
+                Some(expected)
+            );
+        }
+        assert_eq!(
+            InitializeLifecycleMode::InitializedNotificationTimeout.pre_response_delay(),
+            Some(Duration::from_millis(750))
+        );
+        assert_eq!(
+            InitializeLifecycleMode::InitializedNotificationCrash.pre_response_delay(),
+            None
+        );
+        assert_eq!(
+            InitializeLifecycleMode::ServerTransportError.pre_response_delay(),
+            None
+        );
+        assert_eq!(
+            InitializeLifecycleMode::from_fixture_mode("initialized_notification_unknown"),
+            None
+        );
+
+        for (mode, lifecycle) in cases {
+            for logged in [false, true] {
+                assert_initialization_failure_mode(mode, lifecycle, logged);
+            }
         }
     }
 }

@@ -1574,8 +1574,13 @@ impl LspClientAdapter {
             .semantic_capabilities
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = capabilities;
-        self.write_until(&initialized, deadline)
-            .map_err(classify_write_error)?;
+        if let Err(error) = self.write_until(&initialized, deadline) {
+            return Err(if error.kind() == std::io::ErrorKind::TimedOut {
+                LspSessionError::Backend(extension_protocol::LspOutcomeCode::ServerTimeout)
+            } else {
+                self.transport_failure(&error, deadline)
+            });
+        }
         Ok(())
     }
 
@@ -4176,6 +4181,125 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct FinalHandshakeWriteState {
+        observation_started: bool,
+        attempted_at: Option<Instant>,
+        completed: bool,
+    }
+
+    #[derive(Clone, Default)]
+    struct FinalHandshakeWriteGate(Arc<(Mutex<FinalHandshakeWriteState>, Condvar)>);
+
+    impl FinalHandshakeWriteGate {
+        fn begin_timing_observation(&self) {
+            let (lock, cvar) = &*self.0;
+            lock.lock().unwrap().observation_started = true;
+            cvar.notify_all();
+        }
+
+        fn wait_for_final_frame(&self) -> bool {
+            let (lock, cvar) = &*self.0;
+            let state = lock.lock().unwrap();
+            let (state, timeout) = cvar
+                .wait_timeout_while(state, Duration::from_secs(2), |state| !state.completed)
+                .unwrap();
+            state.completed && !timeout.timed_out()
+        }
+
+        fn elapsed_since_final_attempt(&self) -> Option<Duration> {
+            self.0
+                .0
+                .lock()
+                .unwrap()
+                .attempted_at
+                .map(|attempted_at| attempted_at.elapsed())
+        }
+    }
+
+    struct FinalHandshakeWriteFailure {
+        completed_frames: usize,
+        error_kind: ErrorKind,
+        reader_failure: Option<(SharedState, Arc<AtomicBool>, Arc<AtomicU8>)>,
+        responses: ResponseCache,
+        gate: FinalHandshakeWriteGate,
+    }
+
+    impl Write for FinalHandshakeWriteFailure {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.completed_frames == 0 {
+                return Ok(buf.len());
+            }
+            let (lock, cvar) = &*self.gate.0;
+            let state = lock.lock().unwrap();
+            let mut state = cvar
+                .wait_while(state, |state| !state.observation_started)
+                .unwrap();
+            state.attempted_at = Some(Instant::now());
+            cvar.notify_all();
+            if let Some((state, dead_flag, reader_exit)) = &self.reader_failure {
+                reader_exit.store(ReaderExit::Crashed as u8, Ordering::Release);
+                dead_flag.store(true, Ordering::Release);
+                state.1.notify_all();
+            }
+            state.completed = true;
+            cvar.notify_all();
+            Err(Error::new(
+                self.error_kind,
+                "injected final handshake write failure",
+            ))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.completed_frames == 0 {
+                let (lock, cvar) = &*self.responses;
+                let mut cache = lock.lock().unwrap();
+                assert!(
+                    cache.contains_key(&1),
+                    "initialize request must be registered before its response"
+                );
+                cache.insert(
+                    1,
+                    Some(json!({
+                        "id": 1,
+                        "result": {
+                            "capabilities": {
+                                "diagnosticProvider": {"identifier": "rust"}
+                            }
+                        }
+                    })),
+                );
+                cvar.notify_all();
+            }
+            self.completed_frames += 1;
+            Ok(())
+        }
+    }
+
+    fn fail_final_handshake_write(
+        adapter: &mut LspClientAdapter,
+        responses: ResponseCache,
+        error_kind: ErrorKind,
+        publish_reader_crash: bool,
+    ) -> FinalHandshakeWriteGate {
+        let reader_failure = publish_reader_crash.then(|| {
+            (
+                Arc::clone(&adapter.state),
+                Arc::clone(&adapter.dead_flag),
+                Arc::clone(&adapter.reader_exit),
+            )
+        });
+        let gate = FinalHandshakeWriteGate::default();
+        adapter.writer = Writer::new(Box::new(FinalHandshakeWriteFailure {
+            completed_frames: 0,
+            error_kind,
+            reader_failure,
+            responses,
+            gate: gate.clone(),
+        }));
+        gate
+    }
+
     fn test_writer() -> (Writer, SharedSink) {
         let sink = SharedSink::default();
         let writer = Writer::new(Box::new(sink.clone()));
@@ -4281,6 +4405,98 @@ mod tests {
             cleanup_threads: Mutex::new(Vec::new()),
         };
         (adapter, sink, responses)
+    }
+
+    #[test]
+    fn initialized_write_failure_reports_server_crashed_after_reader_eof() {
+        let (mut adapter, _sink, responses) = test_adapter();
+        let final_write =
+            fail_final_handshake_write(&mut adapter, responses, ErrorKind::BrokenPipe, true);
+        final_write.begin_timing_observation();
+
+        let error = adapter
+            .handshake(std::path::Path::new("/workspace"))
+            .unwrap_err();
+        assert!(final_write.wait_for_final_frame());
+
+        assert_eq!(
+            error,
+            LspSessionError::Backend(LspOutcomeCode::ServerCrashed)
+        );
+        assert_eq!(
+            adapter
+                .semantic_capabilities
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .diagnostics,
+            DiagnosticsCapability::Pull
+        );
+    }
+
+    #[test]
+    fn initialized_write_failure_reports_server_timeout_after_deadline() {
+        let (mut adapter, _sink, responses) = test_adapter();
+        let budget = Duration::from_millis(250);
+        adapter.operation_timeout = Some(budget);
+        let final_write =
+            fail_final_handshake_write(&mut adapter, responses, ErrorKind::BrokenPipe, false);
+        let started = Instant::now();
+        final_write.begin_timing_observation();
+
+        let error = adapter
+            .handshake(std::path::Path::new("/workspace"))
+            .unwrap_err();
+        assert!(final_write.wait_for_final_frame());
+
+        assert_eq!(
+            error,
+            LspSessionError::Backend(LspOutcomeCode::ServerTimeout)
+        );
+        assert!(started.elapsed() < BROKEN_PIPE_EXIT_WAIT);
+    }
+
+    #[test]
+    fn initialized_write_failure_reports_transport_error_while_reader_remains_active() {
+        let (mut adapter, _sink, responses) = test_adapter();
+        adapter.operation_timeout = Some(Duration::from_secs(2));
+        let final_write =
+            fail_final_handshake_write(&mut adapter, responses, ErrorKind::BrokenPipe, false);
+        final_write.begin_timing_observation();
+
+        let error = adapter
+            .handshake(std::path::Path::new("/workspace"))
+            .unwrap_err();
+        assert!(final_write.wait_for_final_frame());
+
+        assert_eq!(
+            error,
+            LspSessionError::Backend(LspOutcomeCode::ServerTransportError)
+        );
+        assert!(!adapter.dead_flag.load(Ordering::Acquire));
+        assert!(
+            final_write
+                .elapsed_since_final_attempt()
+                .is_some_and(|elapsed| elapsed >= BROKEN_PIPE_EXIT_WAIT),
+            "an active reader must hold final BrokenPipe classification through its grace wait"
+        );
+    }
+
+    #[test]
+    fn initialized_write_timeout_reports_server_timeout() {
+        let (mut adapter, _sink, responses) = test_adapter();
+        let final_write =
+            fail_final_handshake_write(&mut adapter, responses, ErrorKind::TimedOut, false);
+        final_write.begin_timing_observation();
+
+        let error = adapter
+            .handshake(std::path::Path::new("/workspace"))
+            .unwrap_err();
+        assert!(final_write.wait_for_final_frame());
+
+        assert_eq!(
+            error,
+            LspSessionError::Backend(LspOutcomeCode::ServerTimeout)
+        );
     }
 
     fn hierarchy_item(

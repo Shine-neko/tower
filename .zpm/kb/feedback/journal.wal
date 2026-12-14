@@ -506,3 +506,9 @@
 {"ts":1797209035,"op":"assert","clause":"trigger('lsp_process_cleanup_reaps_descendants','',project)"}
 {"ts":1797209035,"op":"assert","clause":"rule('lsp_workspace_scenarios_cover_reuse_and_isolation',test,'Use native public sidecar integration tests covering shared and isolated Cargo, Go, TypeScript, and JavaScript workspace layouts, including idle reclamation and forced-shutdown descendant cleanup.',high,'implement')"}
 {"ts":1797209035,"op":"assert","clause":"trigger('lsp_workspace_scenarios_cover_reuse_and_isolation','',project)"}
+{"ts":1797262928,"op":"assert","clause":"rule('lsp_initialized_write_preserve_deadline',pitfall,'Preserve the handshake-owned absolute deadline when classifying final Initialized-notification writes; report deadline expiry as a timed-out write and route other failures through transport failure handling.',high,'implement')"}
+{"ts":1797262928,"op":"assert","clause":"trigger('lsp_initialized_write_preserve_deadline','extensions/lsp/src/lsp_adapter/mod.rs',file)"}
+{"ts":1797262928,"op":"assert","clause":"rule('lsp_lifecycle_fixture_deterministic_failures',test,'Use deterministic native fixture crash and timeout modes with explicit flush markers when testing LSP initialization failures; do not rely on timing sleeps or nondeterministic process behavior.',high,'implement')"}
+{"ts":1797262928,"op":"assert","clause":"trigger('lsp_lifecycle_fixture_deterministic_failures','extensions/fixtures/lsp_server/src/main.rs',file)"}
+{"ts":1797262929,"op":"assert","clause":"rule('lsp_initialization_public_diagnostics_coverage',test,'Exercise LSP initialization failure classification through the public diagnostics path using the real daemon, shipped sidecar, and native language-server fixture; assert the externally visible diagnostic outcome.',high,'implement')"}
+{"ts":1797262929,"op":"assert","clause":"trigger('lsp_initialization_public_diagnostics_coverage','crates/core_engine/tests/daemon_e2e.rs',file)"}

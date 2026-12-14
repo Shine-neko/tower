@@ -5774,6 +5774,76 @@ async fn tower_lsp_diagnostics_returns_fixture_results_through_the_daemon() {
 }
 
 #[tokio::test]
+async fn diagnostics_reports_server_crashed_when_server_exits_before_initialized_notification() {
+    let _guard = initialization_lifecycle_process_lock().lock().await;
+    let mut records = Vec::with_capacity(5);
+
+    for run in 0..5 {
+        records.push(
+            run_initialization_lifecycle_case(InitializationLifecycleCase {
+                mode: "initialized_notification_crash",
+                request_timeout_secs: 3,
+                relative_path: "src/lifecycle.rs",
+                root_prefix: &format!("PRIVATE_INITIALIZE_ROOT_SENTINEL-crash-{run}-"),
+                expected_code: "server_crashed",
+                expected_timeout: Value::Null,
+                timing: InitializationLifecycleTiming::Crash,
+            })
+            .await,
+        );
+    }
+
+    assert_eq!(records.len(), 5);
+    let distinct_workspaces: std::collections::HashSet<_> = records
+        .iter()
+        .map(|record| record.workspace_path.clone())
+        .collect();
+    assert_eq!(distinct_workspaces.len(), 5);
+    for record in &records {
+        assert_ne!(
+            record.result["result"]["structuredContent"]["outcome"]["code"],
+            "server_transport_error"
+        );
+        assert_eq!(record.marker["pid"], record.fixture_pid);
+    }
+}
+
+#[tokio::test]
+async fn diagnostics_reports_server_timeout_when_server_output_stays_open_after_initialized_write_failure()
+ {
+    let _guard = initialization_lifecycle_process_lock().lock().await;
+    run_initialization_lifecycle_case(InitializationLifecycleCase {
+        mode: "initialized_notification_timeout",
+        request_timeout_secs: 2,
+        relative_path: "src/lifecycle.rs",
+        root_prefix: "PRIVATE_INITIALIZE_ROOT_SENTINEL-timeout-",
+        expected_code: "server_timeout",
+        expected_timeout: json!({
+            "operation": "diagnostics",
+            "layer": "lsp",
+            "budget_ms": 1000,
+        }),
+        timing: InitializationLifecycleTiming::Timeout,
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn diagnostics_reports_server_transport_error_when_reader_remains_active_after_grace() {
+    let _guard = initialization_lifecycle_process_lock().lock().await;
+    run_initialization_lifecycle_case(InitializationLifecycleCase {
+        mode: "server_transport_error",
+        request_timeout_secs: 3,
+        relative_path: "src/lifecycle.rs",
+        root_prefix: "PRIVATE_INITIALIZE_ROOT_SENTINEL-transport-",
+        expected_code: "server_transport_error",
+        expected_timeout: Value::Null,
+        timing: InitializationLifecycleTiming::Transport,
+    })
+    .await;
+}
+
+#[tokio::test]
 #[ignore = "requires explicitly provisioned real LSP servers"]
 async fn configured_javascript_yaml_json_and_css_servers_return_diagnostics() {
     let bin_dir = std::env::var_os("TOWER_REAL_LSP_BIN_DIR")
@@ -5982,6 +6052,431 @@ fn assert_invalid_syntax_diagnostic(
     );
 }
 
+fn initialization_lifecycle_process_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+#[derive(Clone, Copy)]
+enum InitializationLifecycleTiming {
+    Crash,
+    Timeout,
+    Transport,
+}
+
+struct InitializationLifecycleCase<'a> {
+    mode: &'a str,
+    request_timeout_secs: u64,
+    relative_path: &'a str,
+    root_prefix: &'a str,
+    expected_code: &'a str,
+    expected_timeout: Value,
+    timing: InitializationLifecycleTiming,
+}
+
+struct InitializationLifecycleRecord {
+    workspace_path: PathBuf,
+    fixture_pid: u32,
+    marker: Value,
+    result: Value,
+}
+
+struct InitializationLifecycleHarness {
+    workspace: tempfile::TempDir,
+    sidecar_pid_log: PathBuf,
+    fixture_command: PathBuf,
+    fixture_log: PathBuf,
+    fixture_trace: PathBuf,
+    fixture_pid_log: PathBuf,
+}
+
+fn prepare_initialization_lifecycle_harness(
+    case: &InitializationLifecycleCase<'_>,
+) -> InitializationLifecycleHarness {
+    use std::os::unix::fs::PermissionsExt;
+
+    let workspace = tempfile::Builder::new()
+        .prefix(case.root_prefix)
+        .tempdir()
+        .expect("create initialization lifecycle workspace");
+    let tower_dir = workspace.path().join(".tower");
+    fs::create_dir_all(&tower_dir).expect("create tower directory");
+    let source_path = workspace.path().join(case.relative_path);
+    fs::create_dir_all(source_path.parent().expect("source path has parent"))
+        .expect("create source directory");
+    fs::write(
+        &source_path,
+        "// PRIVATE_INITIALIZE_SOURCE_SENTINEL\nfn lifecycle() {}\n",
+    )
+    .expect("write lifecycle source");
+
+    let sidecar_pid_log = tower_dir.join("lsp-sidecar.pids");
+    let sidecar_launcher = tower_dir.join("launch-lsp-sidecar.sh");
+    fs::write(
+        &sidecar_launcher,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$$\" >> {}\nexec {}\n",
+            shell_quote(&sidecar_pid_log),
+            shell_quote(&workspace_root().join("target/debug/lsp_extension")),
+        ),
+    )
+    .expect("write sidecar launcher");
+    let mut permissions = fs::metadata(&sidecar_launcher)
+        .expect("read sidecar launcher metadata")
+        .permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&sidecar_launcher, permissions).expect("make launcher executable");
+    install_lsp_extension_with_command(workspace.path(), &sidecar_launcher);
+
+    let fixture_command = workspace_root().join("target/debug/fixture_lsp_server");
+    let fixture_log = tower_dir.join("PRIVATE_INITIALIZE_MARKER_PATH_SENTINEL-fixture.log");
+    let fixture_trace = PathBuf::from(format!("{}.trace", fixture_log.display()));
+    let fixture_pid_log = tower_dir.join("fixture-lsp.pids");
+    fs::write(
+        tower_dir.join("config.toml"),
+        format!(
+            "[daemon]\nidle_timeout_secs = 300\n[extensions]\nrequest_timeout_secs = {}\n\
+             [lsp.rust]\ncommand = {}\nargs = [{}, {}, {}]\nextensions = [\"rs\"]\n",
+            case.request_timeout_secs,
+            toml_string(&fixture_command),
+            serde_json::to_string(case.mode).expect("serialize fixture mode"),
+            toml_string(&fixture_log),
+            toml_string(&fixture_pid_log),
+        ),
+    )
+    .expect("write initialization lifecycle configuration");
+
+    InitializationLifecycleHarness {
+        workspace,
+        sidecar_pid_log,
+        fixture_command,
+        fixture_log,
+        fixture_trace,
+        fixture_pid_log,
+    }
+}
+
+async fn run_initialization_lifecycle_case(
+    case: InitializationLifecycleCase<'_>,
+) -> InitializationLifecycleRecord {
+    let harness = prepare_initialization_lifecycle_harness(&case);
+    let workspace = harness.workspace.path();
+    let (mut daemon, mut connection) = start_lsp_daemon(workspace).await;
+    await_public_lsp_diagnostics(&mut connection, Duration::from_secs(15)).await;
+
+    let record = observe_initialization_lifecycle(&mut connection, &harness, &case).await;
+    assert_initialization_lifecycle_result(
+        &record.result,
+        case.expected_code,
+        &harness.fixture_command,
+        case.relative_path,
+        case.expected_timeout,
+    );
+    assert_initialization_lifecycle_privacy(
+        &record.result,
+        &harness.fixture_log,
+        &harness.fixture_trace,
+        workspace,
+    );
+    assert_initialization_lifecycle_logs(
+        &harness.fixture_log,
+        &harness.fixture_trace,
+        &record.marker,
+    );
+    assert_initialization_lifecycle_cleanup(
+        workspace,
+        &harness.sidecar_pid_log,
+        &harness.fixture_pid_log,
+        record.fixture_pid,
+        &mut daemon,
+        connection,
+    )
+    .await;
+    record
+}
+
+async fn observe_initialization_lifecycle(
+    connection: &mut UnixStream,
+    harness: &InitializationLifecycleHarness,
+    case: &InitializationLifecycleCase<'_>,
+) -> InitializationLifecycleRecord {
+    let request_id = 700;
+    let request_started = Instant::now();
+    write_line(
+        connection,
+        &json!({
+            "jsonrpc":"2.0", "id":request_id, "method":"tools/call",
+            "params":{"name":"tower_lsp_diagnostics", "arguments":{"path":case.relative_path}}
+        })
+        .to_string(),
+    )
+    .await
+    .expect("invoke lifecycle diagnostics tool");
+
+    let fixture_pid = await_only_recorded_pid(
+        &harness.fixture_pid_log,
+        "fixture language server",
+        request_started + Duration::from_secs(2),
+    )
+    .await;
+    let marker = await_initialize_response_marker(
+        &harness.fixture_trace,
+        fixture_pid,
+        case.mode,
+        request_started + Duration::from_secs(2),
+    )
+    .await;
+    let marker_observed = Instant::now();
+
+    let response_deadline = request_started + Duration::from_secs(case.request_timeout_secs + 3);
+    let result = read_mcp_response(
+        connection,
+        request_id,
+        response_deadline.saturating_duration_since(Instant::now()),
+    )
+    .await;
+    let response_observed = Instant::now();
+
+    match case.timing {
+        InitializationLifecycleTiming::Crash => {}
+        InitializationLifecycleTiming::Timeout => {
+            assert!(
+                marker_observed >= request_started + Duration::from_millis(750),
+                "timeout marker was observed before the fixture's configured delay"
+            );
+        }
+        InitializationLifecycleTiming::Transport => {
+            // The reader can start its grace wait before we poll the post-flush marker.
+            // The adapter test measures from the actual write attempt. Here we can
+            // bound the public call and verify the marker left room for the full grace.
+            let grace = Duration::from_millis(500);
+            let deadline = request_started + Duration::from_secs(2);
+            assert!(
+                marker_observed + grace < deadline,
+                "initialize marker left insufficient time for transport classification"
+            );
+            assert!(
+                response_observed >= request_started + grace,
+                "transport outcome arrived before the broken-pipe grace elapsed"
+            );
+            assert!(
+                response_observed < deadline,
+                "transport outcome reached the shared diagnostics deadline"
+            );
+        }
+    }
+
+    InitializationLifecycleRecord {
+        workspace_path: harness.workspace.path().to_path_buf(),
+        fixture_pid,
+        marker,
+        result,
+    }
+}
+
+async fn assert_initialization_lifecycle_cleanup(
+    workspace: &Path,
+    sidecar_pid_log: &Path,
+    fixture_pid_log: &Path,
+    fixture_pid: u32,
+    daemon: &mut ProductionDaemonGuard,
+    mut connection: UnixStream,
+) {
+    await_process_exit(fixture_pid, Duration::from_secs(3)).await;
+    let sidecar_pid = only_recorded_pid(sidecar_pid_log, "LSP sidecar");
+    assert!(
+        process_is_live(sidecar_pid),
+        "LSP sidecar exited before probe"
+    );
+    assert!(
+        daemon
+            .child
+            .as_mut()
+            .expect("daemon guard is armed")
+            .try_wait()
+            .expect("poll daemon before probe")
+            .is_none(),
+        "daemon exited before probe"
+    );
+    probe_same_connection(&mut connection, 701).await;
+    assert!(
+        process_is_live(sidecar_pid),
+        "LSP sidecar exited after probe"
+    );
+    let fixture_pids = recorded_pids(fixture_pid_log, "fixture language server");
+    for pid in &fixture_pids {
+        await_process_exit(*pid, Duration::from_secs(3)).await;
+    }
+    assert_eq!(
+        fixture_pids,
+        vec![fixture_pid],
+        "fixture language server must not restart after the initial PID was observed"
+    );
+
+    stop_lsp_daemon(workspace, daemon, connection).await;
+}
+
+fn assert_initialization_lifecycle_result(
+    response: &Value,
+    code: &str,
+    command: &Path,
+    path: &str,
+    timeout: Value,
+) {
+    let outcome = json!({
+        "status": "error",
+        "code": code,
+        "language": "rust",
+        "command": command,
+        "operation": "diagnostics",
+        "path": path,
+        "timeout": timeout,
+        "phase": "runtime",
+        "message": "language server request failed",
+    });
+    assert_eq!(
+        response["result"],
+        json!({
+            "isError": true,
+            "content": [{"type":"text", "text":"language server request failed"}],
+            "structuredContent": {"outcome":outcome, "diagnostics":[]},
+        }),
+        "{response}"
+    );
+}
+
+fn assert_initialization_lifecycle_privacy(
+    response: &Value,
+    fixture_log: &Path,
+    fixture_trace: &Path,
+    workspace: &Path,
+) {
+    let serialized = serde_json::to_string(response).expect("serialize lifecycle result");
+    for private in [
+        "PRIVATE_INITIALIZE_MARKER_PATH_SENTINEL",
+        "PRIVATE_INITIALIZE_ROOT_SENTINEL",
+        "PRIVATE_INITIALIZE_SOURCE_SENTINEL",
+        fixture_log.to_string_lossy().as_ref(),
+        fixture_trace.to_string_lossy().as_ref(),
+        workspace.to_string_lossy().as_ref(),
+    ] {
+        assert!(
+            !serialized.contains(private),
+            "public lifecycle result leaked {private}: {serialized}"
+        );
+    }
+}
+
+fn assert_initialization_lifecycle_logs(fixture_log: &Path, fixture_trace: &Path, marker: &Value) {
+    let methods: Vec<_> = fs::read_to_string(fixture_log)
+        .expect("read fixture method log")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(methods, ["initialize"]);
+
+    let traces = read_json_lines(fixture_trace, "fixture trace");
+    assert_eq!(traces, std::slice::from_ref(marker));
+}
+
+async fn await_initialize_response_marker(
+    trace: &Path,
+    pid: u32,
+    mode: &str,
+    deadline: Instant,
+) -> Value {
+    let expected = json!({
+        "event": "initializeResponseFlushed",
+        "pid": pid,
+        "mode": mode,
+    });
+    loop {
+        let records = if trace.exists() {
+            read_json_lines(trace, "fixture trace")
+        } else {
+            Vec::new()
+        };
+        if records.iter().any(|record| record == &expected) {
+            assert_eq!(records, std::slice::from_ref(&expected));
+            return expected;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "fixture did not publish exact initialize response marker {expected}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn read_json_lines(path: &Path, description: &str) -> Vec<Value> {
+    fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("read {description} {}: {error}", path.display()))
+        .lines()
+        .map(|line| {
+            serde_json::from_str(line)
+                .unwrap_or_else(|error| panic!("parse {description} record {line}: {error}"))
+        })
+        .collect()
+}
+
+async fn await_only_recorded_pid(path: &Path, process: &str, deadline: Instant) -> u32 {
+    loop {
+        if path.exists() && fs::metadata(path).is_ok_and(|metadata| metadata.len() > 0) {
+            return only_recorded_pid(path, process);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{process} did not record its PID at {}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process_is_live(pid: u32) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    stat.rsplit_once(") ")
+        .and_then(|(_, suffix)| suffix.chars().next())
+        .is_some_and(|state| state != 'Z')
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_is_live(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+async fn await_process_exit(pid: u32, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while process_is_live(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "fixture language server {pid} remained live after its failed handshake"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn probe_same_connection(connection: &mut UnixStream, id: u64) {
+    write_line(
+        connection,
+        &json!({"jsonrpc":"2.0", "id":id, "method":"tools/list", "params":{}}).to_string(),
+    )
+    .await
+    .expect("probe MCP connection after lifecycle failure");
+    let response = read_mcp_response(connection, id, Duration::from_secs(3)).await;
+    assert!(
+        response["result"]["tools"].is_array(),
+        "same MCP connection did not remain responsive: {response}"
+    );
+}
+
 fn toml_string(path: &Path) -> String {
     serde_json::to_string(&path.to_string_lossy()).expect("serialize TOML-compatible path string")
 }
@@ -6110,16 +6605,20 @@ fn tool_payload(response: &Value) -> Value {
 }
 
 fn only_recorded_pid(path: &Path, process: &str) -> u32 {
-    let pids: Vec<u32> = fs::read_to_string(path)
+    let pids = recorded_pids(path, process);
+    assert_eq!(pids.len(), 1, "{process} must start exactly once: {pids:?}");
+    pids[0]
+}
+
+fn recorded_pids(path: &Path, process: &str) -> Vec<u32> {
+    fs::read_to_string(path)
         .unwrap_or_else(|error| panic!("read {process} PID log {}: {error}", path.display()))
         .lines()
         .map(|line| {
             line.parse()
                 .unwrap_or_else(|error| panic!("invalid {process} PID {line}: {error}"))
         })
-        .collect();
-    assert_eq!(pids.len(), 1, "{process} must start exactly once: {pids:?}");
-    pids[0]
+        .collect()
 }
 
 async fn stop_lsp_daemon(
