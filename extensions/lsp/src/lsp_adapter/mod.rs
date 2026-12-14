@@ -919,11 +919,40 @@ pub struct LspClientAdapter {
     pub dead_flag: Arc<AtomicBool>,
     /// Cause published by the reader before `dead_flag` becomes observable.
     reader_exit: Arc<AtomicU8>,
+    /// Cleanup started by a write timeout must outlive the request, but not the adapter.
+    cleanup_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 /// Owns the child from spawn, including failed handshakes and reader exit.
 struct ServerProcess {
     child: Mutex<Child>,
+    /// Test-only, per-owner fault state. It deliberately lives on the process
+    /// being exercised so parallel tests cannot affect an unrelated spawn.
+    #[cfg(test)]
+    fault: Mutex<Option<ServerProcessFault>>,
+    cleanup: Mutex<ProcessCleanupState>,
+    cleanup_ready: Condvar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+enum ServerProcessFault {
+    Signal,
+    Wait,
+    Escalation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CleanupFailureRecord {
+    operation: &'static str,
+    kind: std::io::ErrorKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessCleanupState {
+    Pending,
+    Running,
+    Finished(Result<(), CleanupFailureRecord>),
 }
 
 impl ServerProcess {
@@ -931,29 +960,261 @@ impl ServerProcess {
         self.child.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn stop_and_reap(&self) {
-        let mut child = self.child();
-        let result = child.try_wait().and_then(|status| {
-            if status.is_none() {
-                child.kill()?;
-                child.wait()?;
+    fn stop_and_reap(&self) -> Result<(), LspSessionError> {
+        let mut cleanup = self
+            .cleanup
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            match *cleanup {
+                ProcessCleanupState::Pending => {
+                    *cleanup = ProcessCleanupState::Running;
+                    break;
+                }
+                ProcessCleanupState::Running => {
+                    cleanup = self
+                        .cleanup_ready
+                        .wait(cleanup)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                ProcessCleanupState::Finished(result) => return cleanup_result(result),
             }
-            Ok(())
-        });
-        if let Err(error) = result {
+        }
+        drop(cleanup);
+
+        let mut child = self.child();
+        let fault = self.take_fault();
+        let result = stop_process_tree(&mut child, fault);
+        *self
+            .cleanup
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            ProcessCleanupState::Finished(result);
+        self.cleanup_ready.notify_all();
+        cleanup_result(result)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    fn inject_fault(&self, fault: ServerProcessFault) {
+        *self.fault.lock().unwrap_or_else(|p| p.into_inner()) = Some(fault);
+    }
+
+    fn cleanup_failure(&self) -> Option<CleanupFailureRecord> {
+        match *self
+            .cleanup
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            ProcessCleanupState::Finished(Err(failure)) => Some(failure),
+            ProcessCleanupState::Pending
+            | ProcessCleanupState::Running
+            | ProcessCleanupState::Finished(Ok(())) => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn take_fault(&self) -> Option<ServerProcessFault> {
+        self.fault
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    #[cfg(not(test))]
+    fn take_fault(&self) -> Option<ServerProcessFault> {
+        None
+    }
+}
+
+fn cleanup_result(result: Result<(), CleanupFailureRecord>) -> Result<(), LspSessionError> {
+    result.map_err(|_| LspSessionError::Backend(LspOutcomeCode::ServerTransportError))
+}
+
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        let pid = self.child.get_mut().unwrap_or_else(|p| p.into_inner()).id();
+        if self.stop_and_reap().is_err() {
+            let failure = self.cleanup_failure().unwrap_or(CleanupFailureRecord {
+                operation: "cleanup",
+                kind: std::io::ErrorKind::Other,
+            });
             eprintln!(
-                "[tower/lsp-ext] could not reap language server {}: {error}",
-                child.id()
+                "[tower/lsp-ext] could not reap language server operation={} pid={} kind={:?}",
+                failure.operation, pid, failure.kind
             );
         }
     }
 }
 
-impl Drop for ServerProcess {
-    fn drop(&mut self) {
-        self.stop_and_reap();
+const PROCESS_CLEANUP_TERM_GRACE: Duration = Duration::from_millis(500);
+const PROCESS_CLEANUP_BUDGET: Duration = Duration::from_millis(1_500);
+const PROCESS_CLEANUP_POLL: Duration = Duration::from_millis(5);
+
+enum ProcessSignal {
+    Term,
+    Kill,
+}
+
+fn cleanup_failure(operation: &'static str, kind: std::io::ErrorKind) -> CleanupFailureRecord {
+    CleanupFailureRecord { operation, kind }
+}
+
+fn stop_process_tree(
+    child: &mut Child,
+    fault: Option<ServerProcessFault>,
+) -> Result<(), CleanupFailureRecord> {
+    let started = Instant::now();
+    let hard_deadline = started + PROCESS_CLEANUP_BUDGET;
+    let term_deadline = (started + PROCESS_CLEANUP_TERM_GRACE).min(hard_deadline);
+    let mut deferred_failure = None;
+
+    if matches!(fault, Some(ServerProcessFault::Signal)) {
+        deferred_failure = Some(cleanup_failure(
+            "signal",
+            std::io::ErrorKind::PermissionDenied,
+        ));
+        let _ = child.kill();
+    } else if matches!(fault, Some(ServerProcessFault::Escalation)) {
+        // Keep the process tree live so the private seam deterministically
+        // exercises the hard-deadline failure independent of spawn timing.
+    } else if let Err(failure) = signal_process_group(child, ProcessSignal::Term) {
+        deferred_failure = Some(failure);
+        // A group-signal failure must not prevent direct-child reaping.
+        let _ = child.kill();
+    }
+
+    if matches!(fault, Some(ServerProcessFault::Wait)) {
+        deferred_failure = Some(cleanup_failure("wait", std::io::ErrorKind::Other));
+    }
+
+    if wait_for_process_tree(child, term_deadline)? {
+        return deferred_failure.map_or(Ok(()), Err);
+    }
+
+    if matches!(fault, Some(ServerProcessFault::Escalation)) {
+        while Instant::now() < hard_deadline {
+            sleep_until_next_poll(hard_deadline);
+        }
+        return Err(cleanup_failure("escalation", std::io::ErrorKind::TimedOut));
+    }
+
+    if let Err(failure) = signal_process_group(child, ProcessSignal::Kill) {
+        deferred_failure = Some(failure);
+    }
+    let _ = child.kill();
+
+    if wait_for_process_tree(child, hard_deadline)? {
+        deferred_failure.map_or(Ok(()), Err)
+    } else {
+        Err(cleanup_failure("escalation", std::io::ErrorKind::TimedOut))
     }
 }
+
+fn wait_for_process_tree(
+    child: &mut Child,
+    deadline: Instant,
+) -> Result<bool, CleanupFailureRecord> {
+    loop {
+        let child_exited = child
+            .try_wait()
+            .map_err(|error| cleanup_failure("wait", error.kind()))?
+            .is_some();
+        if child_exited && !process_group_is_alive(child.id()) {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        sleep_until_next_poll(deadline);
+    }
+}
+
+fn sleep_until_next_poll(deadline: Instant) {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if !remaining.is_zero() {
+        std::thread::sleep(PROCESS_CLEANUP_POLL.min(remaining));
+    }
+}
+
+#[cfg(unix)]
+fn signal_process_group(child: &Child, signal: ProcessSignal) -> Result<(), CleanupFailureRecord> {
+    let pid = rustix::process::Pid::from_child(child);
+    let (rustix_signal, operation) = match signal {
+        ProcessSignal::Term => (rustix::process::Signal::TERM, "signal"),
+        ProcessSignal::Kill => (rustix::process::Signal::KILL, "escalation"),
+    };
+    match rustix::process::kill_process_group(pid, rustix_signal) {
+        Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+        Err(error) => Err(cleanup_failure(
+            operation,
+            std::io::Error::from_raw_os_error(error.raw_os_error()).kind(),
+        )),
+    }
+}
+
+#[cfg(not(unix))]
+fn signal_process_group(child: &Child, signal: ProcessSignal) -> Result<(), CleanupFailureRecord> {
+    let _ = (child, signal);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn process_group_is_alive(process_group: u32) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return unix_process_group_exists(process_group);
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let Some((_, fields)) = stat.rsplit_once(") ") else {
+            continue;
+        };
+        let mut fields = fields.split_whitespace();
+        let state = fields.next();
+        let _parent = fields.next();
+        let group = fields.next().and_then(|field| field.parse::<u32>().ok());
+        if group == Some(process_group) && state != Some("Z") {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process_group_is_alive(process_group: u32) -> bool {
+    unix_process_group_exists(process_group)
+}
+
+#[cfg(unix)]
+fn unix_process_group_exists(process_group: u32) -> bool {
+    let Some(pid) = rustix::process::Pid::from_raw(process_group as i32) else {
+        return false;
+    };
+    rustix::process::test_kill_process_group(pid).is_ok()
+}
+
+#[cfg(not(unix))]
+fn process_group_is_alive(_process_group: u32) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn configure_server_process_group(command: &mut Command) {
+    use std::os::unix::process::CommandExt as _;
+    command.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn configure_server_process_group(_command: &mut Command) {}
 
 fn classify_spawn_error(error: std::io::Error, executable: &Path, root: &Path) -> LspSessionError {
     use extension_protocol::LspOutcomeCode;
@@ -1101,6 +1362,37 @@ impl LspClientAdapter {
         .map_err(session_to_code_intel_error)
     }
 
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_with_process_group_setup<F>(
+        command: &str,
+        args: &[String],
+        extensions: Vec<String>,
+        language_id: String,
+        workspace_root: std::path::PathBuf,
+        push_tx: Option<DiagnosticsSender>,
+        operation_timeout: Option<Duration>,
+        configure_process_group: F,
+    ) -> Result<Self, CodeIntelError>
+    where
+        F: FnOnce(&mut Command) -> std::io::Result<()>,
+    {
+        Self::spawn_resolved_with_process_group_setup(
+            Path::new(command),
+            args,
+            extensions,
+            language_id,
+            SessionRoots {
+                project: &workspace_root,
+                workspace: &workspace_root,
+            },
+            push_tx,
+            operation_timeout,
+            configure_process_group,
+        )
+        .map_err(session_to_code_intel_error)
+    }
+
     pub(crate) fn spawn_resolved(
         executable: &Path,
         args: &[String],
@@ -1110,6 +1402,35 @@ impl LspClientAdapter {
         push_tx: Option<DiagnosticsSender>,
         operation_timeout: Option<Duration>,
     ) -> Result<Self, LspSessionError> {
+        Self::spawn_resolved_with_process_group_setup(
+            executable,
+            args,
+            extensions,
+            language_id,
+            roots,
+            push_tx,
+            operation_timeout,
+            |_| Ok(()),
+        )
+    }
+
+    /// Shared spawn path with an instance-local containment configuration seam.
+    /// Production routes through `spawn_resolved` above; tests may inject only
+    /// the external setup boundary, never the mapping or handshake behavior.
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_resolved_with_process_group_setup<F>(
+        executable: &Path,
+        args: &[String],
+        extensions: Vec<String>,
+        language_id: String,
+        roots: SessionRoots<'_>,
+        push_tx: Option<DiagnosticsSender>,
+        operation_timeout: Option<Duration>,
+        configure_process_group: F,
+    ) -> Result<Self, LspSessionError>
+    where
+        F: FnOnce(&mut Command) -> std::io::Result<()>,
+    {
         if !roots.project.is_dir() {
             return Err(LspSessionError::Backend(
                 extension_protocol::LspOutcomeCode::ServerLaunchFailed,
@@ -1118,17 +1439,27 @@ impl LspClientAdapter {
 
         let exclusions = WorkspacePathExclusion::new(roots.workspace.to_owned())
             .map_err(|_| LspSessionError::Backend(LspOutcomeCode::ServerLaunchFailed))?;
-        let child = Command::new(executable)
+        let mut command = Command::new(executable);
+        command
             .args(args)
             .current_dir(roots.project)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        configure_server_process_group(&mut command);
+        configure_process_group(&mut command).map_err(|_| {
+            LspSessionError::Backend(extension_protocol::LspOutcomeCode::ServerLaunchFailed)
+        })?;
+        let child = command
             .spawn()
             .map_err(|error| classify_spawn_error(error, executable, roots.project))?;
 
         let mut process = ServerProcess {
             child: Mutex::new(child),
+            #[cfg(test)]
+            fault: Mutex::new(None),
+            cleanup: Mutex::new(ProcessCleanupState::Pending),
+            cleanup_ready: Condvar::new(),
         };
         let child = process.child.get_mut().unwrap_or_else(|p| p.into_inner());
         let stdin = child.stdin.take().ok_or(LspSessionError::Backend(
@@ -1185,7 +1516,7 @@ impl LspClientAdapter {
                 responses_clone.1.notify_all();
             }
             if let Some(process) = reader_process.upgrade() {
-                process.stop_and_reap();
+                let _ = process.stop_and_reap();
             }
         });
 
@@ -1214,6 +1545,7 @@ impl LspClientAdapter {
             next_id: AtomicI64::new(1),
             dead_flag,
             reader_exit,
+            cleanup_threads: Mutex::new(Vec::new()),
         };
         adapter.handshake(roots.project)?;
         Ok(adapter)
@@ -1274,7 +1606,21 @@ impl LspClientAdapter {
         self.dead_flag.store(true, Ordering::Release);
         self.state.1.notify_all();
         self.responses.1.notify_all();
-        self.process.stop_and_reap();
+        let process = Arc::clone(&self.process);
+        match std::thread::Builder::new()
+            .name("tower-lsp-cleanup".to_owned())
+            .spawn(move || {
+                let _ = process.stop_and_reap();
+            }) {
+            Ok(thread) => self
+                .cleanup_threads
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(thread),
+            Err(_) => {
+                let _ = self.process.stop_and_reap();
+            }
+        }
     }
 
     fn uri_for(&self, path: &RelativePath) -> String {
@@ -1867,6 +2213,18 @@ fn is_prepare_rename_rejection(failure: &RequestFailure) -> bool {
             .to_ascii_lowercase()
             .contains("not valid rename target"),
         _ => false,
+    }
+}
+
+impl Drop for LspClientAdapter {
+    fn drop(&mut self) {
+        let cleanup_threads = self
+            .cleanup_threads
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for thread in cleanup_threads.drain(..) {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -2988,6 +3346,7 @@ fn looks_like_workspace_edit(value: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use std::io::{BufReader, Error, ErrorKind, Write};
+    #[cfg(target_os = "linux")]
     use std::path::Path;
     use std::process::{Command, Stdio};
     use std::sync::atomic::Ordering;
@@ -3001,10 +3360,11 @@ mod tests {
         BROKEN_PIPE_EXIT_WAIT, DIAGNOSTIC_PUBLICATION_HISTORY, DiagnosticsCapability,
         DiagnosticsEvent, LspClientAdapter, LspSessionError, ProviderCapability, RawLocation,
         RawWorkspaceEdit, ReaderExit, RenameCapability, RenameNavigationError, ResponseCache,
-        SemanticCapabilities, ServerProcess, SharedState, UriAccessPolicy, UriClassification,
-        Writer, build_dispatcher, classify_reader_error, current_generation, decode,
-        initialize_params, mark_ready, parse_publish_diagnostics, path_to_uri, progress_kind,
-        record_diagnostics, server_status_is_quiescent, wait_for_settled, workspace_locations,
+        SemanticCapabilities, ServerProcess, ServerProcessFault, SharedState, UriAccessPolicy,
+        UriClassification, Writer, build_dispatcher, classify_reader_error, current_generation,
+        decode, initialize_params, mark_ready, parse_publish_diagnostics, path_to_uri,
+        progress_kind, record_diagnostics, server_status_is_quiescent, wait_for_settled,
+        workspace_locations,
     };
     use crate::lsp_adapter::documents::DocumentTracker;
     use crate::lsp_adapter::pool::PooledSession;
@@ -3016,6 +3376,460 @@ mod tests {
     };
 
     const TEST_OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
+    fn stop_result(process: &ServerProcess) -> Result<(), LspSessionError> {
+        process.stop_and_reap()
+    }
+
+    #[cfg(target_os = "linux")]
+    struct ProcessCleanupGuard {
+        groups: Vec<u32>,
+        processes: Vec<u32>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl ProcessCleanupGuard {
+        fn new() -> Self {
+            Self {
+                groups: Vec::new(),
+                processes: Vec::new(),
+            }
+        }
+
+        fn group(&mut self, pid: u32) {
+            self.groups.push(pid);
+        }
+
+        fn process(&mut self, pid: u32) {
+            self.processes.push(pid);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for ProcessCleanupGuard {
+        fn drop(&mut self) {
+            for pid in &self.groups {
+                let _ = Command::new("kill")
+                    .args(["-KILL", "--", &format!("-{pid}")])
+                    .status();
+            }
+            for pid in &self.processes {
+                let _ = Command::new("kill")
+                    .args(["-KILL", "--", &pid.to_string()])
+                    .status();
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_is_alive(pid: u32) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        stat.rsplit_once(") ")
+            .and_then(|(_, fields)| fields.split_whitespace().next())
+            != Some("Z")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_for_process_exit(pid: u32, deadline: Instant) -> bool {
+        while process_is_alive(pid) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
+    #[cfg(target_os = "linux")]
+    fn spawn_grouped_shell(script: &str) -> (ServerProcess, u32) {
+        use std::os::unix::process::CommandExt as _;
+
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command.process_group(0);
+        let child = command.spawn().expect("spawn contained test process");
+        let pid = child.id();
+        (
+            ServerProcess {
+                child: Mutex::new(child),
+                fault: Mutex::new(None),
+                cleanup: Mutex::new(super::ProcessCleanupState::Pending),
+                cleanup_ready: Condvar::new(),
+            },
+            pid,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_observation_record(trace: &Path, event: &str) -> serde_json::Value {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(contents) = std::fs::read_to_string(trace)
+                && let Some(record) = contents.lines().find_map(|line| {
+                    let record: serde_json::Value = serde_json::from_str(line).ok()?;
+                    (record["event"] == event).then_some(record)
+                })
+            {
+                return record;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "fixture did not emit {event} before the process-event deadline"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn spawn_resolved_maps_process_group_setup_failure_to_server_launch_failed() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let log = workspace.path().join("process-observation.jsonl");
+        let trace = std::path::PathBuf::from(format!("{}.trace", log.display()));
+        let error = match LspClientAdapter::spawn_resolved_with_process_group_setup(
+            &fixture_lsp_server::binary_path(),
+            &["process_observation".to_owned(), log.display().to_string()],
+            vec!["rs".to_owned()],
+            "rust".to_owned(),
+            super::SessionRoots {
+                project: workspace.path(),
+                workspace: workspace.path(),
+            },
+            None,
+            Some(TEST_OPERATION_TIMEOUT),
+            |_| Err(Error::from(ErrorKind::PermissionDenied)),
+        ) {
+            Ok(_) => panic!("process-group setup failure must prevent server execution"),
+            Err(error) => error,
+        };
+
+        assert_eq!(
+            error,
+            LspSessionError::Backend(LspOutcomeCode::ServerLaunchFailed)
+        );
+        assert!(
+            !trace.exists(),
+            "containment must be configured before language-server code executes"
+        );
+    }
+
+    #[test]
+    fn spawn_maps_process_group_setup_failure_to_sanitized_backend_error() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let log = workspace.path().join("process-observation.jsonl");
+        let trace = std::path::PathBuf::from(format!("{}.trace", log.display()));
+        let error = match LspClientAdapter::spawn_with_process_group_setup(
+            fixture_lsp_server::binary_path()
+                .to_str()
+                .expect("fixture path is UTF-8"),
+            &["process_observation".to_owned(), log.display().to_string()],
+            vec!["rs".to_owned()],
+            "rust".to_owned(),
+            workspace.path().to_owned(),
+            None,
+            Some(TEST_OPERATION_TIMEOUT),
+            |_| Err(Error::from(ErrorKind::PermissionDenied)),
+        ) {
+            Ok(_) => panic!("process-group setup failure must prevent server execution"),
+            Err(error) => error,
+        };
+
+        assert_eq!(
+            error,
+            CodeIntelError::Backend("language server request failed".to_owned())
+        );
+        assert!(!trace.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn server_process_signal_failure_returns_transport_error() {
+        let (process, pid) = spawn_grouped_shell("exec sleep 60");
+        let mut cleanup = ProcessCleanupGuard::new();
+        cleanup.group(pid);
+        process.inject_fault(ServerProcessFault::Signal);
+
+        assert_eq!(
+            stop_result(&process),
+            Err(LspSessionError::Backend(
+                LspOutcomeCode::ServerTransportError
+            ))
+        );
+        assert!(
+            wait_for_process_exit(pid, Instant::now() + Duration::from_secs(1)),
+            "direct child must be reaped even when signalling its process group fails"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn server_process_wait_failure_returns_transport_error() {
+        let (process, pid) = spawn_grouped_shell("exec sleep 60");
+        let mut cleanup = ProcessCleanupGuard::new();
+        cleanup.group(pid);
+        process.inject_fault(ServerProcessFault::Wait);
+
+        assert_eq!(
+            stop_result(&process),
+            Err(LspSessionError::Backend(
+                LspOutcomeCode::ServerTransportError
+            ))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn server_process_escalation_failure_returns_transport_error() {
+        let (process, pid) = spawn_grouped_shell("trap '' TERM; while :; do sleep 1; done");
+        let mut cleanup = ProcessCleanupGuard::new();
+        cleanup.group(pid);
+        process.inject_fault(ServerProcessFault::Escalation);
+        let started = Instant::now();
+
+        assert_eq!(
+            stop_result(&process),
+            Err(LspSessionError::Backend(
+                LspOutcomeCode::ServerTransportError
+            ))
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(1450),
+            "escalation failure must consume the single 1.5-second cleanup budget"
+        );
+        assert_eq!(
+            process.cleanup_failure(),
+            Some(super::CleanupFailureRecord {
+                operation: "escalation",
+                kind: ErrorKind::TimedOut,
+            })
+        );
+
+        let repeated_started = Instant::now();
+        assert_eq!(
+            stop_result(&process),
+            Err(LspSessionError::Backend(
+                LspOutcomeCode::ServerTransportError
+            ))
+        );
+        assert!(
+            repeated_started.elapsed() < Duration::from_millis(100),
+            "repeated cleanup must reuse the first terminal result without restarting its budget"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn write_timeout_waits_for_the_owned_process_cleanup_attempt() {
+        let (adapter, _, _) = test_adapter();
+        let pid = adapter.process.child().id();
+        let process = Arc::clone(&adapter.process);
+        let mut cleanup = ProcessCleanupGuard::new();
+        cleanup.group(pid);
+        adapter.process.inject_fault(ServerProcessFault::Escalation);
+        let started = Instant::now();
+
+        adapter.terminate_after_write_timeout();
+
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "write-timeout reporting must not inherit the private cleanup budget"
+        );
+        assert!(adapter.dead_flag.load(Ordering::Acquire));
+        drop(adapter);
+        assert!(
+            started.elapsed() >= Duration::from_millis(1450),
+            "adapter shutdown must join the owned bounded cleanup attempt"
+        );
+        assert_eq!(
+            process.cleanup_failure(),
+            Some(super::CleanupFailureRecord {
+                operation: "escalation",
+                kind: ErrorKind::TimedOut,
+            })
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn server_process_shutdown_reaps_process_group_descendants() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let tower = workspace.path().join(".tower");
+        std::fs::create_dir(&tower).expect("create fixture trace directory");
+        let log = tower.join("process-observation.jsonl");
+        let trace = std::path::PathBuf::from(format!("{}.trace", log.display()));
+        let adapter = LspClientAdapter::spawn_resolved(
+            &fixture_lsp_server::binary_path(),
+            &[
+                "process_observation_with_term_resistant_helper".to_owned(),
+                log.display().to_string(),
+            ],
+            vec!["rs".to_owned()],
+            "rust".to_owned(),
+            super::SessionRoots {
+                project: workspace.path(),
+                workspace: workspace.path(),
+            },
+            None,
+            Some(TEST_OPERATION_TIMEOUT),
+        )
+        .expect("contained fixture must initialize");
+        let direct_pid = adapter.process.child().id();
+        let initialized = process_observation_record(&trace, "initialized");
+        let helper = process_observation_record(&trace, "helper_started");
+        let helper_pid = u32::try_from(
+            helper["helper_pid"]
+                .as_u64()
+                .expect("helper record carries a PID"),
+        )
+        .expect("helper PID fits u32");
+        let mut cleanup = ProcessCleanupGuard::new();
+        cleanup.group(direct_pid);
+        cleanup.process(helper_pid);
+
+        assert_ne!(direct_pid, helper_pid);
+        assert!(process_is_alive(helper_pid));
+        assert_eq!(
+            initialized["working_directory"],
+            workspace.path().display().to_string()
+        );
+        assert_eq!(
+            initialized["initialization_root"],
+            path_to_uri(workspace.path())
+        );
+
+        let cleanup_started = Instant::now();
+        drop(adapter);
+        let cleanup_elapsed = cleanup_started.elapsed();
+        let exit_deadline = cleanup_started + Duration::from_millis(1600);
+        assert!(wait_for_process_exit(direct_pid, exit_deadline));
+        assert!(wait_for_process_exit(helper_pid, exit_deadline));
+        assert!(
+            cleanup_elapsed >= Duration::from_millis(450),
+            "TERM-resistant helper must force the graceful-timeout escalation path"
+        );
+        assert!(
+            cleanup_elapsed <= Duration::from_millis(1600),
+            "process-tree cleanup exceeded its bounded hard deadline"
+        );
+
+        let (exited, exited_pid) = spawn_grouped_shell("exit 0");
+        cleanup.group(exited_pid);
+        let exited_deadline = Instant::now() + Duration::from_secs(1);
+        while process_is_alive(exited_pid) && Instant::now() < exited_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(stop_result(&exited), Ok(()));
+        assert_eq!(stop_result(&exited), Ok(()));
+        assert!(wait_for_process_exit(exited_pid, exited_deadline));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn server_process_drop_logs_sanitized_cleanup_failure_without_panicking() {
+        const CHILD_MARKER: &str = "TOWER_TEST_DROP_CLEANUP_FAILURE";
+        const LOG_PREFIX: &str = "[tower/lsp-ext] could not reap language server";
+        let command_sentinel = "private-command-argument";
+        let root_sentinel = "private-root-value";
+        let document_sentinel = "private-document-value";
+        let environment_sentinel = "private-environment-value";
+
+        if std::env::var_os(CHILD_MARKER).is_some() {
+            use std::os::unix::process::CommandExt as _;
+
+            let workspace = tempfile::tempdir().expect("temporary workspace");
+            let root = workspace.path().join(root_sentinel);
+            std::fs::create_dir(&root).expect("create private process root");
+            let mut command = Command::new("/bin/sh");
+            command
+                .args(["-c", "exec sleep 60", command_sentinel])
+                .current_dir(&root)
+                .env("PRIVATE_DOCUMENT", document_sentinel)
+                .env("PRIVATE_ENVIRONMENT", environment_sentinel)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            command.process_group(0);
+            let child = command.spawn().expect("spawn private test process");
+            let pid = child.id();
+            let mut cleanup = ProcessCleanupGuard::new();
+            cleanup.group(pid);
+            let process = ServerProcess {
+                child: Mutex::new(child),
+                fault: Mutex::new(None),
+                cleanup: Mutex::new(super::ProcessCleanupState::Pending),
+                cleanup_ready: Condvar::new(),
+            };
+            process.inject_fault(ServerProcessFault::Signal);
+            drop(process);
+            return;
+        }
+
+        let output = Command::new(std::env::current_exe().expect("locate test binary"))
+            .args([
+                "lsp_adapter::tests::server_process_drop_logs_sanitized_cleanup_failure_without_panicking",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD_MARKER, "1")
+            .output()
+            .expect("run isolated Drop logging test");
+        assert!(
+            output.status.success(),
+            "Drop cleanup must not panic: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8(output.stderr).expect("stderr is UTF-8");
+        let records = stderr
+            .lines()
+            .filter(|line| line.starts_with(LOG_PREFIX))
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), 1, "one cleanup failure record is required");
+        let fields = records[0]
+            .strip_prefix(LOG_PREFIX)
+            .expect("fixed cleanup log prefix")
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        assert_eq!(fields.len(), 3);
+        assert_eq!(fields[0], "operation=signal");
+        assert!(fields[1].strip_prefix("pid=").is_some_and(|pid| {
+            pid.parse::<u32>().is_ok() && pid.bytes().all(|byte| byte.is_ascii_digit())
+        }));
+        assert_eq!(fields[2], "kind=PermissionDenied");
+        for secret in [
+            command_sentinel,
+            root_sentinel,
+            document_sentinel,
+            environment_sentinel,
+            "Operation not permitted",
+        ] {
+            assert!(!stderr.contains(secret), "cleanup log leaked {secret}");
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn server_process_portable_direct_child_cleanup_returns_success() {
+        let child = Command::new(std::env::current_exe().expect("locate test binary"))
+            .arg("--help")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn portable direct-child fixture");
+        let process = ServerProcess {
+            child: Mutex::new(child),
+            fault: Mutex::new(None),
+            cleanup: Mutex::new(super::ProcessCleanupState::Pending),
+            cleanup_ready: Condvar::new(),
+        };
+
+        assert_eq!(stop_result(&process), Ok(()));
+    }
 
     #[cfg(target_os = "linux")]
     fn assert_child_reaped(pid: u32) {
@@ -3440,6 +4254,9 @@ mod tests {
             language_id: "rust".to_owned(),
             process: Arc::new(ServerProcess {
                 child: Mutex::new(child),
+                fault: Mutex::new(None),
+                cleanup: Mutex::new(super::ProcessCleanupState::Pending),
+                cleanup_ready: Condvar::new(),
             }),
             docs: Mutex::new(DocumentTracker::new()),
             writer,
@@ -3461,6 +4278,7 @@ mod tests {
             next_id: AtomicI64::new(1),
             dead_flag: Arc::new(AtomicBool::new(false)),
             reader_exit: Arc::new(AtomicU8::new(ReaderExit::Crashed as u8)),
+            cleanup_threads: Mutex::new(Vec::new()),
         };
         (adapter, sink, responses)
     }

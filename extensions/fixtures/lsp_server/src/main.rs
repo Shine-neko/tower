@@ -7,10 +7,16 @@ mod wire;
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{self, Sender};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
+use serde::Serialize;
 use serde_json::{Value, json};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +49,216 @@ impl DiagnosticsMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessObservationMode {
+    Observe,
+    Helper,
+    TermResistantHelper,
+}
+
+impl ProcessObservationMode {
+    fn from_fixture_mode(mode: &str) -> Option<Self> {
+        match mode {
+            "process_observation" => Some(Self::Observe),
+            "process_observation_with_helper" => Some(Self::Helper),
+            "process_observation_with_term_resistant_helper" => Some(Self::TermResistantHelper),
+            _ => None,
+        }
+    }
+}
+
+fn validate_process_observation_mode(mode: &str) -> io::Result<()> {
+    if mode.starts_with("process_observation")
+        && ProcessObservationMode::from_fixture_mode(mode).is_none()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unsupported process observation mode: {mode}"),
+        ));
+    }
+
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ProcessObservationEvent {
+    Ready,
+    Initialized,
+    HelperStarted,
+    Shutdown,
+}
+
+#[derive(Debug, Serialize)]
+struct ProcessObservationRecord {
+    event: ProcessObservationEvent,
+    pid: u32,
+    helper_pid: Option<u32>,
+    initialization_root: Option<String>,
+    working_directory: PathBuf,
+}
+
+const BLOCK_FIRST_HOVER_MARKER: &str = "block-first-hover";
+const PROCESS_OBSERVATION_HELPER_MODE: &str = "__fixture_process_observation_helper";
+const TERM_RESISTANT_HELPER_ARGUMENT: &str = "term-resistant";
+
+fn run_process_observation_helper(term_resistant: bool) -> io::Result<()> {
+    #[cfg(unix)]
+    let _term = if term_resistant {
+        let term = Arc::new(AtomicBool::new(false));
+        signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&term))?;
+        Some(term)
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    let _ = term_resistant;
+
+    io::stdout().write_all(b"ready\n")?;
+    io::stdout().flush()?;
+    loop {
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}
+
+struct ProcessObservationState {
+    mode: ProcessObservationMode,
+    trace: Option<PathBuf>,
+    working_directory: PathBuf,
+    initialization_root: Option<String>,
+    helper: Option<HelperProcess>,
+    initialized: bool,
+    helper_ready: bool,
+    block_first_hover: bool,
+    first_hover_seen: bool,
+}
+
+struct HelperProcess {
+    stop: Sender<()>,
+    waiter: JoinHandle<io::Result<ExitStatus>>,
+}
+
+impl ProcessObservationState {
+    fn new(mode: ProcessObservationMode, log: Option<&PathBuf>) -> io::Result<Self> {
+        let working_directory = std::fs::canonicalize(std::env::current_dir()?)?;
+        let trace = log.map(|path| PathBuf::from(format!("{}.trace", path.display())));
+        let block_first_hover = mode == ProcessObservationMode::TermResistantHelper
+            && log.is_some_and(|path| {
+                path.parent()
+                    .is_some_and(|parent| parent.join(BLOCK_FIRST_HOVER_MARKER).exists())
+            });
+        Ok(Self {
+            mode,
+            trace,
+            working_directory,
+            initialization_root: None,
+            helper: None,
+            initialized: false,
+            helper_ready: false,
+            block_first_hover,
+            first_hover_seen: false,
+        })
+    }
+
+    fn emit(&self, event: ProcessObservationEvent, helper_pid: Option<u32>) -> io::Result<()> {
+        let Some(trace) = &self.trace else {
+            return Ok(());
+        };
+        let record = ProcessObservationRecord {
+            event,
+            pid: std::process::id(),
+            helper_pid,
+            initialization_root: self.initialization_root.clone(),
+            working_directory: self.working_directory.clone(),
+        };
+        append_line(trace, &serde_json::to_string(&record)?)
+    }
+
+    fn initialized(&mut self, root: Option<&str>) -> io::Result<()> {
+        self.initialization_root = root.map(str::to_owned);
+        self.initialized = true;
+        self.emit(ProcessObservationEvent::Initialized, None)
+    }
+
+    fn start_helper(&mut self) -> io::Result<()> {
+        if self.mode == ProcessObservationMode::Observe || self.helper.is_some() {
+            return Ok(());
+        }
+        let mut command = Command::new(std::env::current_exe()?);
+        command.arg(PROCESS_OBSERVATION_HELPER_MODE);
+        if self.mode == ProcessObservationMode::TermResistantHelper {
+            command.arg(TERM_RESISTANT_HELPER_ARGUMENT);
+        }
+        let mut helper = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut readiness = String::new();
+        io::BufReader::new(helper.stdout.take().expect("helper stdout is piped"))
+            .read_line(&mut readiness)?;
+        if readiness != "ready\n" {
+            return Err(io::Error::other(
+                "process observation helper failed readiness",
+            ));
+        }
+        let helper_pid = helper.id();
+        let (stop, stop_receiver) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            loop {
+                if let Some(status) = helper.try_wait()? {
+                    return Ok(status);
+                }
+                match stop_receiver.recv_timeout(Duration::from_millis(10)) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        let _ = helper.kill();
+                        return helper.wait();
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+        });
+        self.helper = Some(HelperProcess { stop, waiter });
+        self.helper_ready = true;
+        self.emit(ProcessObservationEvent::HelperStarted, Some(helper_pid))
+    }
+
+    fn should_block_hover(&mut self) -> bool {
+        if !self.block_first_hover
+            || !self.initialized
+            || !self.helper_ready
+            || self.first_hover_seen
+        {
+            return false;
+        }
+        self.first_hover_seen = true;
+        true
+    }
+
+    fn shutdown(&mut self) -> io::Result<()> {
+        self.emit(ProcessObservationEvent::Shutdown, None)?;
+        self.stop_helper()
+    }
+
+    fn stop_helper(&mut self) -> io::Result<()> {
+        let Some(helper) = self.helper.take() else {
+            return Ok(());
+        };
+        let _ = helper.stop.send(());
+        helper
+            .waiter
+            .join()
+            .map_err(|_| io::Error::other("process observation helper waiter panicked"))??;
+        Ok(())
+    }
+}
+
+impl Drop for ProcessObservationState {
+    fn drop(&mut self) {
+        let _ = self.stop_helper();
+    }
+}
+
 struct Server {
     mode: String,
     diagnostics_mode: Option<DiagnosticsMode>,
@@ -52,10 +268,14 @@ struct Server {
     safe_delete_requests: usize,
     release: Option<PathBuf>,
     diagnostics_published: bool,
+    process_observation: Option<ProcessObservationState>,
 }
 
 impl Server {
     fn trace(&self, event: &str, mut fields: Value) -> io::Result<()> {
+        if self.process_observation.is_some() {
+            return Ok(());
+        }
         if let Some(log) = &self.log
             && !self.dispatch_profile
         {
@@ -277,6 +497,9 @@ impl Server {
     }
 
     fn run(&mut self) -> io::Result<()> {
+        if let Some(observation) = &self.process_observation {
+            observation.emit(ProcessObservationEvent::Ready, None)?;
+        }
         let mut input = io::stdin().lock();
         while let Some(message) = wire::read(&mut input)? {
             let method = message["method"].as_str().unwrap_or_default();
@@ -317,6 +540,9 @@ impl Server {
             // Wait for the client to consume initialize before injecting a reader fault.
             // Sending both frames together can kill the reader during initialization.
             if method == "initialized" {
+                if let Some(observation) = &mut self.process_observation {
+                    observation.start_helper()?;
+                }
                 let malformed = match self.mode.as_str() {
                     "invalid_framing_after_initialized" => Some("Content-Length: nope\r\n\r\n"),
                     "invalid_json_after_initialized" => Some("Content-Length: 1\r\n\r\n{"),
@@ -332,6 +558,9 @@ impl Server {
                 continue;
             };
             if method == "initialize" {
+                if let Some(observation) = &mut self.process_observation {
+                    observation.initialized(params["rootUri"].as_str())?;
+                }
                 if self.diagnostics_mode.is_some() {
                     self.trace("initialized", json!({}))?;
                 }
@@ -341,6 +570,11 @@ impl Server {
                     std::thread::sleep(Duration::from_secs(300));
                     return Ok(());
                 }
+            } else if method == "shutdown" {
+                if let Some(observation) = &mut self.process_observation {
+                    observation.shutdown()?;
+                }
+                wire::reply(id, Value::Null)?;
             } else if method == "textDocument/diagnostic" {
                 self.trace(
                     "textDocument/diagnostic",
@@ -410,6 +644,13 @@ impl Server {
                 self.safe_delete_references(id, uri)?;
             } else if method == "experimental/tower/safeDelete" {
                 self.safe_delete_cleanup(id, uri)?;
+            } else if method == "textDocument/hover"
+                && self
+                    .process_observation
+                    .as_mut()
+                    .is_some_and(ProcessObservationState::should_block_hover)
+            {
+                continue;
             } else {
                 self.navigation(method, id, params, uri)?;
             }
@@ -660,6 +901,12 @@ fn run() -> io::Result<()> {
     let mode = args
         .next()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "expected fixture mode"))?;
+    if mode == PROCESS_OBSERVATION_HELPER_MODE {
+        return run_process_observation_helper(
+            args.next().as_deref() == Some(TERM_RESISTANT_HELPER_ARGUMENT),
+        );
+    }
+    validate_process_observation_mode(&mode)?;
     let log = args.next().filter(|value| value != "-").map(PathBuf::from);
     if let Some(pids) = args.next().filter(|value| value != "-") {
         append_line(pids, &std::process::id().to_string())?;
@@ -671,6 +918,9 @@ fn run() -> io::Result<()> {
     } else {
         None
     };
+    let process_observation = ProcessObservationMode::from_fixture_mode(&mode)
+        .map(|mode| ProcessObservationState::new(mode, log.as_ref()))
+        .transpose()?;
     Server {
         mode,
         diagnostics_mode,
@@ -680,6 +930,7 @@ fn run() -> io::Result<()> {
         safe_delete_requests: 0,
         release,
         diagnostics_published: false,
+        process_observation,
     }
     .run()
 }
@@ -693,7 +944,579 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{DiagnosticsMode, Server};
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::io::{self, BufReader, Write};
+    use std::path::PathBuf;
+    use std::process::{Child, ChildStdin, Command, Output, Stdio};
+    use std::sync::mpsc::{self, Receiver};
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
+
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+
+    #[cfg(unix)]
+    use rustix::process::{Pid, Signal, kill_process, test_kill_process};
+
+    use super::{
+        BLOCK_FIRST_HOVER_MARKER, DiagnosticsMode, ProcessObservationMode, Server,
+        validate_process_observation_mode, wire,
+    };
+
+    const PROCESS_EVENT_TIMEOUT: Duration = Duration::from_secs(2);
+
+    struct ProcessObservationFixture {
+        child: Option<Child>,
+        stdin: Option<ChildStdin>,
+        workspace: TempDir,
+        log: PathBuf,
+        helper_pids: Vec<u32>,
+        responses: Receiver<Value>,
+        response_reader: Option<JoinHandle<()>>,
+        public_responses: Vec<Value>,
+    }
+
+    impl ProcessObservationFixture {
+        fn spawn(mode: &str) -> Self {
+            Self::spawn_internal(mode, false, false, None, None)
+        }
+
+        fn spawn_with_blocked_hover(mode: &str) -> Self {
+            Self::spawn_internal(mode, true, false, None, None)
+        }
+
+        fn spawn_without_external_runtime(mode: &str) -> Self {
+            Self::spawn_internal(mode, false, true, None, None)
+        }
+
+        fn spawn_with_private_input(
+            mode: &str,
+            command_argument: Option<&str>,
+            environment_value: Option<&str>,
+        ) -> Self {
+            Self::spawn_internal(mode, false, false, command_argument, environment_value)
+        }
+
+        fn spawn_internal(
+            mode: &str,
+            block_first_hover: bool,
+            restrict_executable_path: bool,
+            command_argument: Option<&str>,
+            environment_value: Option<&str>,
+        ) -> Self {
+            let workspace = tempfile::tempdir().expect("create process observation workspace");
+            let tower = workspace.path().join(".tower");
+            fs::create_dir(&tower).expect("create excluded fixture directory");
+            if block_first_hover {
+                fs::write(tower.join(BLOCK_FIRST_HOVER_MARKER), b"")
+                    .expect("create blocked-hover marker");
+            }
+            let log = tower.join("process-observation.jsonl");
+            let mut command = Command::new(fixture_lsp_server::binary_path());
+            command
+                .arg(mode)
+                .arg(&log)
+                .arg("-")
+                .current_dir(workspace.path())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if let Some(command_argument) = command_argument {
+                command.arg(command_argument);
+            }
+            if let Some(environment_value) = environment_value {
+                command.env("FIXTURE_PROCESS_OBSERVATION_PRIVATE", environment_value);
+            }
+            if restrict_executable_path {
+                command.env("PATH", "");
+            }
+            let mut child = command.spawn().expect("spawn process observation fixture");
+            let stdin = child.stdin.take().expect("fixture stdin");
+            let stdout = child.stdout.take().expect("fixture stdout");
+            let (response_tx, responses) = mpsc::channel();
+            let response_reader = std::thread::spawn(move || {
+                let mut stdout = BufReader::new(stdout);
+                while let Ok(Some(message)) = wire::read(&mut stdout) {
+                    if response_tx.send(message).is_err() {
+                        break;
+                    }
+                }
+            });
+            Self {
+                child: Some(child),
+                stdin: Some(stdin),
+                workspace,
+                log,
+                helper_pids: Vec::new(),
+                responses,
+                response_reader: Some(response_reader),
+                public_responses: Vec::new(),
+            }
+        }
+
+        fn pid(&self) -> u32 {
+            self.child.as_ref().expect("live fixture child").id()
+        }
+
+        fn trace_path(&self) -> PathBuf {
+            PathBuf::from(format!("{}.trace", self.log.display()))
+        }
+
+        fn send(&mut self, message: Value) {
+            let body = serde_json::to_vec(&message).expect("serialize LSP message");
+            let stdin = self.stdin.as_mut().expect("live fixture stdin");
+            write!(stdin, "Content-Length: {}\r\n\r\n", body.len()).expect("write LSP header");
+            stdin.write_all(&body).expect("write LSP body");
+            stdin.flush().expect("flush LSP message");
+        }
+
+        fn initialize(&mut self, root: &str) {
+            self.send(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"rootUri": root},
+            }));
+            self.send(json!({
+                "jsonrpc": "2.0",
+                "method": "initialized",
+                "params": {},
+            }));
+        }
+
+        fn records(&self) -> Vec<Value> {
+            let path = self.trace_path();
+            let Ok(contents) = fs::read_to_string(path) else {
+                return Vec::new();
+            };
+            contents
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("valid process observation record"))
+                .collect()
+        }
+
+        fn track_recorded_helper_pids(&mut self) {
+            for helper_pid in self
+                .records()
+                .into_iter()
+                .filter_map(|record| record["helper_pid"].as_u64())
+                .filter_map(|pid| u32::try_from(pid).ok())
+            {
+                if !self.helper_pids.contains(&helper_pid) {
+                    self.helper_pids.push(helper_pid);
+                }
+            }
+        }
+
+        fn wait_for_event(&mut self, event: &str) -> Value {
+            let deadline = Instant::now() + PROCESS_EVENT_TIMEOUT;
+            while Instant::now() < deadline {
+                if let Some(record) = self
+                    .records()
+                    .into_iter()
+                    .find(|record| record["event"] == event)
+                {
+                    if let Some(helper_pid) = record["helper_pid"].as_u64() {
+                        let helper_pid = u32::try_from(helper_pid).expect("helper PID fits u32");
+                        if !self.helper_pids.contains(&helper_pid) {
+                            self.helper_pids.push(helper_pid);
+                        }
+                    }
+                    return record;
+                }
+                if let Some(status) = self
+                    .child
+                    .as_mut()
+                    .expect("live fixture child")
+                    .try_wait()
+                    .expect("query fixture status")
+                {
+                    panic!("fixture exited with {status} before `{event}`");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!(
+                "fixture did not emit `{event}` within {PROCESS_EVENT_TIMEOUT:?}: {:?}",
+                self.records()
+            );
+        }
+
+        fn wait_for_response(&mut self, id: u64, timeout: Duration) -> Option<Value> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return None;
+                }
+                let Ok(response) = self.responses.recv_timeout(remaining) else {
+                    return None;
+                };
+                let is_match = response["id"] == id;
+                self.public_responses.push(response.clone());
+                if is_match {
+                    return Some(response);
+                }
+            }
+        }
+
+        fn hover(&mut self, id: u64) {
+            self.send(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "textDocument/hover",
+                "params": {
+                    "textDocument": {"uri": "file:///helper-reaping/src/lib.rs"},
+                    "position": {"line": 0, "character": 0},
+                },
+            }));
+        }
+
+        fn finish(mut self) -> (Output, Vec<Value>, Vec<Value>) {
+            self.send(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "shutdown",
+                "params": null,
+            }));
+            self.send(json!({
+                "jsonrpc": "2.0",
+                "method": "exit",
+                "params": null,
+            }));
+            self.stdin.take();
+            let output = self
+                .child
+                .take()
+                .expect("live fixture child")
+                .wait_with_output()
+                .expect("wait for fixture shutdown");
+            if let Some(reader) = self.response_reader.take() {
+                reader.join().expect("join fixture response reader");
+            }
+            self.public_responses.extend(self.responses.try_iter());
+            let records = self.records();
+            (output, records, std::mem::take(&mut self.public_responses))
+        }
+    }
+
+    impl Drop for ProcessObservationFixture {
+        fn drop(&mut self) {
+            self.track_recorded_helper_pids();
+            for pid in &self.helper_pids {
+                let _ = try_signal_process(*pid, Signal::KILL);
+            }
+            if let Some(child) = self.child.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            if let Some(reader) = self.response_reader.take() {
+                let _ = reader.join();
+            }
+            let deadline = Instant::now() + PROCESS_EVENT_TIMEOUT;
+            while Instant::now() < deadline
+                && self.helper_pids.iter().any(|pid| process_is_running(*pid))
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn try_signal_process(pid: u32, signal: Signal) -> io::Result<()> {
+        let pid = Pid::from_raw(pid as i32).expect("process PID is nonzero");
+        kill_process(pid, signal).map_err(Into::into)
+    }
+
+    #[cfg(unix)]
+    fn signal_process(pid: u32, signal: Signal) {
+        try_signal_process(pid, signal).expect("signal must reach process");
+    }
+
+    #[cfg(unix)]
+    fn process_is_running(pid: u32) -> bool {
+        Pid::from_raw(pid as i32).is_some_and(|pid| test_kill_process(pid).is_ok())
+    }
+
+    fn wait_for_process_exit(pid: u32) {
+        let deadline = Instant::now() + PROCESS_EVENT_TIMEOUT;
+        while Instant::now() < deadline {
+            if !process_is_running(pid) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("process {pid} was not reaped within {PROCESS_EVENT_TIMEOUT:?}");
+    }
+
+    fn terminate_process(pid: u32) {
+        if process_is_running(pid) {
+            signal_process(pid, Signal::KILL);
+            wait_for_process_exit(pid);
+        }
+    }
+
+    fn expected_record_fields() -> BTreeSet<&'static str> {
+        BTreeSet::from([
+            "event",
+            "helper_pid",
+            "initialization_root",
+            "pid",
+            "working_directory",
+        ])
+    }
+
+    #[test]
+    fn process_observation_modes_map_exactly_and_reject_unknown_modes() {
+        let mode = "process_observation_unknown";
+        let error = validate_process_observation_mode(mode)
+            .expect_err("unsupported process observation mode must fail validation");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            format!("unsupported process observation mode: {mode}")
+        );
+        let output = Command::new(fixture_lsp_server::binary_path())
+            .arg(mode)
+            .output()
+            .expect("run unsupported observation mode");
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(
+            String::from_utf8(output.stderr).expect("fixture stderr is UTF-8"),
+            format!("fixture_lsp_server: unsupported process observation mode: {mode}\n")
+        );
+
+        let cases = [
+            ("process_observation", ProcessObservationMode::Observe),
+            (
+                "process_observation_with_helper",
+                ProcessObservationMode::Helper,
+            ),
+            (
+                "process_observation_with_term_resistant_helper",
+                ProcessObservationMode::TermResistantHelper,
+            ),
+        ];
+        for (mode, expected) in cases {
+            assert_eq!(
+                ProcessObservationMode::from_fixture_mode(mode),
+                Some(expected)
+            );
+        }
+
+        assert_eq!(ProcessObservationMode::from_fixture_mode(mode), None);
+    }
+
+    #[test]
+    fn process_observation_records_include_roots_working_directory_and_process_roles() {
+        let mut fixture = ProcessObservationFixture::spawn("process_observation_with_helper");
+        let direct_pid = fixture.pid();
+        let ready = fixture.wait_for_event("ready");
+        assert_eq!(fixture.records().first(), Some(&ready));
+        assert_eq!(ready["pid"], direct_pid);
+        assert_eq!(ready["helper_pid"], Value::Null);
+        assert_eq!(ready["initialization_root"], Value::Null);
+
+        let root = "file:///workspace-root-observation";
+        fixture.initialize(root);
+        let initialized = fixture.wait_for_event("initialized");
+        assert_eq!(initialized["initialization_root"], root);
+        assert_eq!(
+            initialized["working_directory"],
+            fs::canonicalize(fixture.workspace.path())
+                .expect("canonical fixture working directory")
+                .to_string_lossy()
+                .as_ref()
+        );
+
+        let helper_started = fixture.wait_for_event("helper_started");
+        assert_eq!(helper_started["pid"], direct_pid);
+        let helper_pid = helper_started["helper_pid"]
+            .as_u64()
+            .expect("helper_started carries helper PID");
+        assert_ne!(helper_pid, u64::from(direct_pid));
+
+        let (output, records, _) = fixture.finish();
+        assert!(
+            output.status.success(),
+            "fixture shutdown failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(records.iter().any(|record| record["event"] == "shutdown"));
+    }
+
+    #[test]
+    fn process_observation_helpers_are_deterministically_reaped() {
+        for (mode, resists_term, block_first_hover) in [
+            ("process_observation_with_helper", false, false),
+            (
+                "process_observation_with_term_resistant_helper",
+                true,
+                false,
+            ),
+            ("process_observation_with_term_resistant_helper", true, true),
+        ] {
+            let mut fixture = if block_first_hover {
+                ProcessObservationFixture::spawn_with_blocked_hover(mode)
+            } else {
+                ProcessObservationFixture::spawn(mode)
+            };
+            fixture.wait_for_event("ready");
+            fixture.initialize("file:///helper-reaping");
+            let helper = fixture.wait_for_event("helper_started");
+            let helper_pid = u32::try_from(helper["helper_pid"].as_u64().unwrap()).unwrap();
+            assert!(process_is_running(helper_pid));
+
+            fixture.hover(9);
+            let first_hover =
+                fixture.wait_for_response(9, PROCESS_EVENT_TIMEOUT + Duration::from_millis(250));
+            if block_first_hover {
+                assert!(
+                    first_hover.is_none(),
+                    "blocked-hover marker must withhold the first hover after initialization and helper readiness"
+                );
+                fixture.hover(10);
+                assert!(
+                    fixture
+                        .wait_for_response(10, PROCESS_EVENT_TIMEOUT)
+                        .is_some(),
+                    "blocked-hover marker must withhold only the first hover"
+                );
+            } else {
+                assert!(
+                    first_hover.is_some(),
+                    "fixture without the blocked-hover marker must answer the first hover"
+                );
+            }
+
+            signal_process(helper_pid, Signal::TERM);
+            if resists_term {
+                std::thread::sleep(Duration::from_millis(100));
+                assert!(
+                    process_is_running(helper_pid),
+                    "TERM-resistant helper must remain available for escalation"
+                );
+                terminate_process(helper_pid);
+            } else {
+                wait_for_process_exit(helper_pid);
+            }
+            assert!(
+                !process_is_running(helper_pid),
+                "helper must be reaped while its fixture owner is still alive"
+            );
+
+            let (output, _, _) = fixture.finish();
+            assert!(
+                output.status.success(),
+                "{mode} fixture must shut down cleanly"
+            );
+        }
+    }
+
+    #[test]
+    fn process_observation_guard_reaps_unobserved_helpers() {
+        let mut fixture = ProcessObservationFixture::spawn("process_observation_with_helper");
+        fixture.wait_for_event("ready");
+        fixture.initialize("file:///unobserved-helper-reaping");
+
+        let deadline = Instant::now() + PROCESS_EVENT_TIMEOUT;
+        let helper_pid = loop {
+            if let Some(pid) = fixture
+                .records()
+                .into_iter()
+                .find(|record| record["event"] == "helper_started")
+                .and_then(|record| record["helper_pid"].as_u64())
+                .and_then(|pid| u32::try_from(pid).ok())
+            {
+                break pid;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "fixture must record the helper before the process-event timeout"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(fixture.helper_pids.is_empty());
+
+        drop(fixture);
+        let leaked = process_is_running(helper_pid);
+        if leaked {
+            terminate_process(helper_pid);
+        }
+        assert!(
+            !leaked,
+            "the fixture guard must reap helpers even before a test explicitly observes their PID"
+        );
+    }
+
+    #[test]
+    fn process_observation_helper_uses_only_the_native_fixture_binary() {
+        let mut fixture = ProcessObservationFixture::spawn_without_external_runtime(
+            "process_observation_with_helper",
+        );
+        fixture.wait_for_event("ready");
+        fixture.initialize("file:///native-helper");
+        let helper = fixture.wait_for_event("helper_started");
+        assert!(helper["helper_pid"].as_u64().is_some());
+        let (output, _, _) = fixture.finish();
+        assert!(output.status.success());
+    }
+
+    #[test]
+    fn process_observation_records_exclude_document_and_environment_data() {
+        const DOCUMENT_SENTINEL: &str = "PRIVATE_DOCUMENT_CONTENT_154";
+        const COMMAND_SENTINEL: &str = "PRIVATE_COMMAND_ARGUMENT_154";
+        const ENVIRONMENT_SENTINEL: &str = "PRIVATE_ENVIRONMENT_VALUE_154";
+
+        let mut fixture = ProcessObservationFixture::spawn_with_private_input(
+            "process_observation",
+            Some(COMMAND_SENTINEL),
+            Some(ENVIRONMENT_SENTINEL),
+        );
+        fixture.wait_for_event("ready");
+        fixture.initialize("file:///privacy-observation-root");
+        fixture.wait_for_event("initialized");
+        assert!(
+            fixture
+                .trace_path()
+                .starts_with(fixture.workspace.path().join(".tower")),
+            "process observation evidence must stay under the excluded .tower directory"
+        );
+        fixture.send(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": "file:///privacy-observation-root/private.rs",
+                    "languageId": "rust",
+                    "version": 1,
+                    "text": DOCUMENT_SENTINEL,
+                }
+            },
+        }));
+
+        let (output, records, public_responses) = fixture.finish();
+        assert!(output.status.success());
+        assert!(!records.is_empty());
+        for record in &records {
+            let fields = record
+                .as_object()
+                .expect("process observation is a JSON object")
+                .keys()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>();
+            assert_eq!(fields, expected_record_fields());
+        }
+        let evidence = format!(
+            "{}\n{}\n{}",
+            serde_json::to_string(&records).expect("serialize observed records"),
+            serde_json::to_string(&public_responses).expect("serialize public responses"),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for sentinel in [DOCUMENT_SENTINEL, COMMAND_SENTINEL, ENVIRONMENT_SENTINEL] {
+            assert!(!evidence.contains(sentinel), "fixture leaked {sentinel}");
+        }
+    }
 
     #[test]
     fn diagnostics_modes_map_exactly_and_reject_unknown_modes() {
@@ -742,6 +1565,7 @@ mod tests {
                 safe_delete_requests: 0,
                 release: None,
                 diagnostics_published: false,
+                process_observation: None,
             };
             assert_eq!(
                 server.capabilities().get("diagnosticProvider").is_some(),

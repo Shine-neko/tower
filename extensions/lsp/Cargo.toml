@@ -27,6 +27,7 @@ toml = "1.1.2"
 lsp-types = "0.97.0"
 globset = "0.4"
 url = "2"
+rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
 core_engine = { path = "../../crates/core_engine", features = ["testing"] }

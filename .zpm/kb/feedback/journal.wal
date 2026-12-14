@@ -498,3 +498,11 @@
 {"ts":1797159099,"op":"assert","clause":"trigger('public_text_search_skips_invalid_utf8','',project)"}
 {"ts":1797173428,"op":"assert","clause":"rule('daemon_control_subprocess_cleanup_on_all_returns',pitfall,'Ensure daemon control subprocess helpers terminate and reap the child and join both pipe-reader threads on every return path, including try_wait, kill, and wait errors.',high,'implement')"}
 {"ts":1797173428,"op":"assert","clause":"trigger('daemon_control_subprocess_cleanup_on_all_returns','crates/core_engine/tests/daemon_e2e.rs',file)"}
+{"ts":1797209034,"op":"assert","clause":"rule('lsp_sessions_require_verified_project_roots',pitfall,'Require LSP session sharing to use a verified language-specific project root; fall back conservatively to independent projects when ownership cannot be proven.',high,'implement')"}
+{"ts":1797209034,"op":"assert","clause":"trigger('lsp_sessions_require_verified_project_roots','',project)"}
+{"ts":1797209034,"op":"assert","clause":"rule('lsp_resident_sessions_key_by_language_and_root',architecture,'Always key resident LSP sessions by language and verified project root, and sweep inactive entries without spawning sessions during lookup or file-event routing.',high,'implement')"}
+{"ts":1797209034,"op":"assert","clause":"trigger('lsp_resident_sessions_key_by_language_and_root','',project)"}
+{"ts":1797209034,"op":"assert","clause":"rule('lsp_process_cleanup_reaps_descendants',pitfall,'Ensure LSP shutdown terminates the entire server process tree with bounded SIGTERM-to-SIGKILL escalation and reaps direct and descendant processes before cleanup completes.',high,'implement')"}
+{"ts":1797209035,"op":"assert","clause":"trigger('lsp_process_cleanup_reaps_descendants','',project)"}
+{"ts":1797209035,"op":"assert","clause":"rule('lsp_workspace_scenarios_cover_reuse_and_isolation',test,'Use native public sidecar integration tests covering shared and isolated Cargo, Go, TypeScript, and JavaScript workspace layouts, including idle reclamation and forced-shutdown descendant cleanup.',high,'implement')"}
+{"ts":1797209035,"op":"assert","clause":"trigger('lsp_workspace_scenarios_cover_reuse_and_isolation','',project)"}

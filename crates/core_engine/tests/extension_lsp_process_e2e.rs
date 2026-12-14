@@ -29,16 +29,21 @@
 
 #![allow(clippy::pedantic)]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use core_engine::adapters::extension::host_deps::UnsupportedApplyEditsHost;
 use core_engine::adapters::extension::{HostDeps, SidecarHostAdapter};
 use core_engine::adapters::formatter::NoOpFormatQueue;
-use core_engine::adapters::{InMemoryAstIndex, InMemoryFs};
+use core_engine::adapters::{InMemoryAstIndex, InMemoryFs, RealFs};
+use core_engine::domain::CancellationSignal;
+use core_engine::domain::extension_host::ExtensionCallError;
 use core_engine::domain::mutation::compute_content_version;
 use core_engine::ports::FileSystemPort;
 use extension_protocol::manifest::{Activation, CapabilitiesSection, EventsSection};
@@ -993,6 +998,9 @@ struct RawLspChild {
     child: Child,
     stdin: ChildStdin,
     stdout: mpsc::Receiver<String>,
+    stdout_frames: Vec<String>,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    stderr_thread: Option<std::thread::JoinHandle<()>>,
     initialize_config: serde_json::Value,
 }
 
@@ -1002,6 +1010,21 @@ impl RawLspChild {
     }
 
     fn spawn_with_workspace(workspace: Option<&std::path::Path>) -> Self {
+        Self::spawn_with_workspace_and_env(workspace, None)
+    }
+
+    fn spawn_with_workspace_and_env(
+        workspace: Option<&std::path::Path>,
+        environment: Option<(&str, &str)>,
+    ) -> Self {
+        let environment = environment.into_iter().collect::<Vec<_>>();
+        Self::spawn_with_workspace_and_envs(workspace, &environment)
+    }
+
+    fn spawn_with_workspace_and_envs(
+        workspace: Option<&std::path::Path>,
+        environment: &[(&str, &str)],
+    ) -> Self {
         let initialize_config = workspace
             .and_then(|root| fs::read_to_string(root.join(".tower/config.toml")).ok())
             .and_then(|source| core_engine::adapters::config::lsp::parse_lsp_config(&source).ok())
@@ -1015,14 +1038,18 @@ impl RawLspChild {
         let mut command = Command::new(lsp_extension_bin());
         command.stdin(Stdio::piped());
         command.stdout(Stdio::piped());
-        command.stderr(Stdio::inherit());
+        command.stderr(Stdio::piped());
         if let Some(path) = workspace {
             command.env("TOWER_WORKSPACE", path);
+        }
+        for (key, value) in environment {
+            command.env(key, value);
         }
 
         let mut child = command.spawn().expect("spawn lsp extension");
         let stdin = child.stdin.take().expect("stdin");
         let child_stdout = child.stdout.take().expect("stdout");
+        let mut child_stderr = child.stderr.take().expect("stderr");
         let (stdout_tx, stdout) = mpsc::channel();
         std::thread::spawn(move || {
             let mut reader = BufReader::new(child_stdout);
@@ -1035,11 +1062,21 @@ impl RawLspChild {
                 }
             }
         });
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let stderr_capture = Arc::clone(&stderr);
+        let stderr_thread = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            let _ = child_stderr.read_to_end(&mut captured);
+            *stderr_capture.lock().unwrap_or_else(|p| p.into_inner()) = captured;
+        });
 
         Self {
             child,
             stdin,
             stdout,
+            stdout_frames: Vec::new(),
+            stderr,
+            stderr_thread: Some(stderr_thread),
             initialize_config,
         }
     }
@@ -1060,6 +1097,7 @@ impl RawLspChild {
             .stdout
             .recv()
             .expect("child stdout closed before a frame arrived");
+        self.stdout_frames.push(line.clone());
         serde_json::from_str(line.trim()).expect("valid JSON frame")
     }
 
@@ -1068,8 +1106,1079 @@ impl RawLspChild {
             .stdout
             .recv_timeout(TEST_TIMEOUT)
             .expect("child must emit a frame before the protocol deadline");
+        self.stdout_frames.push(line.clone());
         serde_json::from_str(line.trim()).expect("valid JSON frame")
     }
+}
+
+#[test]
+fn workspace_members_reuse_servers_while_independent_projects_remain_isolated() {
+    for layout in workspace_process_layouts() {
+        let workspace = workspace_for_process_layout(&layout);
+        let protocol_log = workspace.path().join(".tower/process-observation.jsonl");
+        let trace = PathBuf::from(format!("{}.trace", protocol_log.display()));
+        let mut child = RawLspChild::spawn_with_workspace(Some(workspace.path()));
+        initialize_raw_lsp_child_bounded(&mut child);
+
+        let never_opened = sibling_source_path(layout.members[0], layout.extension, "never_opened");
+        write_workspace_file(workspace.path(), &never_opened, "not opened\n");
+        deliver_workspace_event(&mut child, 10, "FileIndexed", &never_opened);
+        fs::remove_file(workspace.path().join(&never_opened)).expect("remove never-opened source");
+        deliver_workspace_event(&mut child, 11, "FileDeleted", &never_opened);
+        assert!(
+            read_process_observations(&trace).is_empty(),
+            "{} indexing and deleting an unopened document started a server",
+            layout.name
+        );
+
+        for (offset, member) in layout.members.iter().enumerate() {
+            let response = invoke_configured_read_tool_with_content(
+                &mut child,
+                20 + offset as u64,
+                "hover",
+                serde_json::json!({"path": member, "line": 0, "character": 0}),
+                "member content\n",
+            );
+            assert!(
+                response.get("result").is_some() && response.get("error").is_none(),
+                "{} member query failed: {response}",
+                layout.name
+            );
+        }
+
+        if layout.expected_processes == 1 {
+            let did_open_before_update =
+                fixture_protocol_method_count(&protocol_log, "textDocument/didOpen");
+            write_workspace_file(
+                workspace.path(),
+                layout.members[1],
+                "updated member content\n",
+            );
+            deliver_workspace_event(&mut child, 30, "FileChanged", layout.members[1]);
+            wait_for_lsp_event_processing(&mut child, 31, 3);
+            let response = invoke_configured_read_tool_with_content(
+                &mut child,
+                32,
+                "hover",
+                serde_json::json!({
+                    "path": layout.members[1],
+                    "line": 0,
+                    "character": 0
+                }),
+                "updated member content\n",
+            );
+            assert!(
+                response.get("result").is_some() && response.get("error").is_none(),
+                "{} updated member query failed: {response}",
+                layout.name
+            );
+            assert_eq!(
+                fixture_protocol_method_count(&protocol_log, "textDocument/didOpen"),
+                did_open_before_update + 1,
+                "{} must synchronize the changed member through its resident fixture server before the subsequent query completes",
+                layout.name
+            );
+        }
+
+        let observations = wait_for_process_observations(&trace, layout.expected_processes);
+        assert_process_observations(&layout, workspace.path(), &observations);
+    }
+}
+
+#[test]
+fn workspace_process_evidence_excludes_private_fixture_inputs() {
+    const MANIFEST_SENTINEL: &str = "PRIVATE_MANIFEST_NAME_6D1C";
+    const DOCUMENT_SENTINEL: &str = "PRIVATE_DOCUMENT_CONTENT_8A2E";
+    const COMMAND_SENTINEL: &str = "PRIVATE_COMMAND_ARGUMENT_4B7F";
+    const ENVIRONMENT_SENTINEL: &str = "PRIVATE_ENVIRONMENT_VALUE_9C3A";
+
+    let workspace = tempfile::tempdir().expect("create confidentiality workspace");
+    write_workspace_file(
+        workspace.path(),
+        "Cargo.toml",
+        &format!("[package]\nname = \"{MANIFEST_SENTINEL}\"\nversion = \"0.1.0\"\n"),
+    );
+    write_workspace_file(workspace.path(), "src/lib.rs", DOCUMENT_SENTINEL);
+    fs::create_dir_all(workspace.path().join(".tower")).expect("create .tower directory");
+    let log = workspace.path().join(".tower/process-observation.jsonl");
+    let config = process_observation_config("rust", "rs", &log, Some(COMMAND_SENTINEL));
+    fs::write(workspace.path().join(".tower/config.toml"), config)
+        .expect("write confidentiality LSP config");
+
+    let mut child = RawLspChild::spawn_with_workspace_and_env(
+        Some(workspace.path()),
+        Some(("FIXTURE_PRIVATE_ENVIRONMENT", ENVIRONMENT_SENTINEL)),
+    );
+    initialize_raw_lsp_child_bounded(&mut child);
+    let response = invoke_configured_read_tool_with_content(
+        &mut child,
+        40,
+        "hover",
+        serde_json::json!({"path": "src/lib.rs", "line": 0, "character": 0}),
+        DOCUMENT_SENTINEL,
+    );
+    assert!(response.get("result").is_some(), "hover failed: {response}");
+
+    let public_response = response.to_string();
+    let trace = PathBuf::from(format!("{}.trace", log.display()));
+    let observations = wait_for_process_observations(&trace, 1);
+    assert_eq!(
+        observations.len(),
+        2,
+        "expected ready and initialized records"
+    );
+    for observation in &observations {
+        assert_eq!(
+            observation.keys,
+            BTreeSet::from([
+                "event".to_owned(),
+                "helper_pid".to_owned(),
+                "initialization_root".to_owned(),
+                "pid".to_owned(),
+                "working_directory".to_owned(),
+            ]),
+            "process trace must contain only the declared evidence fields"
+        );
+        assert_eq!(observation.helper_pid, None);
+    }
+
+    child.write_frame(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 41,
+        "method": "shutdown",
+        "params": {}
+    }));
+    let shutdown = child.read_frame_bounded();
+    assert!(
+        shutdown.get("result").is_some(),
+        "shutdown failed: {shutdown}"
+    );
+    let deadline = std::time::Instant::now() + TEST_TIMEOUT;
+    while child.child.try_wait().expect("poll sidecar").is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "sidecar did not exit after shutdown"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child
+        .stderr_thread
+        .take()
+        .expect("stderr capture thread")
+        .join()
+        .expect("stderr capture thread must not panic");
+
+    let public_stdout = child.stdout_frames.join("");
+    let sidecar_stderr =
+        String::from_utf8_lossy(&child.stderr.lock().unwrap_or_else(|p| p.into_inner()))
+            .into_owned();
+    let fixture_protocol_log = fs::read_to_string(&log).expect("read fixture protocol log");
+    let structured_trace = fs::read_to_string(&trace).expect("read structured process trace");
+    for sentinel in [
+        MANIFEST_SENTINEL,
+        DOCUMENT_SENTINEL,
+        COMMAND_SENTINEL,
+        ENVIRONMENT_SENTINEL,
+    ] {
+        assert!(
+            !public_response.contains(sentinel),
+            "public sidecar response leaked {sentinel}: {public_response}"
+        );
+        assert!(
+            !public_stdout.contains(sentinel),
+            "public sidecar stdout leaked {sentinel}: {public_stdout}"
+        );
+        assert!(
+            !sidecar_stderr.contains(sentinel),
+            "sidecar stderr leaked {sentinel}: {sidecar_stderr}"
+        );
+        assert!(
+            !fixture_protocol_log.contains(sentinel),
+            "fixture protocol log leaked {sentinel}: {fixture_protocol_log}"
+        );
+        assert!(
+            !structured_trace.contains(sentinel),
+            "structured process trace leaked {sentinel}: {structured_trace}"
+        );
+    }
+}
+
+#[test]
+fn idle_expiry_and_shutdown_reap_all_server_descendants() {
+    const IDLE_TIMEOUT: Duration = Duration::from_secs(4);
+    const INACTIVITY: Duration = Duration::from_secs(6);
+    const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+    let workspace =
+        lifecycle_process_workspace("process_observation_with_helper", IDLE_TIMEOUT.as_secs());
+    let log = workspace.path().join(".tower/process-observation.jsonl");
+    let trace = process_observation_trace(&log);
+    let mut child = RawLspChild::spawn_with_workspace(Some(workspace.path()));
+    initialize_raw_lsp_child_bounded(&mut child);
+
+    for (id, path) in [(50, "alpha/src/lib.rs"), (51, "beta/src/lib.rs")] {
+        let response = invoke_configured_read_tool_with_content(
+            &mut child,
+            id,
+            "hover",
+            serde_json::json!({"path": path, "line": 0, "character": 0}),
+            "fn lifecycle_probe() {}\n",
+        );
+        assert!(response.get("result").is_some(), "hover failed: {response}");
+    }
+
+    let resident = wait_for_process_tree_observations(&trace, 2);
+    let (expired_direct_pids, expired_helper_pids) = observed_process_tree(&resident, 2);
+    assert_processes_live(&expired_direct_pids, &expired_helper_pids);
+    let readiness_instant = Instant::now();
+    std::thread::sleep(INACTIVITY);
+    let activity_instant = Instant::now();
+    let idle_cleanup_deadline = activity_instant + CLEANUP_TIMEOUT;
+
+    let response = invoke_configured_read_tool_with_content(
+        &mut child,
+        52,
+        "hover",
+        serde_json::json!({"path": "alpha/src/lib.rs", "line": 0, "character": 0}),
+        "fn lifecycle_probe() {}\n",
+    );
+    assert!(response.get("result").is_some(), "hover failed: {response}");
+    let after_sweep = wait_for_process_tree_observations(&trace, 3);
+    let (all_direct_pids, all_helper_pids) = observed_process_tree(&after_sweep, 3);
+    assert_pids_dead_by(
+        &expired_direct_pids,
+        &expired_helper_pids,
+        idle_cleanup_deadline,
+        &format!(
+            "idle_timeout_secs={} readiness_instant={readiness_instant:?} inactivity={INACTIVITY:?} activity_instant={activity_instant:?} expired_direct_pids={expired_direct_pids:?} expired_helper_pids={expired_helper_pids:?}",
+            IDLE_TIMEOUT.as_secs()
+        ),
+    );
+    assert!(
+        child.child.try_wait().expect("poll live sidecar").is_none(),
+        "idle cleanup must complete while the sidecar owner remains alive"
+    );
+
+    let shutdown_started = Instant::now();
+    child.write_frame(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 53,
+        "method": "shutdown",
+        "params": {}
+    }));
+    let shutdown = child.read_frame_bounded();
+    assert!(
+        shutdown.get("result").is_some(),
+        "shutdown failed: {shutdown}"
+    );
+    wait_for_sidecar_exit(&mut child, shutdown_started + CLEANUP_TIMEOUT);
+    assert_pids_dead_by(
+        &all_direct_pids,
+        &all_helper_pids,
+        shutdown_started + CLEANUP_TIMEOUT,
+        "normal sidecar shutdown",
+    );
+
+    #[cfg(target_os = "linux")]
+    assert_host_forced_lifecycle_cleanup(CLEANUP_TIMEOUT);
+    #[cfg(not(target_os = "linux"))]
+    eprintln!("host-forced descendant tracking is unsupported on this platform");
+}
+
+#[test]
+fn lifecycle_process_evidence_excludes_private_fixture_inputs() {
+    const CLEANUP_LOG_PREFIX: &str = "[tower/lsp-ext] could not reap language server";
+    const DOCUMENT_SENTINEL: &str = "PRIVATE_LIFECYCLE_DOCUMENT_154";
+    const COMMAND_SENTINEL: &str = "PRIVATE_LIFECYCLE_COMMAND_154";
+    const ENVIRONMENT_SENTINEL: &str = "PRIVATE_LIFECYCLE_ENVIRONMENT_154";
+
+    let workspace = tempfile::tempdir().expect("create lifecycle confidentiality workspace");
+    write_workspace_file(
+        workspace.path(),
+        "Cargo.toml",
+        "[workspace]\nmembers = []\n",
+    );
+    write_workspace_file(workspace.path(), "src/lib.rs", DOCUMENT_SENTINEL);
+    fs::create_dir_all(workspace.path().join(".tower")).expect("create .tower directory");
+    let log = workspace.path().join(".tower/process-observation.jsonl");
+    fs::write(
+        workspace.path().join(".tower/config.toml"),
+        lifecycle_process_config(
+            "process_observation_with_helper",
+            &log,
+            4,
+            Some(COMMAND_SENTINEL),
+        ),
+    )
+    .expect("write lifecycle confidentiality config");
+
+    let mut child = RawLspChild::spawn_with_workspace_and_envs(
+        Some(workspace.path()),
+        &[
+            ("FIXTURE_PROCESS_OBSERVATION_PRIVATE", ENVIRONMENT_SENTINEL),
+            ("TOWER_LSP_TEST_CLEANUP_FAULT", "escalation"),
+        ],
+    );
+    initialize_raw_lsp_child_bounded(&mut child);
+    let response = invoke_configured_read_tool_with_content(
+        &mut child,
+        60,
+        "hover",
+        serde_json::json!({"path": "src/lib.rs", "line": 0, "character": 0}),
+        DOCUMENT_SENTINEL,
+    );
+    assert!(response.get("result").is_some(), "hover failed: {response}");
+
+    let trace = process_observation_trace(&log);
+    let observations = wait_for_process_tree_observations(&trace, 1);
+    let (direct_pids, helper_pids) = observed_process_tree(&observations, 1);
+    assert_processes_live(&direct_pids, &helper_pids);
+    for observation in &observations {
+        assert_eq!(
+            observation.keys,
+            BTreeSet::from([
+                "event".to_owned(),
+                "helper_pid".to_owned(),
+                "initialization_root".to_owned(),
+                "pid".to_owned(),
+                "working_directory".to_owned(),
+            ]),
+            "lifecycle process trace must contain only the declared evidence fields"
+        );
+    }
+
+    let cleanup_started = Instant::now();
+    child.write_frame(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 61,
+        "method": "shutdown",
+        "params": {}
+    }));
+    let shutdown = child.read_frame_bounded();
+    assert!(
+        shutdown.get("result").is_some(),
+        "shutdown failed: {shutdown}"
+    );
+    let cleanup_deadline = cleanup_started + Duration::from_secs(5);
+    wait_for_sidecar_exit(&mut child, cleanup_deadline);
+    assert_pids_dead_by(
+        &direct_pids,
+        &helper_pids,
+        cleanup_deadline,
+        "lifecycle confidentiality shutdown",
+    );
+    child
+        .stderr_thread
+        .take()
+        .expect("stderr capture thread")
+        .join()
+        .expect("stderr capture thread must not panic");
+
+    let public_stdout = child.stdout_frames.join("");
+    let sidecar_stderr =
+        String::from_utf8_lossy(&child.stderr.lock().unwrap_or_else(|p| p.into_inner()))
+            .into_owned();
+    let sidecar_cleanup_records = sidecar_stderr
+        .lines()
+        .filter(|line| line.starts_with(CLEANUP_LOG_PREFIX))
+        .collect::<Vec<_>>();
+    assert!(
+        sidecar_cleanup_records.is_empty(),
+        "the normal sidecar must ignore test fault environment input: {sidecar_stderr}"
+    );
+    let fixture_protocol_log = fs::read_to_string(&log).expect("read fixture protocol log");
+    let structured_trace = fs::read_to_string(&trace).expect("read structured process trace");
+    for sentinel in [DOCUMENT_SENTINEL, COMMAND_SENTINEL, ENVIRONMENT_SENTINEL] {
+        for (boundary, evidence) in [
+            ("public stdout", public_stdout.as_str()),
+            ("sidecar cleanup stderr", sidecar_stderr.as_str()),
+            ("fixture protocol log", fixture_protocol_log.as_str()),
+            ("structured process trace", structured_trace.as_str()),
+        ] {
+            assert!(
+                !evidence.contains(sentinel),
+                "{boundary} leaked {sentinel}: {evidence}"
+            );
+        }
+    }
+}
+
+fn lifecycle_process_workspace(mode: &str, idle_timeout_secs: u64) -> tempfile::TempDir {
+    let workspace = tempfile::tempdir().expect("create lifecycle workspace");
+    for project in ["alpha", "beta"] {
+        write_workspace_file(
+            workspace.path(),
+            &format!("{project}/Cargo.toml"),
+            &format!("[package]\nname = \"{project}\"\nversion = \"0.1.0\"\n"),
+        );
+        write_workspace_file(
+            workspace.path(),
+            &format!("{project}/src/lib.rs"),
+            "fn lifecycle_probe() {}\n",
+        );
+    }
+    fs::create_dir_all(workspace.path().join(".tower")).expect("create .tower directory");
+    let log = workspace.path().join(".tower/process-observation.jsonl");
+    fs::write(
+        workspace.path().join(".tower/config.toml"),
+        lifecycle_process_config(mode, &log, idle_timeout_secs, None),
+    )
+    .expect("write lifecycle config");
+    workspace
+}
+
+fn lifecycle_process_config(
+    mode: &str,
+    log: &Path,
+    idle_timeout_secs: u64,
+    command_sentinel: Option<&str>,
+) -> String {
+    let command_sentinel = command_sentinel.unwrap_or("-");
+    format!(
+        "[lsp]\nidle_timeout_secs = {idle_timeout_secs}\n\n[lsp.rust]\ncommand = {command}\nargs = [{mode}, {log}, \"-\", {command_sentinel}]\nextensions = [\"rs\"]\n",
+        command = serde_json::to_string(&fixture_lsp_server::binary_path()).unwrap(),
+        mode = serde_json::to_string(mode).unwrap(),
+        log = serde_json::to_string(log).unwrap(),
+        command_sentinel = serde_json::to_string(command_sentinel).unwrap(),
+    )
+}
+
+fn process_observation_trace(log: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.trace", log.display()))
+}
+
+fn wait_for_process_tree_observations(
+    trace: &Path,
+    process_count: usize,
+) -> Vec<ProcessObservation> {
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    loop {
+        let observations = read_process_observations(trace);
+        let initialized: Vec<_> = observations
+            .iter()
+            .enumerate()
+            .filter(|(_, observation)| observation.event == "initialized")
+            .collect();
+        let helpers = observations
+            .iter()
+            .filter(|observation| {
+                observation.event == "helper_started" && observation.helper_pid.is_some()
+            })
+            .count();
+        let initialized_after_ready = initialized.iter().all(|(initialized_index, observation)| {
+            observations[..*initialized_index]
+                .iter()
+                .any(|candidate| candidate.event == "ready" && candidate.pid == observation.pid)
+        });
+        if initialized.len() >= process_count && helpers >= process_count && initialized_after_ready
+        {
+            return observations;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected {process_count} ready-before-initialized direct/helper process pairs, observed {observations:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn observed_process_tree(
+    observations: &[ProcessObservation],
+    expected_processes: usize,
+) -> (BTreeSet<u32>, BTreeSet<u32>) {
+    let direct_pids: BTreeSet<_> = observations
+        .iter()
+        .filter(|observation| observation.event == "initialized")
+        .map(|observation| observation.pid)
+        .collect();
+    let helper_pids: BTreeSet<_> = observations
+        .iter()
+        .filter_map(|observation| observation.helper_pid)
+        .collect();
+    assert_eq!(
+        direct_pids.len(),
+        expected_processes,
+        "direct server structure: {observations:?}"
+    );
+    assert_eq!(
+        helper_pids.len(),
+        expected_processes,
+        "helper descendant structure: {observations:?}"
+    );
+    assert!(direct_pids.is_disjoint(&helper_pids));
+    (direct_pids, helper_pids)
+}
+
+fn wait_for_sidecar_exit(child: &mut RawLspChild, deadline: Instant) {
+    loop {
+        let exited = child.child.try_wait().expect("poll sidecar").is_some();
+        let observed_at = Instant::now();
+        if exited {
+            assert!(
+                observed_at <= deadline,
+                "sidecar exit was first observed after {deadline:?} at {observed_at:?}"
+            );
+            return;
+        }
+        assert!(
+            observed_at < deadline,
+            "sidecar did not exit by {deadline:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process_is_live(pid: u32) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    stat.rsplit_once(") ")
+        .and_then(|(_, suffix)| suffix.chars().next())
+        .is_some_and(|state| state != 'Z')
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_is_live(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn assert_processes_live(direct_pids: &BTreeSet<u32>, helper_pids: &BTreeSet<u32>) {
+    assert!(
+        !direct_pids.is_empty(),
+        "no direct language-server PID observed"
+    );
+    assert!(!helper_pids.is_empty(), "no helper descendant PID observed");
+    for pid in direct_pids.iter().chain(helper_pids) {
+        assert!(process_is_live(*pid), "observed process {pid} is not live");
+    }
+}
+
+fn assert_pids_dead_by(
+    direct_pids: &BTreeSet<u32>,
+    helper_pids: &BTreeSet<u32>,
+    deadline: Instant,
+    context: &str,
+) {
+    loop {
+        let live_direct: Vec<_> = direct_pids
+            .iter()
+            .copied()
+            .filter(|pid| process_is_live(*pid))
+            .collect();
+        let live_helpers: Vec<_> = helper_pids
+            .iter()
+            .copied()
+            .filter(|pid| process_is_live(*pid))
+            .collect();
+        let observed_at = Instant::now();
+        if live_direct.is_empty() && live_helpers.is_empty() {
+            assert!(
+                observed_at <= deadline,
+                "{context}: process death was first observed after deadline={deadline:?} at observed_at={observed_at:?} direct_pids={direct_pids:?} helper_pids={helper_pids:?}"
+            );
+            return;
+        }
+        assert!(
+            observed_at < deadline,
+            "{context}: live_direct={live_direct:?} live_helpers={live_helpers:?} direct_pids={direct_pids:?} helper_pids={helper_pids:?} deadline={deadline:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn assert_host_forced_lifecycle_cleanup(cleanup_timeout: Duration) {
+    struct ToggleCancellation(Arc<AtomicBool>);
+
+    impl CancellationSignal for ToggleCancellation {
+        fn is_cancelled(&self) -> bool {
+            self.0.load(Ordering::Acquire)
+        }
+    }
+
+    let workspace =
+        lifecycle_process_workspace("process_observation_with_term_resistant_helper", 4);
+    fs::write(workspace.path().join(".tower/block-first-hover"), b"")
+        .expect("enable blocked hover fixture");
+    let log = workspace.path().join(".tower/process-observation.jsonl");
+    let trace = process_observation_trace(&log);
+    let config_source = fs::read_to_string(workspace.path().join(".tower/config.toml"))
+        .expect("read lifecycle config");
+    let config = core_engine::adapters::config::lsp::parse_lsp_config(&config_source)
+        .expect("parse lifecycle config");
+    let initialize_payload = core_engine::adapters::config::lsp::lsp_initialize_payload(&config);
+    let mut deps = make_deps();
+    deps.fs = Arc::new(Mutex::new(RealFs::new(workspace.path())));
+    let mut adapter = SidecarHostAdapter::spawn(
+        lsp_manifest(&lsp_extension_bin()),
+        deps,
+        Duration::from_secs(5),
+        Some(initialize_payload),
+    )
+    .expect("spawn host-owned lifecycle sidecar");
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let monitor_cancelled = Arc::clone(&cancelled);
+    let monitor = std::thread::spawn(move || {
+        let observations = wait_for_process_tree_observations(&trace, 1);
+        let (direct_pids, helper_pids) = observed_process_tree(&observations, 1);
+        assert_processes_live(&direct_pids, &helper_pids);
+        let cancellation_instant = Instant::now();
+        monitor_cancelled.store(true, Ordering::Release);
+        (direct_pids, helper_pids, cancellation_instant)
+    });
+    let cancellation = ToggleCancellation(cancelled);
+    let result = adapter.call_tool(
+        "hover",
+        serde_json::json!({"path": "alpha/src/lib.rs", "line": 0, "character": 0}),
+        &cancellation,
+    );
+    assert_eq!(result, Err(ExtensionCallError::Cancelled));
+    let (direct_pids, helper_pids, cancellation_instant) =
+        monitor.join().expect("process observation monitor");
+    assert_pids_dead_by(
+        &direct_pids,
+        &helper_pids,
+        cancellation_instant + cleanup_timeout,
+        "host-forced sidecar termination",
+    );
+}
+
+#[derive(Debug)]
+struct WorkspaceProcessLayout {
+    name: &'static str,
+    language: &'static str,
+    extension: &'static str,
+    files: &'static [(&'static str, &'static str)],
+    members: [&'static str; 2],
+    expected_roots: [&'static str; 2],
+    expected_processes: usize,
+}
+
+#[derive(Debug)]
+struct ProcessObservation {
+    event: String,
+    pid: u32,
+    helper_pid: Option<u32>,
+    initialization_root: Option<String>,
+    working_directory: PathBuf,
+    keys: BTreeSet<String>,
+}
+
+fn workspace_process_layouts() -> Vec<WorkspaceProcessLayout> {
+    vec![
+        WorkspaceProcessLayout {
+            name: "cargo workspace members",
+            language: "rust",
+            extension: "rs",
+            files: &[
+                (
+                    "Cargo.toml",
+                    "[workspace]\nmembers = [\"members/*\"]\nresolver = \"2\"\n",
+                ),
+                (
+                    "members/alpha/Cargo.toml",
+                    "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\n",
+                ),
+                (
+                    "members/beta/Cargo.toml",
+                    "[package]\nname = \"beta\"\nversion = \"0.1.0\"\n",
+                ),
+            ],
+            members: ["members/alpha/src/lib.rs", "members/beta/src/lib.rs"],
+            expected_roots: ["", ""],
+            expected_processes: 1,
+        },
+        WorkspaceProcessLayout {
+            name: "nested cargo workspace members",
+            language: "rust",
+            extension: "rs",
+            files: &[
+                (
+                    "projects/shared/Cargo.toml",
+                    "[workspace]\nmembers = [\"members/*\"]\nresolver = \"2\"\n",
+                ),
+                (
+                    "projects/shared/members/alpha/Cargo.toml",
+                    "[package]\nname = \"nested-alpha\"\nversion = \"0.1.0\"\n",
+                ),
+                (
+                    "projects/shared/members/beta/Cargo.toml",
+                    "[package]\nname = \"nested-beta\"\nversion = \"0.1.0\"\n",
+                ),
+            ],
+            members: [
+                "projects/shared/members/alpha/src/lib.rs",
+                "projects/shared/members/beta/src/lib.rs",
+            ],
+            expected_roots: ["projects/shared", "projects/shared"],
+            expected_processes: 1,
+        },
+        WorkspaceProcessLayout {
+            name: "go workspace modules",
+            language: "go",
+            extension: "go",
+            files: &[
+                (
+                    "go.work",
+                    "go 1.22\nuse (\n\t./modules/alpha\n\t./modules/beta\n)\n",
+                ),
+                (
+                    "modules/alpha/go.mod",
+                    "module example.test/alpha\n\ngo 1.22\n",
+                ),
+                (
+                    "modules/beta/go.mod",
+                    "module example.test/beta\n\ngo 1.22\n",
+                ),
+            ],
+            members: ["modules/alpha/main.go", "modules/beta/main.go"],
+            expected_roots: ["", ""],
+            expected_processes: 1,
+        },
+        WorkspaceProcessLayout {
+            name: "typescript project references",
+            language: "typescript",
+            extension: "ts",
+            files: &[
+                (
+                    "tsconfig.json",
+                    r#"{"files":[],"references":[{"path":"./packages/alpha"},{"path":"./packages/beta"}]}"#,
+                ),
+                ("packages/alpha/tsconfig.json", "{}"),
+                ("packages/beta/tsconfig.json", "{}"),
+            ],
+            members: ["packages/alpha/src/index.ts", "packages/beta/src/index.ts"],
+            expected_roots: ["", ""],
+            expected_processes: 1,
+        },
+        WorkspaceProcessLayout {
+            name: "javascript package workspaces",
+            language: "javascript",
+            extension: "js",
+            files: &[
+                (
+                    "package.json",
+                    r#"{"private":true,"workspaces":["packages/*"]}"#,
+                ),
+                ("packages/alpha/package.json", r#"{"name":"alpha"}"#),
+                ("packages/beta/package.json", r#"{"name":"beta"}"#),
+            ],
+            members: ["packages/alpha/src/index.js", "packages/beta/src/index.js"],
+            expected_roots: ["", ""],
+            expected_processes: 1,
+        },
+        WorkspaceProcessLayout {
+            name: "independent cargo projects",
+            language: "rust",
+            extension: "rs",
+            files: &[
+                (
+                    "projects/alpha/Cargo.toml",
+                    "[package]\nname = \"independent-alpha\"\nversion = \"0.1.0\"\n",
+                ),
+                (
+                    "projects/beta/Cargo.toml",
+                    "[package]\nname = \"independent-beta\"\nversion = \"0.1.0\"\n",
+                ),
+            ],
+            members: ["projects/alpha/src/lib.rs", "projects/beta/src/lib.rs"],
+            expected_roots: ["projects/alpha", "projects/beta"],
+            expected_processes: 2,
+        },
+        WorkspaceProcessLayout {
+            name: "excluded cargo crate",
+            language: "rust",
+            extension: "rs",
+            files: &[
+                (
+                    "Cargo.toml",
+                    "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/excluded\"]\nresolver = \"2\"\n",
+                ),
+                (
+                    "crates/member/Cargo.toml",
+                    "[package]\nname = \"member\"\nversion = \"0.1.0\"\n",
+                ),
+                (
+                    "crates/excluded/Cargo.toml",
+                    "[package]\nname = \"excluded\"\nversion = \"0.1.0\"\n",
+                ),
+            ],
+            members: ["crates/member/src/lib.rs", "crates/excluded/src/lib.rs"],
+            expected_roots: ["", "crates/excluded"],
+            expected_processes: 2,
+        },
+        WorkspaceProcessLayout {
+            name: "unrelated nested go projects",
+            language: "go",
+            extension: "go",
+            files: &[
+                ("outer/go.mod", "module example.test/outer\n\ngo 1.22\n"),
+                (
+                    "outer/nested/go.mod",
+                    "module example.test/nested\n\ngo 1.22\n",
+                ),
+            ],
+            members: ["outer/main.go", "outer/nested/main.go"],
+            expected_roots: ["outer", "outer/nested"],
+            expected_processes: 2,
+        },
+        WorkspaceProcessLayout {
+            name: "unrelated nested typescript projects",
+            language: "typescript",
+            extension: "ts",
+            files: &[
+                ("outer/tsconfig.json", "{}"),
+                ("outer/nested/tsconfig.json", "{}"),
+            ],
+            members: ["outer/src/index.ts", "outer/nested/src/index.ts"],
+            expected_roots: ["outer", "outer/nested"],
+            expected_processes: 2,
+        },
+        WorkspaceProcessLayout {
+            name: "unrelated nested javascript projects",
+            language: "javascript",
+            extension: "js",
+            files: &[
+                ("outer/package.json", r#"{"name":"outer"}"#),
+                ("outer/nested/package.json", r#"{"name":"nested"}"#),
+            ],
+            members: ["outer/src/index.js", "outer/nested/src/index.js"],
+            expected_roots: ["outer", "outer/nested"],
+            expected_processes: 2,
+        },
+    ]
+}
+
+fn workspace_for_process_layout(layout: &WorkspaceProcessLayout) -> tempfile::TempDir {
+    let workspace = tempfile::tempdir().expect("create workspace process layout");
+    for (path, content) in layout.files {
+        write_workspace_file(workspace.path(), path, content);
+    }
+    for member in layout.members {
+        write_workspace_file(workspace.path(), member, "member content\n");
+    }
+    fs::create_dir_all(workspace.path().join(".tower")).expect("create .tower directory");
+    let log = workspace.path().join(".tower/process-observation.jsonl");
+    fs::write(
+        workspace.path().join(".tower/config.toml"),
+        process_observation_config(layout.language, layout.extension, &log, None),
+    )
+    .expect("write process observation config");
+    workspace
+}
+
+fn process_observation_config(
+    language: &str,
+    extension: &str,
+    log: &Path,
+    command_sentinel: Option<&str>,
+) -> String {
+    let fourth_argument = command_sentinel.unwrap_or("-");
+    format!(
+        "[lsp.{language}]\ncommand = {command}\nargs = [{mode}, {log}, \"-\", {fourth_argument}]\nextensions = [{extension}]\n",
+        command = serde_json::to_string(&fixture_lsp_server::binary_path()).unwrap(),
+        mode = serde_json::to_string("process_observation").unwrap(),
+        log = serde_json::to_string(&log).unwrap(),
+        fourth_argument = serde_json::to_string(fourth_argument).unwrap(),
+        extension = serde_json::to_string(extension).unwrap(),
+    )
+}
+
+fn write_workspace_file(root: &Path, relative: &str, content: &str) {
+    let path = root.join(relative);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create workspace fixture directory");
+    }
+    fs::write(path, content).expect("write workspace fixture file");
+}
+
+fn sibling_source_path(member: &str, extension: &str, stem: &str) -> String {
+    let parent = Path::new(member).parent().expect("member has a parent");
+    parent
+        .join(format!("{stem}.{extension}"))
+        .display()
+        .to_string()
+}
+
+fn deliver_workspace_event(child: &mut RawLspChild, id: u64, event: &str, path: &str) {
+    child.write_frame(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "deliverEvent",
+        "params": {"type": event, "file_id": id, "path": path}
+    }));
+    let response = child.read_frame_bounded();
+    assert_eq!(response["id"], id, "event response mismatch: {response}");
+    assert!(
+        response.get("result").is_some() && response.get("error").is_none(),
+        "{event} failed for {path}: {response}"
+    );
+}
+
+fn fixture_protocol_method_count(log: &Path, method: &str) -> usize {
+    fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| *line == method)
+        .count()
+}
+
+fn wait_for_lsp_event_processing(child: &mut RawLspChild, id: u64, delivered_events: u64) {
+    child.write_frame(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "invokeTool",
+        "params": {
+            "name": "_tower_catch_up_fence",
+            "params": {"epoch": id, "delivered_events": delivered_events}
+        }
+    }));
+    let response = child.read_frame_bounded();
+    assert_eq!(response["id"], id, "catch-up response mismatch: {response}");
+    assert_eq!(
+        response["result"]["data"],
+        serde_json::json!({
+            "epoch": id,
+            "processed_events": delivered_events,
+            "ready": true
+        }),
+        "LSP catch-up fence must wait for every delivered workspace event: {response}"
+    );
+}
+
+fn read_process_observations(trace: &Path) -> Vec<ProcessObservation> {
+    let Ok(source) = fs::read_to_string(trace) else {
+        return Vec::new();
+    };
+    source
+        .lines()
+        .map(|line| {
+            let value: serde_json::Value =
+                serde_json::from_str(line).expect("valid process observation JSON");
+            let object = value.as_object().expect("process observation is an object");
+            ProcessObservation {
+                event: object["event"].as_str().expect("event string").to_owned(),
+                pid: u32::try_from(object["pid"].as_u64().expect("PID integer"))
+                    .expect("PID fits u32"),
+                helper_pid: object["helper_pid"]
+                    .as_u64()
+                    .map(|pid| u32::try_from(pid).expect("helper PID fits u32")),
+                initialization_root: object["initialization_root"].as_str().map(str::to_owned),
+                working_directory: PathBuf::from(
+                    object["working_directory"]
+                        .as_str()
+                        .expect("working directory string"),
+                ),
+                keys: object.keys().cloned().collect(),
+            }
+        })
+        .collect()
+}
+
+fn wait_for_process_observations(
+    trace: &Path,
+    initialized_count: usize,
+) -> Vec<ProcessObservation> {
+    let deadline = std::time::Instant::now() + TEST_TIMEOUT;
+    loop {
+        let observations = read_process_observations(trace);
+        let initialized = observations
+            .iter()
+            .filter(|observation| observation.event == "initialized")
+            .count();
+        if initialized >= initialized_count {
+            return observations;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected {initialized_count} initialized processes, observed {observations:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn assert_process_observations(
+    layout: &WorkspaceProcessLayout,
+    workspace: &Path,
+    observations: &[ProcessObservation],
+) {
+    let initialized: Vec<_> = observations
+        .iter()
+        .enumerate()
+        .filter(|(_, observation)| observation.event == "initialized")
+        .collect();
+    let initialized_by_pid: BTreeMap<_, _> = initialized
+        .iter()
+        .map(|(_, observation)| (observation.pid, *observation))
+        .collect();
+    assert_eq!(
+        initialized.len(),
+        initialized_by_pid.len(),
+        "{} initialized a fixture PID more than once",
+        layout.name
+    );
+    assert_eq!(
+        initialized_by_pid.len(),
+        layout.expected_processes,
+        "{} resident process cardinality",
+        layout.name
+    );
+
+    for (initialized_index, observation) in initialized {
+        assert!(
+            observations[..initialized_index]
+                .iter()
+                .any(|candidate| candidate.event == "ready" && candidate.pid == observation.pid),
+            "{} PID {} was recorded before its ready event",
+            layout.name,
+            observation.pid
+        );
+        assert_eq!(observation.helper_pid, None);
+    }
+
+    let expected_roots: BTreeSet<_> = layout
+        .expected_roots
+        .iter()
+        .map(|root| {
+            workspace
+                .join(root)
+                .canonicalize()
+                .expect("canonical expected root")
+        })
+        .collect();
+    let actual_working_directories: BTreeSet<_> = initialized_by_pid
+        .values()
+        .map(|observation| observation.working_directory.clone())
+        .collect();
+    assert_eq!(
+        actual_working_directories, expected_roots,
+        "{} server working directories",
+        layout.name
+    );
+    let actual_initialization_roots: BTreeSet<_> = initialized_by_pid
+        .values()
+        .map(|observation| {
+            observation
+                .initialization_root
+                .clone()
+                .expect("initialized record has a root URI")
+        })
+        .collect();
+    let expected_initialization_roots: BTreeSet<_> = expected_roots
+        .iter()
+        .map(|root| format!("file://{}", root.display()))
+        .collect();
+    assert_eq!(
+        actual_initialization_roots, expected_initialization_roots,
+        "{} initialization roots",
+        layout.name
+    );
 }
 
 fn empty_lsp_initialize_payload() -> serde_json::Value {
@@ -1151,6 +2260,7 @@ fn invoke_configured_read_tool_with_content(
     params: serde_json::Value,
     content: &str,
 ) -> serde_json::Value {
+    let expected_path = params["path"].clone();
     child.write_frame(serde_json::json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -1176,6 +2286,10 @@ fn invoke_configured_read_tool_with_content(
             }
         }
     };
+    assert_eq!(
+        read_file["params"]["path"], expected_path,
+        "configured {name} must read the requested workspace member: {read_file}"
+    );
     child.write_frame(serde_json::json!({
         "jsonrpc": "2.0",
         "id": read_file["id"].clone(),

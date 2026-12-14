@@ -8,7 +8,12 @@ license.workspace = true
 description = "Deterministic native LSP server for adapter and process tests"
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["stdio"] }
+rustix = { version = "1", features = ["process", "stdio"] }
+signal-hook = "0.3"
+
+[dev-dependencies]
+tempfile = "3"

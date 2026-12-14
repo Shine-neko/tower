@@ -209,12 +209,13 @@ impl LspSessionPool {
         };
         self.inner.watched_file_changed(rel_path, kind);
         let path = RelativePath::new(rel_path);
-        if self.inner.serves(&path) {
-            match std::fs::read_to_string(&abs) {
-                Ok(text) => self.inner.document_changed(&path, &text),
-                Err(e) => {
-                    eprintln!("[tower/lsp-ext] on_file_changed read error for {rel_path}: {e}")
-                }
+        if !self.inner.serves(&path) {
+            return;
+        }
+        match std::fs::read_to_string(&abs) {
+            Ok(text) => self.inner.document_changed(&path, &text),
+            Err(e) => {
+                eprintln!("[tower/lsp-ext] on_file_changed read error for {rel_path}: {e}")
             }
         }
     }
@@ -230,12 +231,6 @@ impl LspSessionPool {
         }
     }
 
-    /// Resolve a workspace-relative path to an absolute path.
-    #[allow(dead_code)]
-    pub fn abs_path(&self, rel: &str) -> PathBuf {
-        self.workspace_root.join(rel)
-    }
-
     /// Shutdown all resident language server sessions gracefully.
     pub fn shutdown_all(&mut self) {
         // The `SessionPool` drops all sessions when it is dropped.
@@ -247,6 +242,11 @@ impl LspSessionPool {
 #[allow(clippy::mutable_key_type)]
 mod tests {
     use super::*;
+    use crate::lsp_adapter::pool::SessionSpawner;
+    use crate::lsp_adapter::pool::tests::{
+        FakeSession, FakeSpawner, member_workspace, rust_config,
+    };
+    use std::sync::Arc;
 
     #[test]
     fn session_pool_preserves_an_absent_operation_timeout() {
@@ -350,6 +350,141 @@ mod tests {
                 replacement: "new_name".to_owned(),
                 base_hash: Some(compute_content_version(b"let old_name = 1;\n")),
             }]
+        );
+    }
+
+    fn member_pool(root: &std::path::Path) -> (LspSessionPool, Arc<FakeSpawner>, Arc<FakeSession>) {
+        let spawner = FakeSpawner::new();
+        let session = FakeSession::new();
+        spawner.register("rust", Arc::clone(&session));
+        let inner = SessionPool::with_spawner(
+            rust_config(),
+            root.to_path_buf(),
+            Arc::clone(&spawner) as Arc<dyn SessionSpawner>,
+            None,
+            Some(Duration::from_secs(2)),
+        );
+        let pool = LspSessionPool::with_session_pool_for_test(inner, root.to_path_buf());
+        (pool, spawner, session)
+    }
+
+    #[test]
+    fn queries_and_document_updates_share_session_selection() {
+        let workspace = member_workspace();
+        let changed_path = "crates/beta/src/lib.rs";
+        let created_text = "pub fn created() {}\n";
+        let changed_text = "pub fn changed() {}\n";
+        std::fs::write(workspace.path().join(changed_path), created_text).unwrap();
+        let (mut pool, spawner, session) = member_pool(workspace.path());
+
+        pool.check(
+            &RelativePath::new("crates/alpha/src/lib.rs"),
+            "pub fn alpha() {}",
+        )
+        .unwrap();
+        pool.on_file_changed(changed_path, workspace.path());
+        std::fs::write(workspace.path().join(changed_path), changed_text).unwrap();
+        pool.on_file_changed(changed_path, workspace.path());
+
+        assert_eq!(spawner.spawn_count("rust"), 1);
+        assert_eq!(session.calls(), 1);
+        assert_eq!(
+            session.document_events(),
+            vec![
+                ("changed".to_owned(), changed_path.to_owned()),
+                ("changed".to_owned(), changed_path.to_owned()),
+            ]
+        );
+        assert_eq!(
+            session.document_texts(),
+            vec![
+                (
+                    "changed".to_owned(),
+                    changed_path.to_owned(),
+                    created_text.to_owned()
+                ),
+                (
+                    "changed".to_owned(),
+                    changed_path.to_owned(),
+                    changed_text.to_owned()
+                ),
+            ],
+            "each changed notification must receive the exact UTF-8 file content"
+        );
+        assert_eq!(
+            session
+                .watched_events()
+                .iter()
+                .map(|(_, root, kind)| (root.clone(), *kind))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    workspace.path().to_path_buf(),
+                    lsp_types::FileChangeType::CREATED
+                ),
+                (
+                    workspace.path().to_path_buf(),
+                    lsp_types::FileChangeType::CHANGED
+                ),
+            ],
+            "the first change creates membership and later changes preserve it"
+        );
+    }
+
+    #[test]
+    fn initial_indexing_does_not_start_a_server() {
+        let workspace = member_workspace();
+        let (mut pool, spawner, session) = member_pool(workspace.path());
+
+        pool.on_file_indexed("crates/alpha/src/lib.rs");
+        assert_eq!(spawner.total_spawn_attempts(), 0);
+
+        pool.check(
+            &RelativePath::new("crates/alpha/src/lib.rs"),
+            "pub fn alpha() {}",
+        )
+        .unwrap();
+        pool.on_file_indexed("crates/beta/src/lib.rs");
+
+        assert_eq!(spawner.spawn_count("rust"), 1);
+        assert_eq!(session.watched_events().len(), 1);
+        assert_eq!(
+            session.watched_events()[0].2,
+            lsp_types::FileChangeType::CREATED
+        );
+    }
+
+    #[test]
+    fn deleting_an_unopened_document_does_not_start_a_server() {
+        let workspace = member_workspace();
+        let (mut pool, spawner, session) = member_pool(workspace.path());
+
+        pool.on_file_indexed("crates/alpha/src/lib.rs");
+        pool.on_file_deleted("crates/alpha/src/lib.rs");
+        pool.on_file_deleted("crates/beta/src/lib.rs");
+
+        assert_eq!(spawner.total_spawn_attempts(), 0);
+        assert!(
+            session.watched_events().is_empty(),
+            "unopened-file deletion must not create a resident observer"
+        );
+
+        pool.check(
+            &RelativePath::new("crates/alpha/src/lib.rs"),
+            "pub fn alpha() {}",
+        )
+        .unwrap();
+        pool.on_file_indexed("crates/alpha/src/lib.rs");
+        pool.on_file_deleted("crates/alpha/src/lib.rs");
+        pool.on_file_deleted("crates/beta/src/lib.rs");
+        assert_eq!(
+            session
+                .watched_events()
+                .iter()
+                .filter(|(_, _, kind)| *kind == lsp_types::FileChangeType::DELETED)
+                .count(),
+            1,
+            "only an indexed path must produce one DELETED notification"
         );
     }
 }
