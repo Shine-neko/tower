@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-14
+
 ### Added
 
 - A user-level configuration is read before the workspace one: `$XDG_CONFIG_HOME/tower/config.toml`, else `~/.config/tower/config.toml`. A key set in both files keeps the workspace value, and tables merge key by key, so a default applies to every workspace until one overrides it.
