@@ -11,21 +11,22 @@ Architecture: **Domain-Driven Design + Hexagonal Architecture + Microkernel**.
 
 ## Why Tower
 
-| Capability                      | What it gives clients                                                                                      |
-| ------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| **Persistent workspace index**  | Fast file lookup and directory listing from a `sled`-backed VFS.                                           |
-| **Parallel text search**        | Rayon-backed grep across indexed file contents.                                                            |
-| **Dependency source search**    | Opt-in, bounded search of explicitly configured, read-only source roots.                                   |
-| **Optional command execution**  | Host-owned, allowlisted direct commands with workspace-contained working directories and bounded output.   |
-| **Safe mutations**              | Atomic writes and CAS-style `expected_version` checks for agent-safe edits.                                |
-| **Path rename**                 | Preview or move indexed files and directories, with optional language-server reference updates.            |
-| **Reference-aware safe delete** | Check references before deleting a declaration and apply validated backend cleanup edits safely.           |
-| **Shared daemon**               | One watcher, index, and extension registry per workspace; many MCP clients.                                |
-| **Native sidecar extensions**   | Out-of-process extension binaries that contribute `tower_<ext>_*` MCP tools.                               |
-| **Semantic workflows**          | AST outline/symbol tools, LSP navigation including type hierarchies, lint fixes, and opt-in DAP debugging. |
-| **Semantic code retrieval**     | Opt-in embedding search, related files, and token-bounded task context from a local SQLite index.          |
-| **Project agent memory**        | Explicit, durable project-scoped records with compact search, timeline, and task-context retrieval.        |
-| **No runtime VM**               | Native binaries only; no JVM, Node, WASM runtime, or container required at runtime.                        |
+| Capability                      | What it gives clients                                                                                                                     |
+| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| **Persistent workspace index**  | Fast file lookup and directory listing from a `sled`-backed VFS.                                                                          |
+| **Parallel text search**        | Rayon-backed grep across indexed file contents.                                                                                           |
+| **Dependency source search**    | Opt-in, bounded search of explicitly configured, read-only source roots.                                                                  |
+| **Optional command execution**  | Host-owned, allowlisted direct commands with workspace-contained working directories and bounded output.                                  |
+| **Safe mutations**              | Atomic writes and CAS-style `expected_version` checks for agent-safe edits.                                                               |
+| **Path rename**                 | Preview or move indexed files and directories, with optional language-server reference updates.                                           |
+| **Reference-aware safe delete** | Check references before deleting a declaration and apply validated backend cleanup edits safely.                                          |
+| **Shared daemon**               | One watcher, index, and extension registry per workspace; many MCP clients.                                                               |
+| **Native sidecar extensions**   | Out-of-process extension binaries that contribute `tower_<ext>_*` MCP tools.                                                              |
+| **Shared LSP sessions**         | Reuses one language-server process across verified Cargo, Go, TypeScript, and JavaScript workspaces while isolating independent projects. |
+| **Semantic workflows**          | AST outline/symbol tools, LSP navigation including type hierarchies, lint fixes, and opt-in DAP debugging.                                |
+| **Semantic code retrieval**     | Opt-in embedding search, related files, and token-bounded task context from a local SQLite index.                                         |
+| **Project agent memory**        | Explicit, durable project-scoped records with compact search, timeline, and task-context retrieval.                                       |
+| **No runtime VM**               | Native binaries only; no JVM, Node, WASM runtime, or container required at runtime.                                                       |
 
 ## Quick Start
 

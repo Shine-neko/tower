@@ -32,7 +32,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::lsp_adapter::discovery::{discover_workspace_root, manifest_names_for_language};
 use crate::lsp_adapter::{DiagnosticsSender, LspSessionError, RawWorkspaceEdit, SharedState};
 use core_engine::adapters::config::lsp::{
     LspCommandError, LspConfig, LspServerConfig, resolve_lsp_command,
@@ -268,6 +267,16 @@ struct PoolEntry {
     active_operations: Arc<AtomicUsize>,
 }
 
+impl PoolEntry {
+    fn lease(&self) -> PooledSessionLease {
+        self.active_operations.fetch_add(1, Ordering::Relaxed);
+        PooledSessionLease {
+            session: Arc::clone(&self.session),
+            active_operations: Arc::clone(&self.active_operations),
+        }
+    }
+}
+
 struct PooledSessionLease {
     session: Arc<dyn PooledSession>,
     active_operations: Arc<AtomicUsize>,
@@ -316,13 +325,17 @@ impl SessionPool {
     /// One manifest can interest multiple language sessions, including sessions
     /// that do not serve the manifest's extension. Never spawn a server for a watch.
     pub(crate) fn watched_file_changed(&self, rel_path: &str, kind: lsp_types::FileChangeType) {
-        let sessions: Vec<_> = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .map(|(key, entry)| (key.root.clone(), Arc::clone(&entry.session)))
-            .collect();
+        let (sessions, evicted) = {
+            let mut resident = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            let evicted = self.sweep_inactive_entries(&mut resident, Instant::now());
+            let sessions: Vec<_> = resident
+                .iter()
+                .map(|(key, entry)| (key.root.clone(), entry.lease()))
+                .collect();
+            drop(resident);
+            (sessions, evicted)
+        };
+        drop(evicted);
         if sessions.is_empty() {
             return;
         }
@@ -422,6 +435,59 @@ impl SessionPool {
         self.ext_index.get(ext).map(String::as_str)
     }
 
+    fn session_key_for_path(&self, language: &str, path: &RelativePath) -> SessionKey {
+        let absolute_path = self.workspace_root.join(path.as_str());
+        let file_dir = absolute_path.parent().unwrap_or(&self.workspace_root);
+        let root =
+            super::discovery::discover_workspace_root(file_dir, &self.workspace_root, language);
+        SessionKey {
+            language: language.to_owned(),
+            root,
+        }
+    }
+
+    fn existing_session_for_path(&self, path: &RelativePath) -> Option<PooledSessionLease> {
+        let key = self
+            .lang_for_path(path)
+            .map(|language| self.session_key_for_path(language, path));
+        let (lease, evicted) = {
+            let now = Instant::now();
+            let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            let evicted = self.sweep_inactive_entries(&mut sessions, now);
+            let lease = key.and_then(|key| {
+                sessions.get_mut(&key).map(|entry| {
+                    entry.last_used = now;
+                    entry.lease()
+                })
+            });
+            (lease, evicted)
+        };
+        drop(evicted);
+        lease
+    }
+
+    fn sweep_inactive_entries(
+        &self,
+        sessions: &mut HashMap<SessionKey, PoolEntry>,
+        now: Instant,
+    ) -> Vec<PoolEntry> {
+        let inactive: Vec<_> = sessions
+            .iter()
+            .filter_map(|(key, entry)| {
+                let dead = entry.session.is_dead();
+                let idle = self.idle_timeout.is_some_and(|timeout| {
+                    now.saturating_duration_since(entry.last_used) > timeout
+                        && entry.active_operations.load(Ordering::Acquire) == 0
+                });
+                (dead || idle).then(|| key.clone())
+            })
+            .collect();
+        inactive
+            .into_iter()
+            .filter_map(|key| sessions.remove(&key))
+            .collect()
+    }
+
     /// Get the live session for `lang`, spawning one if absent, dead, or idle.
     ///
     /// Lock discipline: the pool lock is acquired to look up or remove the entry,
@@ -433,44 +499,25 @@ impl SessionPool {
         lang: &str,
         path: &RelativePath,
     ) -> Result<PooledSessionLease, LspSessionError> {
-        let absolute_path = self.workspace_root.join(path.as_str());
-        let file_dir = absolute_path.parent().unwrap_or(&self.workspace_root);
-        let root = discover_workspace_root(
-            file_dir,
-            &self.workspace_root,
-            manifest_names_for_language(lang),
-        );
-        let key = SessionKey {
-            language: lang.to_owned(),
-            root: root.clone(),
-        };
+        let key = self.session_key_for_path(lang, path);
+        let root = key.root.clone();
 
-        // Phase 1: look up under lock, evict if dead/idle.
-        let evicted = {
+        // Phase 1: sweep and look up under lock.
+        let (existing, evicted) = {
+            let now = Instant::now();
             let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(entry) = sessions.get(&key) {
-                let dead = entry.session.is_dead();
-                let idle = self
-                    .idle_timeout
-                    .is_some_and(|t| entry.last_used.elapsed() > t)
-                    && entry.active_operations.load(Ordering::Acquire) == 0;
-                if !dead && !idle {
-                    // Fast path: reuse the live session.
-                    let session = Arc::clone(&entry.session);
-                    let active_operations = Arc::clone(&entry.active_operations);
-                    active_operations.fetch_add(1, Ordering::Relaxed);
-                    // Update last_used while we still hold the lock.
-                    sessions.get_mut(&key).unwrap().last_used = Instant::now();
-                    return Ok(PooledSessionLease {
-                        session,
-                        active_operations,
-                    });
-                }
-            }
-            sessions.remove(&key)
+            let evicted = self.sweep_inactive_entries(&mut sessions, now);
+            let existing = sessions.get_mut(&key).map(|entry| {
+                entry.last_used = now;
+                entry.lease()
+            });
+            (existing, evicted)
         };
         // Dropping the last session owner can wait for the OS process to exit.
         drop(evicted);
+        if let Some(existing) = existing {
+            return Ok(existing);
+        }
         // Phase 2: spawn outside the lock (may block on process I/O).
         let cfg = self
             .lang_index
@@ -486,34 +533,29 @@ impl SessionPool {
         )?;
 
         // Phase 3: re-acquire to insert; discard concurrent loser.
-        let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        let (selected, active_operations, loser) = match sessions.entry(key) {
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                entry.get_mut().last_used = Instant::now();
-                let active_operations = Arc::clone(&entry.get().active_operations);
-                active_operations.fetch_add(1, Ordering::Relaxed);
-                (
-                    Arc::clone(&entry.get().session),
-                    active_operations,
-                    Some(session),
-                )
-            }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let active_operations = Arc::new(AtomicUsize::new(1));
-                entry.insert(PoolEntry {
-                    session: Arc::clone(&session),
-                    last_used: Instant::now(),
-                    active_operations: Arc::clone(&active_operations),
-                });
-                (session, active_operations, None)
-            }
+        let (lease, loser, evicted) = {
+            let now = Instant::now();
+            let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            let evicted = self.sweep_inactive_entries(&mut sessions, now);
+            let (lease, loser) = match sessions.entry(key) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    entry.get_mut().last_used = now;
+                    (entry.get().lease(), Some(session))
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let entry = entry.insert(PoolEntry {
+                        session,
+                        last_used: now,
+                        active_operations: Arc::new(AtomicUsize::new(0)),
+                    });
+                    (entry.lease(), None)
+                }
+            };
+            (lease, loser, evicted)
         };
-        drop(sessions);
+        drop(evicted);
         drop(loser);
-        Ok(PooledSessionLease {
-            session: selected,
-            active_operations,
-        })
+        Ok(lease)
     }
 
     /// Return the last published diagnostics for the given LSP URI.
@@ -527,12 +569,21 @@ impl SessionPool {
             Some(l) => l.as_str(),
             None => return vec![],
         };
-        let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let (sessions, evicted) = {
+            let mut resident = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            let evicted = self.sweep_inactive_entries(&mut resident, Instant::now());
+            let sessions = resident
+                .iter()
+                .filter(|(key, _)| key.language == lang)
+                .map(|(_, entry)| entry.lease())
+                .collect::<Vec<_>>();
+            (sessions, evicted)
+        };
+        drop(evicted);
         sessions
-            .iter()
-            .filter(|(key, entry)| key.language == lang && !entry.session.is_dead())
-            .find_map(|(_, entry)| {
-                let diagnostics = entry.session.diagnostics_for(uri);
+            .into_iter()
+            .find_map(|session| {
+                let diagnostics = session.diagnostics_for(uri);
                 (!diagnostics.is_empty()).then_some(diagnostics)
             })
             .unwrap_or_default()
@@ -899,10 +950,7 @@ impl DocumentSyncPort for SessionPool {
     }
 
     fn document_closed(&self, path: &RelativePath) {
-        let Some(lang) = self.lang_for_path(path).map(str::to_owned) else {
-            return;
-        };
-        if let Ok(session) = self.get_or_spawn(&lang, path) {
+        if let Some(session) = self.existing_session_for_path(path) {
             session.document_closed(path);
         }
     }
@@ -911,7 +959,7 @@ impl DocumentSyncPort for SessionPool {
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::lsp_adapter::LspClientAdapter;
     use crate::lsp_adapter::decode::{WorkspaceEditDecodeError, decode_workspace_edit};
@@ -1258,9 +1306,11 @@ mod tests {
 
     // ── FakeSession ───────────────────────────────────────────────────────────
 
-    struct FakeSession {
+    pub(crate) struct FakeSession {
         dead: AtomicBool,
         check_calls: AtomicUsize,
+        watched_file_block: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+        diagnostics_block: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
         type_hierarchy_calls: AtomicUsize,
         type_hierarchy_block: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
         implementation_calls: AtomicUsize,
@@ -1270,13 +1320,20 @@ mod tests {
         canned_implementations: Mutex<Vec<core_engine::domain::code_intel::Location>>,
         canned_prepare_rename: Mutex<Result<PrepareRenameResult, RenameNavigationError>>,
         canned_rename: Mutex<Result<RawWorkspaceEdit, RenameNavigationError>>,
+        opened_documents: Mutex<std::collections::HashSet<String>>,
+        document_events: Mutex<Vec<(String, String)>>,
+        document_texts: Mutex<Vec<(String, String, String)>>,
+        watched_events: Mutex<Vec<(PathBuf, PathBuf, lsp_types::FileChangeType)>>,
+        drop_probe: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<bool>)>>,
     }
 
     impl FakeSession {
-        fn new() -> Arc<Self> {
+        pub(crate) fn new() -> Arc<Self> {
             Arc::new(Self {
                 dead: AtomicBool::new(false),
                 check_calls: AtomicUsize::new(0),
+                watched_file_block: Mutex::new(None),
+                diagnostics_block: Mutex::new(None),
                 type_hierarchy_calls: AtomicUsize::new(0),
                 type_hierarchy_block: Mutex::new(None),
                 implementation_calls: AtomicUsize::new(0),
@@ -1316,6 +1373,11 @@ mod tests {
                     document_changes: None,
                     change_annotations: None,
                 })),
+                opened_documents: Mutex::new(std::collections::HashSet::new()),
+                document_events: Mutex::new(Vec::new()),
+                document_texts: Mutex::new(Vec::new()),
+                watched_events: Mutex::new(Vec::new()),
+                drop_probe: Mutex::new(None),
             })
         }
 
@@ -1323,8 +1385,36 @@ mod tests {
             self.dead.store(true, Ordering::Relaxed);
         }
 
-        fn calls(&self) -> usize {
+        pub(crate) fn calls(&self) -> usize {
             self.check_calls.load(Ordering::Relaxed)
+        }
+
+        pub(crate) fn document_events(&self) -> Vec<(String, String)> {
+            self.document_events.lock().unwrap().clone()
+        }
+
+        pub(crate) fn document_texts(&self) -> Vec<(String, String, String)> {
+            self.document_texts.lock().unwrap().clone()
+        }
+
+        pub(crate) fn watched_events(&self) -> Vec<(PathBuf, PathBuf, lsp_types::FileChangeType)> {
+            self.watched_events.lock().unwrap().clone()
+        }
+
+        fn block_next_watched_file_change(
+            &self,
+            entered: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+        ) {
+            *self.watched_file_block.lock().unwrap() = Some((entered, release));
+        }
+
+        fn block_next_diagnostics_read(
+            &self,
+            entered: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+        ) {
+            *self.diagnostics_block.lock().unwrap() = Some((entered, release));
         }
 
         fn type_hierarchy_calls(&self) -> usize {
@@ -1350,15 +1440,41 @@ mod tests {
         fn rename_calls(&self) -> usize {
             self.rename_calls.load(Ordering::Relaxed)
         }
+
+        fn probe_drop_with(&self, started: mpsc::Sender<()>, result: mpsc::Receiver<bool>) {
+            *self.drop_probe.lock().unwrap() = Some((started, result));
+        }
+    }
+
+    impl Drop for FakeSession {
+        fn drop(&mut self) {
+            let Some((started, result)) = self.drop_probe.get_mut().unwrap().take() else {
+                return;
+            };
+            let _ = started.send(());
+            assert!(
+                result.recv_timeout(Duration::from_secs(1)).unwrap_or(false),
+                "evicted sessions must be dropped after releasing the pool mutex"
+            );
+        }
     }
 
     impl PooledSession for FakeSession {
         fn watched_file_changed(
             &self,
-            _: &std::path::Path,
-            _: &std::path::Path,
-            _: lsp_types::FileChangeType,
+            path: &std::path::Path,
+            project_root: &std::path::Path,
+            kind: lsp_types::FileChangeType,
         ) {
+            if let Some((entered, release)) = self.watched_file_block.lock().unwrap().take() {
+                entered.send(()).unwrap();
+                release.recv().unwrap();
+            }
+            self.watched_events.lock().unwrap().push((
+                path.to_path_buf(),
+                project_root.to_path_buf(),
+                kind,
+            ));
         }
         fn plan_safe_delete(
             &self,
@@ -1392,6 +1508,10 @@ mod tests {
         }
 
         fn diagnostics_for(&self, _uri: &str) -> Vec<Diagnostic> {
+            if let Some((entered, release)) = self.diagnostics_block.lock().unwrap().take() {
+                entered.send(()).unwrap();
+                release.recv().unwrap();
+            }
             self.canned_diags.clone()
         }
 
@@ -1502,16 +1622,53 @@ mod tests {
             true
         }
 
-        fn document_opened(&self, _: &RelativePath, _: &str) {}
-        fn document_changed(&self, _: &RelativePath, _: &str) {}
-        fn document_closed(&self, _: &RelativePath) {}
+        fn document_opened(&self, path: &RelativePath, text: &str) {
+            self.opened_documents
+                .lock()
+                .unwrap()
+                .insert(path.as_str().to_owned());
+            self.document_events
+                .lock()
+                .unwrap()
+                .push(("opened".to_owned(), path.as_str().to_owned()));
+            self.document_texts.lock().unwrap().push((
+                "opened".to_owned(),
+                path.as_str().to_owned(),
+                text.to_owned(),
+            ));
+        }
+
+        fn document_changed(&self, path: &RelativePath, text: &str) {
+            self.opened_documents
+                .lock()
+                .unwrap()
+                .insert(path.as_str().to_owned());
+            self.document_events
+                .lock()
+                .unwrap()
+                .push(("changed".to_owned(), path.as_str().to_owned()));
+            self.document_texts.lock().unwrap().push((
+                "changed".to_owned(),
+                path.as_str().to_owned(),
+                text.to_owned(),
+            ));
+        }
+
+        fn document_closed(&self, path: &RelativePath) {
+            if self.opened_documents.lock().unwrap().remove(path.as_str()) {
+                self.document_events
+                    .lock()
+                    .unwrap()
+                    .push(("closed".to_owned(), path.as_str().to_owned()));
+            }
+        }
     }
 
     // ── FakeSpawner ───────────────────────────────────────────────────────────
 
     type SessionQueue = (VecDeque<Arc<FakeSession>>, usize);
 
-    struct FakeSpawner {
+    pub(crate) struct FakeSpawner {
         /// language → (sessions returned in registration order, spawn_count)
         per_lang: Mutex<HashMap<String, SessionQueue>>,
         failures: Mutex<HashMap<String, VecDeque<LspSessionError>>>,
@@ -1520,7 +1677,7 @@ mod tests {
     }
 
     impl FakeSpawner {
-        fn new() -> Arc<Self> {
+        pub(crate) fn new() -> Arc<Self> {
             Arc::new(Self {
                 per_lang: Mutex::new(HashMap::new()),
                 failures: Mutex::new(HashMap::new()),
@@ -1529,14 +1686,14 @@ mod tests {
             })
         }
 
-        fn register(&self, lang: &str, session: Arc<FakeSession>) {
+        pub(crate) fn register(&self, lang: &str, session: Arc<FakeSession>) {
             self.per_lang
                 .lock()
                 .unwrap()
                 .insert(lang.to_owned(), (VecDeque::from([session]), 0));
         }
 
-        fn enqueue(&self, lang: &str, session: Arc<FakeSession>) {
+        pub(crate) fn enqueue(&self, lang: &str, session: Arc<FakeSession>) {
             self.per_lang
                 .lock()
                 .unwrap()
@@ -1546,7 +1703,7 @@ mod tests {
                 .push_back(session);
         }
 
-        fn spawn_count(&self, lang: &str) -> usize {
+        pub(crate) fn spawn_count(&self, lang: &str) -> usize {
             self.per_lang
                 .lock()
                 .unwrap()
@@ -1555,11 +1712,11 @@ mod tests {
                 .unwrap_or(0)
         }
 
-        fn total_spawn_attempts(&self) -> usize {
+        pub(crate) fn total_spawn_attempts(&self) -> usize {
             self.total_spawn_attempts.load(Ordering::Relaxed)
         }
 
-        fn fail_next(&self, lang: &str, error: LspSessionError) {
+        pub(crate) fn fail_next(&self, lang: &str, error: LspSessionError) {
             self.failures
                 .lock()
                 .unwrap()
@@ -1615,7 +1772,7 @@ mod tests {
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
-    fn rust_config() -> LspConfig {
+    pub(crate) fn rust_config() -> LspConfig {
         let mut servers = BTreeMap::new();
         servers.insert(
             "rust".to_owned(),
@@ -1655,7 +1812,10 @@ mod tests {
         }
     }
 
-    fn pool_with_spawner(config: LspConfig, spawner: Arc<dyn SessionSpawner>) -> SessionPool {
+    pub(crate) fn pool_with_spawner(
+        config: LspConfig,
+        spawner: Arc<dyn SessionSpawner>,
+    ) -> SessionPool {
         SessionPool::with_spawner(
             config,
             PathBuf::from("/workspace"),
@@ -1663,6 +1823,212 @@ mod tests {
             None,
             Some(TEST_DIAGNOSTICS_DEADLINE),
         )
+    }
+
+    pub(crate) fn member_workspace() -> tempfile::TempDir {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(
+            workspace.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/alpha\", \"crates/beta\"]\n",
+        )
+        .unwrap();
+        for member in ["alpha", "beta"] {
+            let root = workspace.path().join("crates").join(member);
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::write(
+                root.join("Cargo.toml"),
+                format!("[package]\nname = \"{member}\"\nversion = \"0.1.0\"\n"),
+            )
+            .unwrap();
+        }
+        let standalone = workspace.path().join("tools/standalone");
+        std::fs::create_dir_all(standalone.join("src")).unwrap();
+        std::fs::write(
+            standalone.join("Cargo.toml"),
+            "[package]\nname = \"standalone\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        workspace
+    }
+
+    #[test]
+    fn session_key_uses_language_and_verified_project_root() {
+        let workspace = member_workspace();
+        let pool = SessionPool::with_spawner(
+            rust_config(),
+            workspace.path().to_path_buf(),
+            FakeSpawner::new(),
+            None,
+            Some(TEST_DIAGNOSTICS_DEADLINE),
+        );
+
+        let alpha =
+            pool.session_key_for_path("rust", &RelativePath::new("crates/alpha/src/lib.rs"));
+        let beta = pool.session_key_for_path("rust", &RelativePath::new("crates/beta/src/lib.rs"));
+        let go = pool.session_key_for_path("go", &RelativePath::new("crates/alpha/src/lib.go"));
+        let standalone =
+            pool.session_key_for_path("rust", &RelativePath::new("tools/standalone/src/lib.rs"));
+
+        assert_eq!(alpha, beta);
+        assert_eq!(alpha.language, "rust");
+        assert_eq!(alpha.root, workspace.path());
+        assert_ne!(alpha, go);
+        assert_eq!(go.root, workspace.path());
+        assert_ne!(alpha, standalone);
+        assert_eq!(standalone.root, workspace.path().join("tools/standalone"));
+    }
+
+    #[test]
+    fn existing_session_lookup_never_spawns_or_rekeys() {
+        let workspace = member_workspace();
+        let spawner = FakeSpawner::new();
+        let mut config = rust_config();
+        config.idle_timeout = Some(Duration::from_secs(30));
+        let pool = SessionPool::with_spawner(
+            config,
+            workspace.path().to_path_buf(),
+            Arc::clone(&spawner) as Arc<dyn SessionSpawner>,
+            None,
+            Some(TEST_DIAGNOSTICS_DEADLINE),
+        );
+        let member = RelativePath::new("crates/alpha/src/lib.rs");
+        let member_key = pool.session_key_for_path("rust", &member);
+        let live = FakeSession::new();
+        pool.sessions.lock().unwrap().insert(
+            member_key.clone(),
+            PoolEntry {
+                session: Arc::clone(&live) as Arc<dyn PooledSession>,
+                last_used: Instant::now(),
+                active_operations: Arc::new(AtomicUsize::new(0)),
+            },
+        );
+
+        assert!(pool.existing_session_for_path(&member).is_some());
+        assert!(
+            pool.existing_session_for_path(&RelativePath::new("README.md"))
+                .is_none()
+        );
+        assert!(
+            pool.existing_session_for_path(&RelativePath::new("tools/standalone/src/lib.rs"))
+                .is_none()
+        );
+
+        live.set_dead();
+        assert!(pool.existing_session_for_path(&member).is_none());
+        assert!(!pool.sessions.lock().unwrap().contains_key(&member_key));
+
+        let expired = FakeSession::new();
+        pool.sessions.lock().unwrap().insert(
+            member_key.clone(),
+            PoolEntry {
+                session: expired,
+                last_used: Instant::now() - Duration::from_secs(60),
+                active_operations: Arc::new(AtomicUsize::new(0)),
+            },
+        );
+        assert!(pool.existing_session_for_path(&member).is_none());
+        assert!(!pool.sessions.lock().unwrap().contains_key(&member_key));
+        assert_eq!(spawner.total_spawn_attempts(), 0);
+    }
+
+    #[test]
+    fn queries_propagate_spawn_failures_while_document_updates_remain_best_effort() {
+        use extension_protocol::LspOutcomeCode;
+
+        let spawner = FakeSpawner::new();
+        let session = FakeSession::new();
+        spawner.register("rust", Arc::clone(&session));
+        spawner.fail_next(
+            "rust",
+            LspSessionError::Backend(LspOutcomeCode::ServerMissing),
+        );
+        spawner.fail_next(
+            "rust",
+            LspSessionError::Backend(LspOutcomeCode::ServerLaunchFailed),
+        );
+        let pool = pool_with_spawner(
+            rust_config(),
+            Arc::clone(&spawner) as Arc<dyn SessionSpawner>,
+        );
+        let configured = RelativePath::new("src/main.rs");
+        let unconfigured = RelativePath::new("src/main.js");
+
+        assert!(matches!(
+            pool.session_for_lsp(&unconfigured),
+            Err(LspSessionError::Unconfigured)
+        ));
+        assert_eq!(spawner.total_spawn_attempts(), 0);
+        assert!(matches!(
+            pool.session_for_lsp(&configured),
+            Err(LspSessionError::Backend(LspOutcomeCode::ServerMissing))
+        ));
+        pool.document_opened(&configured, "fn main() {}");
+        pool.document_changed(&unconfigured, "ignored");
+
+        assert_eq!(spawner.total_spawn_attempts(), 2);
+        assert!(pool.sessions.lock().unwrap().is_empty());
+        assert!(session.document_events().is_empty());
+    }
+
+    #[test]
+    fn opened_document_closes_only_in_its_resident_session() {
+        let workspace = member_workspace();
+        let spawner = FakeSpawner::new();
+        let member_session = FakeSession::new();
+        let standalone_session = FakeSession::new();
+        spawner.register("rust", Arc::clone(&member_session));
+        spawner.enqueue("rust", Arc::clone(&standalone_session));
+        let pool = SessionPool::with_spawner(
+            rust_config(),
+            workspace.path().to_path_buf(),
+            Arc::clone(&spawner) as Arc<dyn SessionSpawner>,
+            None,
+            Some(TEST_DIAGNOSTICS_DEADLINE),
+        );
+        let opened = RelativePath::new("crates/alpha/src/lib.rs");
+
+        pool.document_opened(&opened, "pub fn alpha() {}");
+        pool.document_closed(&RelativePath::new("tools/standalone/src/lib.rs"));
+        pool.document_closed(&opened);
+
+        assert_eq!(spawner.spawn_count("rust"), 1);
+        assert_eq!(
+            member_session.document_events(),
+            vec![
+                ("opened".to_owned(), opened.as_str().to_owned()),
+                ("closed".to_owned(), opened.as_str().to_owned()),
+            ]
+        );
+        assert!(standalone_session.document_events().is_empty());
+    }
+
+    #[test]
+    fn missing_or_untracked_document_close_is_a_no_op() {
+        let workspace = member_workspace();
+        let spawner = FakeSpawner::new();
+        let session = FakeSession::new();
+        spawner.register("rust", Arc::clone(&session));
+        let pool = SessionPool::with_spawner(
+            rust_config(),
+            workspace.path().to_path_buf(),
+            Arc::clone(&spawner) as Arc<dyn SessionSpawner>,
+            None,
+            Some(TEST_DIAGNOSTICS_DEADLINE),
+        );
+
+        pool.document_closed(&RelativePath::new("crates/alpha/src/unopened.rs"));
+        pool.document_opened(
+            &RelativePath::new("crates/alpha/src/opened.rs"),
+            "pub fn opened() {}",
+        );
+        pool.document_closed(&RelativePath::new("crates/beta/src/untracked.rs"));
+        pool.document_closed(&RelativePath::new("tools/standalone/src/untracked.rs"));
+
+        assert_eq!(spawner.spawn_count("rust"), 1);
+        assert_eq!(
+            session.document_events(),
+            vec![("opened".to_owned(), "crates/alpha/src/opened.rs".to_owned())]
+        );
     }
 
     #[test]
@@ -2173,18 +2539,21 @@ mod tests {
             spawned_pool.check_lsp(&RelativePath::new("src/main.rs"), "")
         });
 
-        started_rx
-            .recv()
-            .expect("spawn must enter its blocking I/O phase");
+        // Always release and join the worker before asserting the milestone. If
+        // an earlier RED stub panics before spawn, this makes the module command
+        // fail deterministically instead of leaving a waiter blocked forever.
+        let spawn_started = started_rx.recv_timeout(Duration::from_secs(1));
         let lock_was_released = pool.sessions.try_lock().is_ok();
-        release_tx.send(()).expect("release blocked spawn");
+        let _ = release_tx.send(());
+
+        let request_result = spawned_request.join();
+        spawn_started.expect("spawn must enter its blocking I/O phase");
 
         assert!(
             lock_was_released,
             "the session-pool lock must be released before spawn I/O blocks"
         );
-        spawned_request
-            .join()
+        request_result
             .expect("spawn request thread must not panic")
             .expect("released spawn must service the request");
     }
@@ -2240,7 +2609,7 @@ mod tests {
     }
 
     #[test]
-    fn f008_spawn_concurrent_loser_is_discarded_before_servicing_request() {
+    fn concurrent_member_requests_reuse_one_workspace_session() {
         struct RacingSpawner {
             barrier: Barrier,
             next: AtomicUsize,
@@ -2270,18 +2639,20 @@ mod tests {
             next: AtomicUsize::new(0),
             sessions: [Arc::clone(&first), Arc::clone(&second)],
         });
+        let workspace = member_workspace();
         let pool = Arc::new(SessionPool::with_spawner(
             rust_config(),
-            PathBuf::from("/workspace"),
+            workspace.path().to_path_buf(),
             spawner,
             None,
             Some(TEST_DIAGNOSTICS_DEADLINE),
         ));
 
-        let requests: Vec<_> = (0..2)
-            .map(|_| {
+        let requests: Vec<_> = ["crates/alpha/src/lib.rs", "crates/beta/src/lib.rs"]
+            .into_iter()
+            .map(|path| {
                 let pool = Arc::clone(&pool);
-                std::thread::spawn(move || pool.check_lsp(&RelativePath::new("src/main.rs"), ""))
+                std::thread::spawn(move || pool.check_lsp(&RelativePath::new(path), ""))
             })
             .collect();
         for request in requests {
@@ -2628,7 +2999,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_eviction_does_not_close_an_in_flight_session() {
+    fn concurrent_request_reuses_an_expired_but_active_session() {
         let first = FakeSession::new();
         let second = FakeSession::new();
         let (entered_tx, entered_rx) = mpsc::channel();
@@ -2670,6 +3041,269 @@ mod tests {
         assert_eq!(second.calls(), 0);
         release_tx.send(()).unwrap();
         in_flight.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn pool_activity_reaps_all_expired_sessions() {
+        let sweep_spawner = FakeSpawner::new();
+        sweep_spawner.register("rust", FakeSession::new());
+        sweep_spawner.register("go", FakeSession::new());
+        sweep_spawner.enqueue("go", FakeSession::new());
+        let mut sweep_config = multi_lang_config();
+        sweep_config.idle_timeout = Some(Duration::from_secs(30));
+        let sweep_pool = pool_with_spawner(sweep_config, sweep_spawner.clone());
+        let active_rust = sweep_pool
+            .get_or_spawn("rust", &RelativePath::new("src/lib.rs"))
+            .unwrap();
+        sweep_pool
+            .check_lsp(&RelativePath::new("cmd/main.go"), "")
+            .unwrap();
+        sweep_pool.backdate_last_used_for_test("rust", Duration::from_secs(60));
+        sweep_pool.backdate_last_used_for_test("go", Duration::from_secs(60));
+
+        sweep_pool
+            .check_lsp(&RelativePath::new("cmd/main.go"), "")
+            .unwrap();
+        assert_eq!(sweep_spawner.spawn_count("go"), 2);
+        assert!(
+            sweep_pool
+                .sessions
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|key| key.language == "rust"),
+            "an expired entry with an active lease must survive activity for another key"
+        );
+
+        drop(active_rust);
+        sweep_pool.backdate_last_used_for_test("rust", Duration::from_secs(60));
+        sweep_pool
+            .check_lsp(&RelativePath::new("cmd/main.go"), "")
+            .unwrap();
+        assert!(
+            !sweep_pool
+                .sessions
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|key| key.language == "rust"),
+            "activity for one key must reap an untouched expired entry"
+        );
+    }
+
+    fn rust_go_pool_without_idle_expiry() -> (SessionPool, Arc<FakeSession>) {
+        let rust = FakeSession::new();
+        let spawner = FakeSpawner::new();
+        spawner.register("rust", Arc::clone(&rust));
+        spawner.register("go", FakeSession::new());
+        (pool_with_spawner(multi_lang_config(), spawner), rust)
+    }
+
+    #[test]
+    fn activity_reaps_dead_sessions_without_idle_expiry() {
+        let (pool, rust) = rust_go_pool_without_idle_expiry();
+        pool.check_lsp(&RelativePath::new("src/lib.rs"), "")
+            .unwrap();
+        pool.check_lsp(&RelativePath::new("cmd/main.go"), "")
+            .unwrap();
+        rust.set_dead();
+
+        pool.check_lsp(&RelativePath::new("cmd/main.go"), "")
+            .unwrap();
+        assert!(
+            !pool
+                .sessions
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|key| key.language == "rust"),
+            "dead entries must be reaped even when idle expiry is disabled"
+        );
+    }
+
+    #[test]
+    fn activity_detaches_dead_sessions_with_outstanding_leases() {
+        let (pool, rust) = rust_go_pool_without_idle_expiry();
+        let dead_lease = pool
+            .get_or_spawn("rust", &RelativePath::new("src/lib.rs"))
+            .expect("the resident session must be leased before it dies");
+        pool.check_lsp(&RelativePath::new("cmd/main.go"), "")
+            .unwrap();
+        rust.set_dead();
+        pool.check_lsp(&RelativePath::new("cmd/main.go"), "")
+            .unwrap();
+        assert!(
+            !pool
+                .sessions
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|key| key.language == "rust"),
+            "a dead entry must detach even with an outstanding lease"
+        );
+        drop(dead_lease);
+    }
+
+    #[test]
+    fn existing_lookup_refreshes_last_used_only_on_acquisition() {
+        let existing_path = RelativePath::new("src/existing.rs");
+        let existing_key = SessionKey {
+            language: "rust".to_owned(),
+            root: PathBuf::from("/workspace"),
+        };
+        let existing_session = FakeSession::new();
+        let existing_pool =
+            pool_with_spawner(rust_config(), FakeSpawner::new() as Arc<dyn SessionSpawner>);
+        existing_pool.sessions.lock().unwrap().insert(
+            existing_key.clone(),
+            PoolEntry {
+                session: Arc::clone(&existing_session) as Arc<dyn PooledSession>,
+                last_used: Instant::now() - Duration::from_secs(1),
+                active_operations: Arc::new(AtomicUsize::new(0)),
+            },
+        );
+        let before = existing_pool.sessions.lock().unwrap()[&existing_key].last_used;
+        let lease = existing_pool
+            .existing_session_for_path(&existing_path)
+            .expect("a live resident session must be leased without spawning");
+        let acquired = existing_pool.sessions.lock().unwrap()[&existing_key].last_used;
+        assert!(
+            acquired > before,
+            "existing-only lookup must refresh last_used"
+        );
+        assert_eq!(
+            existing_pool.sessions.lock().unwrap()[&existing_key]
+                .active_operations
+                .load(Ordering::Acquire),
+            1,
+            "existing-only lookup must increment the selected lease count"
+        );
+        drop(lease);
+        let entry = &existing_pool.sessions.lock().unwrap()[&existing_key];
+        assert_eq!(entry.active_operations.load(Ordering::Acquire), 0);
+        assert_eq!(
+            entry.last_used, acquired,
+            "lease drop must not refresh last_used"
+        );
+    }
+
+    #[test]
+    fn watch_broadcast_drops_expired_sessions_outside_the_pool_lock() {
+        // The Drop handshake makes a lock-held drop fail promptly.
+        let watch_pool = pool_with_spawner(
+            LspConfig {
+                servers: rust_config().servers,
+                idle_timeout: Some(Duration::from_millis(1)),
+            },
+            FakeSpawner::new() as Arc<dyn SessionSpawner>,
+        );
+        let dropped = FakeSession::new();
+        let (drop_started_tx, drop_started_rx) = mpsc::channel();
+        let (drop_result_tx, drop_result_rx) = mpsc::channel();
+        dropped.probe_drop_with(drop_started_tx, drop_result_rx);
+        watch_pool.sessions.lock().unwrap().insert(
+            SessionKey {
+                language: "rust".to_owned(),
+                root: PathBuf::from("/untouched"),
+            },
+            PoolEntry {
+                session: Arc::clone(&dropped) as Arc<dyn PooledSession>,
+                last_used: Instant::now() - Duration::from_secs(1),
+                active_operations: Arc::new(AtomicUsize::new(0)),
+            },
+        );
+        drop(dropped);
+        std::thread::scope(|scope| {
+            let pool_ref = &watch_pool;
+            scope.spawn(move || {
+                let released = drop_started_rx
+                    .recv_timeout(Duration::from_secs(1))
+                    .map(|_| pool_ref.sessions.try_lock().is_ok())
+                    .unwrap_or(false);
+                drop_result_tx
+                    .send(released)
+                    .expect("evicted session must await its drop probe");
+            });
+            watch_pool.watched_file_changed("Cargo.toml", lsp_types::FileChangeType::CHANGED);
+        });
+        assert!(watch_pool.sessions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn fan_out_and_diagnostics_hold_leases_through_session_access() {
+        let watched = FakeSession::new();
+        let watched_replacement = FakeSession::new();
+        let watched_spawner = FakeSpawner::new();
+        watched_spawner.register("rust", Arc::clone(&watched));
+        watched_spawner.enqueue("rust", Arc::clone(&watched_replacement));
+        let mut watched_config = rust_config();
+        watched_config.idle_timeout = Some(Duration::from_secs(10));
+        let watched_pool = Arc::new(pool_with_spawner(
+            watched_config,
+            Arc::clone(&watched_spawner) as Arc<dyn SessionSpawner>,
+        ));
+        watched_pool
+            .check_lsp(&RelativePath::new("src/main.rs"), "")
+            .unwrap();
+
+        let (watched_entered_tx, watched_entered_rx) = mpsc::channel();
+        let (watched_release_tx, watched_release_rx) = mpsc::channel();
+        watched.block_next_watched_file_change(watched_entered_tx, watched_release_rx);
+        let dispatch_pool = Arc::clone(&watched_pool);
+        let dispatch = std::thread::spawn(move || {
+            dispatch_pool.watched_file_changed("src/main.rs", lsp_types::FileChangeType::CHANGED);
+        });
+        watched_entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("watch dispatch must enter the resident session");
+        watched_pool.backdate_last_used_for_test("rust", Duration::from_secs(20));
+        watched_pool
+            .check_lsp(&RelativePath::new("src/main.rs"), "")
+            .expect("pool activity must retain a session handling watch fan-out");
+        let watched_spawn_count = watched_spawner.spawn_count("rust");
+        let watched_replacement_calls = watched_replacement.calls();
+        watched_release_tx.send(()).unwrap();
+        dispatch.join().unwrap();
+
+        assert_eq!(watched_spawn_count, 1);
+        assert_eq!(watched_replacement_calls, 0);
+
+        let diagnostics = FakeSession::new();
+        let diagnostics_replacement = FakeSession::new();
+        let diagnostics_spawner = FakeSpawner::new();
+        diagnostics_spawner.register("rust", Arc::clone(&diagnostics));
+        diagnostics_spawner.enqueue("rust", Arc::clone(&diagnostics_replacement));
+        let mut diagnostics_config = rust_config();
+        diagnostics_config.idle_timeout = Some(Duration::from_secs(10));
+        let diagnostics_pool = Arc::new(pool_with_spawner(
+            diagnostics_config,
+            Arc::clone(&diagnostics_spawner) as Arc<dyn SessionSpawner>,
+        ));
+        diagnostics_pool
+            .check_lsp(&RelativePath::new("src/main.rs"), "")
+            .unwrap();
+
+        let (diagnostics_entered_tx, diagnostics_entered_rx) = mpsc::channel();
+        let (diagnostics_release_tx, diagnostics_release_rx) = mpsc::channel();
+        diagnostics.block_next_diagnostics_read(diagnostics_entered_tx, diagnostics_release_rx);
+        let read_pool = Arc::clone(&diagnostics_pool);
+        let read = std::thread::spawn(move || {
+            read_pool.diagnostics_for_uri("file:///workspace/src/main.rs")
+        });
+        diagnostics_entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("diagnostics read must enter the resident session");
+        diagnostics_pool.backdate_last_used_for_test("rust", Duration::from_secs(20));
+        diagnostics_pool
+            .check_lsp(&RelativePath::new("src/main.rs"), "")
+            .expect("pool activity must retain a session serving diagnostics");
+        let diagnostics_spawn_count = diagnostics_spawner.spawn_count("rust");
+        let diagnostics_replacement_calls = diagnostics_replacement.calls();
+        diagnostics_release_tx.send(()).unwrap();
+        read.join().unwrap();
+
+        assert_eq!(diagnostics_spawn_count, 1);
+        assert_eq!(diagnostics_replacement_calls, 0);
     }
 
     // Multi-language routing.
