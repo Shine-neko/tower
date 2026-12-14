@@ -381,6 +381,10 @@ result rather than a transport error.
 | `tower_fmt_format` | Enqueue format jobs; `{path}` formats one file, `{}` formats all indexed files. Returns `{requested, accepted, dropped}` immediately — does **not** wait for completion. |
 
 <!-- zpm:mcp:start -->
+## ZPM MCP Usage
+
+Use ZPM's Prolog-backed memory to retain project knowledge, query relationships, and reason about dependencies.
+
 | Intent | ZPM MCP |
 | --- | --- |
 | Echo back the input message | echo |
