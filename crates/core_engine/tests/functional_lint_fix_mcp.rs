@@ -290,7 +290,9 @@ if {{ [ "{}" = extraction ] && [ "$count" = 1 ]; }} || {{ [ "{}" = verification 
   echo $! > "{}"
   wait
 fi
-if [ $((count % 2)) = 1 ]; then
+# Only the first extraction can suggest an edit. Verification runs after
+# the write, so replaying the original byte range would corrupt the source.
+if [ "$count" = 1 ]; then
   printf '%s\n' '{{"reason":"compiler-message","message":{{"message":"STDOUT_SENTINEL","level":"warning","code":{{"code":"fixture::replace"}},"spans":[{{"file_name":"src/main.rs","is_primary":true,"line_start":1,"column_start":1,"line_end":1,"column_end":5,"byte_start":0,"byte_end":4,"suggested_replacement":"yep","applicability":"MachineApplicable"}}]}}}}'
 fi
 "#,
@@ -305,10 +307,8 @@ fi
         );
         workspace.write_lint_config_with_format(&script, &["rs"], "rustc-json", "append", None);
         let host_timeout = configure_lint_timeout_and_host_budget(&workspace, Some(1));
-        workspace.write_file(
-            "src/main.rs",
-            "nope /* SOURCE_SENTINEL STDIN_SENTINEL DIAGNOSTICS_SENTINEL ARGV_SENTINEL ENVIRONMENT_SENTINEL */\n",
-        );
+        let source = "nope /* SOURCE_SENTINEL STDIN_SENTINEL DIAGNOSTICS_SENTINEL ARGV_SENTINEL ENVIRONMENT_SENTINEL */\n";
+        workspace.write_file("src/main.rs", source);
 
         let host_call_log = lint_support::HostCallLog::default();
         let (timeout_payload, recovery_payload) = block_on(async {
@@ -368,14 +368,23 @@ fi
         }
         assert!(
             recovery_payload.get("error").is_none(),
-            "same-sidecar recovery"
+            "same-sidecar recovery after {timeout_stage} failed: {}",
+            recovery_payload["error"]["code"]
         );
+        assert_eq!(recovery_payload["files_changed"], 0, "{timeout_stage}");
+        assert_eq!(recovery_payload["fixes_applied"], 0, "{timeout_stage}");
         let stages = fs::read_to_string(workspace.root().join(".tower/fix-stages"))
             .expect("read ordered stage evidence");
-        if timeout_stage == "verification" {
-            assert!(stages.starts_with("1\n2\n"));
+        let expected = if timeout_stage == "verification" {
+            assert_eq!(stages, "1\n2\n3\n");
+            source.replacen("nope", "yep", 1)
         } else {
-            assert!(stages.starts_with("1\n"));
-        }
+            assert_eq!(stages, "1\n2\n");
+            source.to_owned()
+        };
+        assert_eq!(
+            fs::read_to_string(workspace.root().join("src/main.rs")).expect("read source"),
+            expected
+        );
     }
 }

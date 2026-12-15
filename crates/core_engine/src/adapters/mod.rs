@@ -37,6 +37,7 @@ pub mod in_memory_ast_index;
 pub mod in_memory_code_intel;
 pub mod in_memory_fs;
 pub mod in_memory_storage;
+pub mod instructions;
 /// MCP JSON-RPC 2.0 stdio transport (spec 10a).
 ///
 /// Protocol plumbing only — tool handlers live in spec 10b, extension tool

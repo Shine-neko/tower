@@ -239,7 +239,7 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
 /// Independently authored snapshot of the public native-tool inventory.  Keep
 /// this separate from `NativeToolRegistry::descriptors()` so consolidation
 /// cannot silently alter an existing name, description, order, or schema.
-fn expected_native_tool_descriptions() -> Vec<ToolDesc> {
+pub(super) fn expected_native_tool_descriptions() -> Vec<ToolDesc> {
     vec![
         ToolDesc { name: "tower_find_file".into(), description: "Find files in the workspace whose path matches the query string.".into(), input_schema: json!({"type":"object","properties":{"query":{"type":"string","description":"Substring or fuzzy query to match against file paths."},"scope":{"type":"object","properties":{"workspace":{"type":"boolean"},"dependencies":{"type":"boolean"}},"required":["workspace","dependencies"],"additionalProperties":false}},"required":["query"],"examples":[{"query":"client","scope":{"workspace":true,"dependencies":false}},{"query":"client","scope":{"workspace":false,"dependencies":true}}]}) },
         ToolDesc { name: "tower_list_dir".into(), description: "List indexed files and synthesized directories under a workspace-relative path.".into(), input_schema: json!({"type":"object","properties":{"path":{"type":"string","description":"Workspace-relative directory path to list."},"recursive":{"type":"boolean","description":"When true, include descendants rather than only direct children."},"max_depth":{"type":"integer","minimum":1,"description":"Optional positive recursion depth limit; valid only when recursive is true."}},"required":["path"]}) },

@@ -490,11 +490,12 @@ fn tools_list_returns_native_tools_with_schemas() {
         );
 
         let names: Vec<&str> = result.tools.iter().map(|t| t.name.as_ref()).collect();
-        let registry_names = native_registry_tool_names(empty_state());
+        let mut registry_names = native_registry_tool_names(empty_state());
+        registry_names.sort();
         let registry_actual: Vec<&str> = registry_names.iter().map(String::as_str).collect();
         assert_eq!(
             names, registry_actual,
-            "integration tools/list must publish the same ordered names as NativeToolRegistry::list"
+            "integration tools/list must publish every native registry name in public-name order"
         );
 
         for expected_name in EXPECTED_NATIVE_TOOL_NAMES {

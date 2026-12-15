@@ -12,7 +12,9 @@ use std::{
 use extension_protocol::{Capability, InitResult};
 use serde_json::{Value, json};
 
-const FRAME_TIMEOUT: Duration = Duration::from_secs(2);
+// Allow for process scheduling and SQLite I/O beyond the fixture's 2s search
+// budget. The sidecar enforces operation deadlines and reports them in frames.
+const FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 const NEGATIVE_WINDOW: Duration = Duration::from_millis(150);
 const PUBLIC_TOOLS: [&str; 4] = [
     "semantic_reindex",
@@ -87,15 +89,19 @@ impl SemanticChild {
         self.stdin.flush().expect("flush semantic protocol frame");
     }
 
-    fn recv(&self) -> Value {
+    #[track_caller]
+    fn recv(&self, request_id: u64) -> Value {
         self.frames
             .recv_timeout(FRAME_TIMEOUT)
-            .expect("semantic sidecar must emit a frame before the deadline")
+            .unwrap_or_else(|error| {
+                panic!("semantic frame for request {request_id} (limit {FRAME_TIMEOUT:?}): {error}")
+            })
     }
 
+    #[track_caller]
     fn recv_response(&mut self, request_id: u64) -> Value {
         loop {
-            let frame = self.recv();
+            let frame = self.recv(request_id);
             if frame.get("method").is_some() {
                 self.answer_host_call(&frame);
                 continue;
@@ -596,7 +602,7 @@ fn host_frames_are_preserved_while_awaiting_provider_host_calls() {
         "deliverEvent",
         json!({"type":"FileIndexed","file_id":1,"path":"src/lib.rs"}),
     );
-    let held_host_call = child.recv();
+    let held_host_call = child.recv(snapshot_id);
     assert_eq!(held_host_call["method"], "workspace/readFile");
     let live_id = child.send(
         "deliverEvent",

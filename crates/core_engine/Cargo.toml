@@ -42,6 +42,7 @@ agent_memory_extension = { path = "../../extensions/agent_memory" }
 
 [dependencies]
 tokio-util = { version = "0.7.18", features = ["codec"] }
+thiserror = "2"
 
 # Decision: extension_protocol provides the ExtensionManifest, ExtensionFault,
 # ToolDecl, EventKind, and Event types used by the domain extension host (spec 22).
