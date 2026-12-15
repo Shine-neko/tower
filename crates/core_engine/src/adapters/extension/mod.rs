@@ -51,6 +51,7 @@
 
 pub mod discovery;
 pub mod host_deps;
+pub mod package;
 pub mod path_validation;
 pub mod sidecar;
 pub mod supervisor;
@@ -66,6 +67,7 @@ pub use discovery::{
     load_extensions_into_shared_registry, resolve_extension_dirs,
 };
 pub use host_deps::HostDeps;
+pub use package::ExternalPackageError;
 pub use sidecar::SidecarHostAdapter;
 pub use supervisor::ExtensionSupervisor;
 

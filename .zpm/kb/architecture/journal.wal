@@ -306,3 +306,37 @@
 {"ts":1797161764,"op":"assert","clause":"arch_convention('conv_claim_cap_before_candidate_demand', 'domain text search', 'check and atomically claim the shared result cap before requesting the next candidate', 'feature_144_capped_text_search_without_collecting_ma')"}
 {"ts":1797161764,"op":"retractall","clause":"arch_convention('conv_search_benchmark_isolated_release_cases', _, _, _, _, _)"}
 {"ts":1797161764,"op":"assert","clause":"arch_convention('conv_search_benchmark_isolated_release_cases', 'text-search release benchmark', 'run each release and scenario in an isolated workspace and daemon, validate structured result parity before accepting metrics, and keep the benchmark opt-in', 'feature_144_capped_text_search_without_collecting_ma')"}
+{"ts":1797432223,"op":"retractall","clause":"arch_component(_,_,_,'feature_142_cli_for_developing_extensions_outside_')"}
+{"ts":1797432224,"op":"retractall","clause":"arch_port(_,_,'feature_142_cli_for_developing_extensions_outside_')"}
+{"ts":1797432224,"op":"retractall","clause":"arch_decision(_,_,_,_,'feature_142_cli_for_developing_extensions_outside_')"}
+{"ts":1797432224,"op":"retractall","clause":"arch_convention(_,_,_,'feature_142_cli_for_developing_extensions_outside_')"}
+{"ts":1797432224,"op":"retractall","clause":"arch_adr(_,_,'feature_142_cli_for_developing_extensions_outside_')"}
+{"ts":1797432224,"op":"retractall","clause":"arch_feature('feature_142_cli_for_developing_extensions_outside_',_,_)"}
+{"ts":1797432224,"op":"retractall","clause":"arch_component('adapters', _, _, _)"}
+{"ts":1797432224,"op":"assert","clause":"arch_component('adapters', infrastructure, '', 'feature_142_cli_for_developing_extensions_outside_')"}
+{"ts":1797432224,"op":"retractall","clause":"arch_component('extension', _, _, _)"}
+{"ts":1797432224,"op":"assert","clause":"arch_component('extension', infrastructure, '', 'feature_142_cli_for_developing_extensions_outside_')"}
+{"ts":1797432225,"op":"retractall","clause":"arch_component('config', _, _, _)"}
+{"ts":1797432225,"op":"assert","clause":"arch_component('config', infrastructure, '', 'feature_142_cli_for_developing_extensions_outside_')"}
+{"ts":1797432225,"op":"retractall","clause":"arch_component('daemon', _, _, _)"}
+{"ts":1797432225,"op":"assert","clause":"arch_component('daemon', infrastructure, '', 'feature_142_cli_for_developing_extensions_outside_')"}
+{"ts":1797432225,"op":"retractall","clause":"arch_component('fs', _, _, _)"}
+{"ts":1797432225,"op":"assert","clause":"arch_component('fs', infrastructure, '', 'feature_142_cli_for_developing_extensions_outside_')"}
+{"ts":1797432225,"op":"retractall","clause":"arch_component('instructions', _, _, _)"}
+{"ts":1797432225,"op":"assert","clause":"arch_component('instructions', infrastructure, '', 'feature_142_cli_for_developing_extensions_outside_')"}
+{"ts":1797432225,"op":"retractall","clause":"arch_component('mcp', _, _, _)"}
+{"ts":1797432225,"op":"assert","clause":"arch_component('mcp', infrastructure, '', 'feature_142_cli_for_developing_extensions_outside_')"}
+{"ts":1797432225,"op":"retractall","clause":"arch_decision('dec_extension_links_config_backed', _, _, _, _, _)"}
+{"ts":1797432225,"op":"assert","clause":"arch_decision('dec_extension_links_config_backed', 'external extension linking', 'persist canonical package roots in workspace extensions linked config instead of copying binaries or creating a symlink registry', 'keeps links idempotent and lets a rebuilt package be rediscovered after restart without reinstalling, while retaining strict validation for explicitly linked packages', 'feature_142_cli_for_developing_extensions_outside_th')"}
+{"ts":1797432226,"op":"retractall","clause":"arch_decision('dec_extension_restart_activation', _, _, _, _)"}
+{"ts":1797432226,"op":"assert","clause":"arch_decision('dec_extension_restart_activation', 'linked extension activation', 'make daemon restart the activation boundary for linked extensions', 'avoids coupling linking to daemon lifecycle or hot reload and ensures startup revalidates packages before advertising tools', 'feature_142_cli_for_developing_extensions_outside_th')"}
+{"ts":1797432226,"op":"retractall","clause":"arch_decision('dec_linked_discovery_precedence', _, _, _, _)"}
+{"ts":1797432226,"op":"assert","clause":"arch_decision('dec_linked_discovery_precedence', 'linked extension discovery', 'reserve installed extension winners and admit only the first valid non-conflicting linked package in configuration order', 'isolates stale or conflicting links without changing working installed discovery', 'feature_142_cli_for_developing_extensions_outside_th')"}
+{"ts":1797432226,"op":"retractall","clause":"arch_convention('conv_shared_extension_package_loader', _, _, _)"}
+{"ts":1797432226,"op":"assert","clause":"arch_convention('conv_shared_extension_package_loader', 'extension package validation', 'use one canonical manifest and package loader for check link and linked discovery', 'feature_142_cli_for_developing_extensions_outside_th')"}
+{"ts":1797432226,"op":"retractall","clause":"arch_convention('conv_extension_validation_no_launch', _, _, _)"}
+{"ts":1797432226,"op":"assert","clause":"arch_convention('conv_extension_validation_no_launch', 'extension package validation', 'validate executable containment canonical resolution regular-file status and execute permission without spawning the sidecar', 'feature_142_cli_for_developing_extensions_outside_th')"}
+{"ts":1797432226,"op":"retractall","clause":"arch_convention('conv_extension_link_atomicity', _, _, _)"}
+{"ts":1797432226,"op":"assert","clause":"arch_convention('conv_extension_link_atomicity', 'extension scaffolding and link persistence', 'stage complete generated projects and atomically replace workspace configuration only after validation and durable writes succeed', 'feature_142_cli_for_developing_extensions_outside_th')"}
+{"ts":1797432226,"op":"retractall","clause":"arch_convention('conv_extension_cli_redaction', _, _, _)"}
+{"ts":1797432226,"op":"assert","clause":"arch_convention('conv_extension_cli_redaction', 'extension CLI diagnostics', 'map handler failures to stable actionable diagnostics without exposing package paths workspace paths or underlying error text', 'feature_142_cli_for_developing_extensions_outside_th')"}

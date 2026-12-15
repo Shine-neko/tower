@@ -6,7 +6,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustix::fs::{CWD, Mode, OFlags, RenameFlags};
+use rustix::fs::{Mode, OFlags};
 use thiserror::Error;
 
 use super::document::{
@@ -394,8 +394,7 @@ impl InstructionFs for RealInstructionFs {
         to: &Path,
         _step: NamespaceTransition,
     ) -> io::Result<()> {
-        rustix::fs::renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)
-            .map_err(io::Error::from)
+        crate::adapters::fs::rename_noreplace(from, to)
     }
 
     fn remove_owned(&self, sibling: &Path) -> io::Result<()> {

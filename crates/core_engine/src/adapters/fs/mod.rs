@@ -71,7 +71,7 @@ pub mod path_exclusion;
 mod real_fs;
 pub mod scan;
 
-pub(crate) use atomic::durable_write;
+pub(crate) use atomic::{durable_write, rename_noreplace};
 
 pub use dependency_source::{DependencyScanError, FsDependencySource};
 pub use path_exclusion::WorkspacePathExclusion;
