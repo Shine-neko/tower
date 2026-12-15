@@ -91,6 +91,25 @@ prevents startup and requires manual migration. `tower init` never overwrites an
 existing configuration or ignore file; see
 [Configuration](https://docs.awf-project.ai/tower/user-guide/workspace-configuration/) for the schema and migration steps.
 
+After scaffolding succeeds, `tower init` also synchronizes concise Tower MCP guidance in one
+root-level agent instruction file. It updates `AGENTS.md` when present, otherwise `CLAUDE.md` when
+present, and otherwise creates `AGENTS.md`. Only Tower's marked guidance block is replaced; the
+rest of the selected file and the unselected instruction file are preserved. To refresh guidance
+without creating or changing `.towerignore` or `.tower/config.toml`, run:
+
+```bash
+tower init --sync-instructions
+```
+
+If synchronization fails after scaffolding, the completed scaffold is preserved; correct the
+instruction target and rerun the same command to recover.
+
+### CLI Flags
+
+| Flag                  | Description                                                                                   |
+| --------------------- | --------------------------------------------------------------------------------------------- |
+| `--sync-instructions` | With `tower init`, refresh agent guidance only; does not create or modify Tower config files. |
+
 A workspace configuration is not the only source. Tower also reads a user-level file,
 `$XDG_CONFIG_HOME/tower/config.toml`, so a default set once applies to every workspace. When
 `XDG_CONFIG_HOME` is unset, empty, or relative, Tower reads `~/.config/tower/config.toml` instead. A

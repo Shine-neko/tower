@@ -37,7 +37,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -50,6 +49,10 @@ use crate::adapters::daemon::{
 };
 use crate::adapters::mcp::native_tools::{EngineState, NativeToolRegistry};
 use crate::adapters::mcp::registry::ToolRegistry;
+use crate::adapters::mcp::tool_catalog::{
+    ExtensionToolCandidate, owns_shortened_public_name, project_public_tools,
+    public_extension_tool_name,
+};
 use crate::adapters::mcp::types::{
     CapabilityInitializationFailed, CapabilityStopping, CapabilityUnavailable,
     InitializationPending, capability_initialization_failed_error, capability_stopping_error,
@@ -60,21 +63,6 @@ use crate::adapters::watcher::RenameCoordinator;
 use crate::domain::extension_host::{ExtensionRegistry, InvokeError};
 
 const CATCH_UP_FENCE_TOOL: &str = "_tower_catch_up_fence";
-
-fn public_extension_tool_name(extension: &str, tool: &str) -> String {
-    if (extension == "semantic_context" && tool.starts_with("semantic_"))
-        || (extension == "agent_memory" && tool.starts_with("memory_"))
-    {
-        format!("tower_{tool}")
-    } else {
-        format!("tower_{extension}_{tool}")
-    }
-}
-
-fn owns_shortened_public_name(extension: &str, tool: &str) -> bool {
-    (extension == "semantic_context" && tool.starts_with("semantic_"))
-        || (extension == "agent_memory" && tool.starts_with("memory_"))
-}
 
 // ── ExtensionMergedRegistry ───────────────────────────────────────────────────
 
@@ -138,7 +126,7 @@ impl ToolRegistry for ReadinessAwareRegistry {
 
     fn list(&self) -> Vec<ToolDesc> {
         let Some(prepared) = self.context.prepared_if_available() else {
-            return NativeToolRegistry::descriptions();
+            return project_public_tools(NativeToolRegistry::descriptions(), Vec::new());
         };
         ExtensionMergedRegistry::with_readiness(
             prepared.state(),
@@ -344,11 +332,6 @@ impl ToolRegistry for ExtensionMergedRegistry {
     /// Called once per `tools/list` request; no caching. Adding or removing
     /// extensions is reflected immediately in the next `list()` call.
     fn list(&self) -> Vec<ToolDesc> {
-        let mut tools = self.native.list();
-        let mut published_names = tools
-            .iter()
-            .map(|tool| tool.name.clone())
-            .collect::<HashSet<_>>();
         let readiness_snapshot = self
             .readiness
             .as_ref()
@@ -360,32 +343,25 @@ impl ToolRegistry for ExtensionMergedRegistry {
             .read()
             .unwrap_or_else(|poison| poison.into_inner());
 
-        let mut declarations = host_guard.declared_tools();
-        declarations
-            .sort_by_key(|(ext_id, tool)| !owns_shortened_public_name(ext_id.as_str(), &tool.name));
-        for (ext_id, tool_decl) in declarations {
-            if tool_decl.name == CATCH_UP_FENCE_TOOL {
-                continue;
-            }
-            if let (Some(gate), Some(snapshot)) = (&self.readiness, &readiness_snapshot)
-                && !Self::extension_is_visible(gate, snapshot, &ext_id, &tool_decl.name)
-            {
-                continue;
-            }
-            let namespaced_name = public_extension_tool_name(ext_id.as_str(), &tool_decl.name);
-            if !published_names.insert(namespaced_name.clone()) {
-                continue;
-            }
-            let input_schema = serde_json::from_str::<JsonValue>(&tool_decl.schema_json)
-                .unwrap_or_else(|_| serde_json::json!({}));
-            tools.push(ToolDesc {
-                name: namespaced_name,
-                description: tool_decl.description.clone(),
-                input_schema,
-            });
-        }
+        let extensions = host_guard
+            .declared_tools()
+            .into_iter()
+            .map(|(extension_id, declaration)| {
+                let eligible = match (&self.readiness, &readiness_snapshot) {
+                    (Some(gate), Some(snapshot)) => {
+                        Self::extension_is_visible(gate, snapshot, &extension_id, &declaration.name)
+                    }
+                    _ => true,
+                };
+                ExtensionToolCandidate {
+                    extension_id,
+                    declaration,
+                    eligible,
+                }
+            })
+            .collect();
 
-        tools
+        project_public_tools(self.native.list(), extensions)
     }
 
     /// Dispatch a tool call.
@@ -433,42 +409,59 @@ impl ToolRegistry for ExtensionMergedRegistry {
             .declared_tools();
         declarations
             .sort_by_key(|(ext_id, tool)| !owns_shortened_public_name(ext_id.as_str(), &tool.name));
-        for (ext_id, tool_decl) in declarations {
-            if tool_decl.name == CATCH_UP_FENCE_TOOL {
-                continue;
-            }
-            if public_extension_tool_name(ext_id.as_str(), &tool_decl.name) == name {
-                let _permit = if let Some(gate) = &self.readiness {
-                    let dependencies = if gate
-                        .dependency_policy
-                        .is_readiness_control(&ext_id, &tool_decl.name)
-                    {
-                        Vec::new()
-                    } else {
-                        gate.dependency_policy
-                            .dependency_for(&ext_id)
-                            .into_iter()
-                            .collect()
-                    };
-                    Some(
-                        gate.controller
-                            .admit_dispatch(&dependencies, gate.preparation_timeout)
-                            .map_err(map_workspace_wait_error)?,
-                    )
+        let readiness_snapshot = self
+            .readiness
+            .as_ref()
+            .map(|gate| gate.controller.snapshot());
+        let visible_match = declarations.iter().position(|(ext_id, tool_decl)| {
+            tool_decl.name != CATCH_UP_FENCE_TOOL
+                && public_extension_tool_name(ext_id.as_str(), &tool_decl.name) == name
+                && match (&self.readiness, &readiness_snapshot) {
+                    (Some(gate), Some(snapshot)) => {
+                        Self::extension_is_visible(gate, snapshot, ext_id, &tool_decl.name)
+                    }
+                    _ => true,
+                }
+        });
+        let selected = visible_match.or_else(|| {
+            declarations.iter().position(|(ext_id, tool_decl)| {
+                tool_decl.name != CATCH_UP_FENCE_TOOL
+                    && public_extension_tool_name(ext_id.as_str(), &tool_decl.name) == name
+            })
+        });
+        if let Some(selected) = selected
+            && let Some((ext_id, tool_decl)) = declarations.into_iter().nth(selected)
+        {
+            let _permit = if let Some(gate) = &self.readiness {
+                let dependencies = if gate
+                    .dependency_policy
+                    .is_readiness_control(&ext_id, &tool_decl.name)
+                {
+                    Vec::new()
                 } else {
-                    None
+                    gate.dependency_policy
+                        .dependency_for(&ext_id)
+                        .into_iter()
+                        .collect()
                 };
-                let extension_name = ext_id.as_str().to_owned();
-                let tool_name = tool_decl.name.clone();
-                return self
-                    .extension_host
-                    .read()
-                    .unwrap_or_else(|poison| poison.into_inner())
-                    .invoke_extension(&ext_id, &tool_decl.name, args, cancellation)
-                    .map_err(|error| {
-                        invoke_error_to_tool_error_for_extension(&extension_name, &tool_name, error)
-                    });
-            }
+                Some(
+                    gate.controller
+                        .admit_dispatch(&dependencies, gate.preparation_timeout)
+                        .map_err(map_workspace_wait_error)?,
+                )
+            } else {
+                None
+            };
+            let extension_name = ext_id.as_str().to_owned();
+            let tool_name = tool_decl.name.clone();
+            return self
+                .extension_host
+                .read()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .invoke_extension(&ext_id, &tool_decl.name, args, cancellation)
+                .map_err(|error| {
+                    invoke_error_to_tool_error_for_extension(&extension_name, &tool_name, error)
+                });
         }
         Err(ToolError::NotFound(name.to_owned()))
     }
@@ -696,6 +689,34 @@ mod tests {
             description: format!("Tool {name}"),
             schema_json: "{}".to_owned(),
         }
+    }
+
+    fn expected_tool(
+        public_name: &str,
+        declaration: &ToolDecl,
+    ) -> crate::adapters::mcp::types::ToolDesc {
+        crate::adapters::mcp::types::ToolDesc {
+            name: public_name.to_owned(),
+            description: declaration.description.clone(),
+            input_schema: serde_json::from_str(&declaration.schema_json)
+                .unwrap_or_else(|_| json!({})),
+        }
+    }
+
+    fn expected_public_list(
+        extensions: impl IntoIterator<Item = crate::adapters::mcp::types::ToolDesc>,
+    ) -> Vec<crate::adapters::mcp::types::ToolDesc> {
+        let mut expected = crate::adapters::mcp::tests::expected_native_tool_descriptions();
+        assert_eq!(
+            expected
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            EXPECTED_NATIVE_TOOL_NAMES
+        );
+        expected.extend(extensions);
+        expected.sort_by(|left, right| left.name.cmp(&right.name));
+        expected
     }
 
     type TestDispatch = dyn FnMut(&str, JsonValue) -> Result<JsonValue, ExtensionCallError> + Send;
@@ -1058,11 +1079,7 @@ mod tests {
             Some(Duration::ZERO),
         );
 
-        let tools = registry.list();
-        for expected in EXPECTED_NATIVE_TOOL_NAMES {
-            assert!(tools.iter().any(|tool| tool.name == expected));
-        }
-        assert!(!tools.iter().any(|tool| tool.name == "tower_ast_outline"));
+        assert_eq!(registry.list(), expected_public_list([]));
     }
 
     #[test]
@@ -1075,13 +1092,11 @@ mod tests {
             Duration::ZERO,
         );
 
-        let names = registry
-            .list()
-            .into_iter()
-            .map(|tool| tool.name)
-            .collect::<Vec<_>>();
-        assert!(names.iter().any(|name| name == "tower_slow_probe_catch_up"));
-        assert!(!names.iter().any(|name| name.contains(CATCH_UP_FENCE_TOOL)));
+        let probe = make_tool("probe_catch_up");
+        assert_eq!(
+            registry.list(),
+            expected_public_list([expected_tool("tower_slow_probe_catch_up", &probe)])
+        );
     }
 
     #[test]
@@ -1093,23 +1108,17 @@ mod tests {
             &[],
             Duration::ZERO,
         );
-        assert!(
-            !ast_registry
-                .list()
-                .iter()
-                .any(|tool| tool.name == "tower_ast_outline")
-        );
+        assert_eq!(ast_registry.list(), expected_public_list([]));
         ast_readiness
             .transition_extension(
                 &crate::domain::extension_host::ExtensionId::new("ast"),
                 CapabilityReadiness::Ready,
             )
             .unwrap();
-        assert!(
-            ast_registry
-                .list()
-                .iter()
-                .any(|tool| tool.name == "tower_ast_outline")
+        let outline = make_tool("outline");
+        assert_eq!(
+            ast_registry.list(),
+            expected_public_list([expected_tool("tower_ast_outline", &outline)])
         );
 
         let (lsp_registry, _, _) = readiness_registry(
@@ -1119,11 +1128,73 @@ mod tests {
             &[],
             Duration::ZERO,
         );
-        assert!(
-            !lsp_registry
-                .list()
-                .iter()
-                .any(|tool| tool.name == "tower_lsp_hover")
+        assert_eq!(lsp_registry.list(), expected_public_list([]));
+    }
+
+    #[test]
+    fn readiness_dispatch_uses_the_visible_collision_owner() {
+        let extension_host = empty_ext_registry();
+        {
+            let mut extensions = extension_host.write().unwrap();
+            extensions
+                .register(Box::new(TestExtension::identity(
+                    "semantic_context",
+                    vec![make_tool("semantic_search")],
+                )))
+                .unwrap();
+            extensions
+                .register(Box::new(TestExtension::identity(
+                    "semantic",
+                    vec![make_tool("search")],
+                )))
+                .unwrap();
+        }
+        let hidden = crate::domain::extension_host::ExtensionId::new("semantic_context");
+        let visible = crate::domain::extension_host::ExtensionId::new("semantic");
+        let readiness = Arc::new(ReadinessController::new(1));
+        readiness
+            .register_extension(hidden.clone(), CapabilityDependency::SemanticContext)
+            .unwrap();
+        readiness
+            .register_extension(visible.clone(), CapabilityDependency::Ast)
+            .unwrap();
+        readiness
+            .transition_extension(&visible, CapabilityReadiness::Ready)
+            .unwrap();
+        let policy = Arc::new(ExtensionDependencyPolicy::new(
+            HashMap::from([
+                (hidden, CapabilityDependency::SemanticContext),
+                (visible, CapabilityDependency::Ast),
+            ]),
+            HashMap::new(),
+        ));
+        let mut registry = ExtensionMergedRegistry::with_readiness(
+            empty_engine_state(),
+            extension_host,
+            Arc::new(crate::adapters::watcher::RenameCoordinator::default()),
+            readiness,
+            policy,
+            Some(Duration::ZERO),
+        );
+
+        let advertised = registry
+            .list()
+            .into_iter()
+            .filter(|tool| tool.name == "tower_semantic_search")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            advertised,
+            vec![expected_tool("tower_semantic_search", &make_tool("search"))]
+        );
+        assert_eq!(
+            registry
+                .call(
+                    "tower_semantic_search",
+                    JsonValue::Null,
+                    &crate::domain::NeverCancelled,
+                )
+                .unwrap(),
+            JsonValue::String("semantic".to_owned())
         );
     }
 
@@ -1549,17 +1620,28 @@ mod tests {
             )))
             .expect("register semantic manifest");
         let merged = ExtensionMergedRegistry::new(empty_engine_state(), extension_host);
-        let semantic: Vec<_> = merged
-            .list()
-            .into_iter()
-            .filter(|tool| tool.name.starts_with("tower_semantic_"))
-            .collect();
         let expected_public_names = [
-            "tower_semantic_reindex",
-            "tower_semantic_search",
-            "tower_semantic_related_files",
             "tower_semantic_context_for_task",
+            "tower_semantic_reindex",
+            "tower_semantic_related_files",
+            "tower_semantic_search",
         ];
+        let expected_semantic = expected_public_names
+            .iter()
+            .map(|public_name| {
+                let local_name = public_name.trim_start_matches("tower_");
+                let declared = public_tools
+                    .iter()
+                    .find(|tool| tool.name == local_name)
+                    .unwrap();
+                expected_tool(public_name, declared)
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            merged.list(),
+            expected_public_list(expected_semantic.clone())
+        );
 
         let host_call_dependencies = Arc::new(AtomicUsize::new(0));
         let deps = host_call_deps(Arc::clone(&host_call_dependencies));
@@ -1587,20 +1669,12 @@ mod tests {
         );
 
         assert_eq!(
-            semantic
+            expected_semantic
                 .iter()
                 .map(|tool| tool.name.as_str())
                 .collect::<Vec<_>>(),
             expected_public_names
         );
-        for (actual, declared) in semantic.iter().zip(public_tools) {
-            assert_eq!(actual.description, declared.description);
-            assert_eq!(
-                actual.input_schema,
-                serde_json::from_str::<JsonValue>(&declared.schema_json)
-                    .expect("semantic schema is valid JSON")
-            );
-        }
     }
 
     #[test]
@@ -1910,37 +1984,23 @@ mod tests {
     #[test]
     fn extension_tool_appears_in_list_with_tower_prefix() {
         let reg = merged_with_echo_extension("ast", "outline");
-        let tools = reg.list();
+        let outline = make_tool("outline");
 
-        // Must contain the namespaced extension tool.
-        let ext_tool = tools
-            .iter()
-            .find(|t| t.name == "tower_ast_outline")
-            .expect("tower_ast_outline must be in the list");
-        assert_eq!(ext_tool.description, "Tool outline");
+        assert_eq!(
+            reg.list(),
+            expected_public_list([expected_tool("tower_ast_outline", &outline)])
+        );
     }
 
     /// EV1: Extension tools appear alongside all native tools.
     #[test]
     fn extension_tools_coexist_with_native_tools_in_list() {
         let reg = merged_with_echo_extension("ast", "get_outline");
-        let tools = reg.list();
+        let outline = make_tool("get_outline");
 
-        assert!(
-            tools.len() > EXPECTED_NATIVE_TOOL_NAMES.len(),
-            "expected native tools plus one extension, got {}",
-            tools.len()
-        );
-        for expected_name in EXPECTED_NATIVE_TOOL_NAMES {
-            assert!(
-                tools.iter().any(|t| t.name == expected_name),
-                "native {expected_name} must be present"
-            );
-        }
-        // Extension tool is present.
-        assert!(
-            tools.iter().any(|t| t.name == "tower_ast_get_outline"),
-            "extension tower_ast_get_outline must be present"
+        assert_eq!(
+            reg.list(),
+            expected_public_list([expected_tool("tower_ast_get_outline", &outline)])
         );
     }
 
@@ -2093,26 +2153,15 @@ mod tests {
         }
         let mut merged = ExtensionMergedRegistry::new(empty_engine_state(), ext_registry);
 
-        let listed = merged
-            .list()
-            .into_iter()
-            .map(|tool| tool.name)
+        let mut expected_extensions = memory_tools
+            .iter()
+            .map(|local_name| expected_tool(&format!("tower_{local_name}"), &make_tool(local_name)))
             .collect::<Vec<_>>();
-        for local_name in memory_tools {
-            assert!(
-                listed.contains(&format!("tower_{local_name}")),
-                "agent-memory declaration {local_name} must use its public name"
-            );
-        }
-        assert!(listed.contains(&"tower_unrelated_memory_search".to_owned()));
-        assert_eq!(
-            listed
-                .iter()
-                .filter(|name| name.as_str() == "tower_memory_search")
-                .count(),
-            1,
-            "colliding extension declarations must not publish duplicate public names"
-        );
+        expected_extensions.push(expected_tool(
+            "tower_unrelated_memory_search",
+            &make_tool("memory_search"),
+        ));
+        assert_eq!(merged.list(), expected_public_list(expected_extensions));
 
         let args = json!({"query":"ownership"});
         assert_eq!(
@@ -2139,10 +2188,7 @@ mod tests {
     #[test]
     fn no_extensions_serves_native_tools_only() {
         let mut reg = ExtensionMergedRegistry::new(empty_engine_state(), empty_ext_registry());
-        let tools = reg.list();
-
-        // All tools are native (no tower_ext_*). Simpler check: list must not be empty.
-        assert!(!tools.is_empty(), "native tools must be served");
+        assert_eq!(reg.list(), expected_public_list([]));
 
         // Calling a non-existent extension tool returns NotFound.
         let err = reg
@@ -2215,16 +2261,16 @@ mod tests {
         // (In practice, the registry rejects "tower" prefix at registration, but
         // "find" is not "tower" — this tests the name collision path.)
         let ext_registry = Arc::new(RwLock::new(ExtensionRegistry::new()));
-        // We cannot truly test this without an extension named "find_file" —
-        // but we can verify the native tool still resolves.
+        ext_registry
+            .write()
+            .unwrap()
+            .register(Box::new(TestExtension::identity(
+                "find",
+                vec![make_tool("file")],
+            )))
+            .unwrap();
         let merged = ExtensionMergedRegistry::new(empty_engine_state(), ext_registry);
 
-        // tower_find_file is a native tool — must succeed.
-        // (We can't call it without a real workspace, but we can verify it's listed.)
-        let tools = merged.list();
-        assert!(
-            tools.iter().any(|t| t.name == "tower_find_file"),
-            "native tower_find_file must always be present"
-        );
+        assert_eq!(merged.list(), expected_public_list([]));
     }
 }
