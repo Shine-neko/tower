@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ProcessCommand, Output};
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
+use core_engine::adapters::cli::extension::ExtensionCommand;
 use core_engine::adapters::cli::{Cli, Command, resolve_workspace_root};
 use core_engine::adapters::mcp::native_tools::NativeToolRegistry;
 use extension_protocol::ExtensionManifest;
@@ -265,6 +266,207 @@ fn bare_invocation_has_no_subcommand() {
 fn mcp_subcommand_parses() {
     let cli = parse(&["tower", "mcp"]);
     assert!(matches!(cli.command, Some(Command::Mcp)));
+}
+
+#[test]
+fn extension_commands_parse_their_documented_arguments() {
+    let new = parse(&[
+        "tower",
+        "extension",
+        "new",
+        "weather-sidecar",
+        "external/weather-sidecar",
+    ]);
+    assert!(matches!(
+        new.command,
+        Some(Command::Extension(args))
+            if matches!(
+                args.command,
+                ExtensionCommand::New(ref args)
+                    if args.name == "weather-sidecar"
+                        && args.destination == Path::new("external/weather-sidecar")
+            )
+    ));
+
+    let check = parse(&["tower", "extension", "check", "external/weather-sidecar"]);
+    assert!(matches!(
+        check.command,
+        Some(Command::Extension(args))
+            if matches!(
+                args.command,
+                ExtensionCommand::Check(ref args)
+                    if args.package == Path::new("external/weather-sidecar")
+            )
+    ));
+
+    for position in 1..=4 {
+        let mut argv = vec!["tower", "extension", "link", "external/weather-sidecar"];
+        argv.splice(position..position, ["--workspace-dir", "workspaces/editor"]);
+        let link = parse(&argv);
+        assert_eq!(
+            link.global_opts.workspace_dir.as_deref(),
+            Some(Path::new("workspaces/editor"))
+        );
+        assert!(matches!(
+            link.command,
+            Some(Command::Extension(args))
+                if matches!(
+                    args.command,
+                    ExtensionCommand::Link(ref args)
+                        if args.package == Path::new("external/weather-sidecar")
+                            && args.workspace == Path::new("workspaces/editor")
+                )
+        ));
+    }
+}
+
+#[test]
+fn link_requires_the_explicit_global_workspace_option() {
+    let obsolete = Cli::try_parse_from([
+        "tower",
+        "--workspace-dir",
+        "editor",
+        "extension",
+        "link",
+        "weather",
+        "--workspace",
+        "other",
+    ])
+    .expect_err("a second workspace selector must be rejected");
+    assert_eq!(obsolete.kind(), clap::error::ErrorKind::UnknownArgument);
+
+    let missing_workspace =
+        Cli::try_parse_from(["tower", "extension", "link", "external/weather-sidecar"])
+            .expect_err("link requires an explicit workspace");
+    assert_eq!(
+        missing_workspace.kind(),
+        clap::error::ErrorKind::MissingRequiredArgument
+    );
+
+    let process_error = ProcessCommand::new(env!("CARGO_BIN_EXE_tower"))
+        .args(["extension", "link", "external/weather-sidecar"])
+        .env("TOWER_WORKSPACE", "workspaces/editor")
+        .output()
+        .expect("run malformed extension link command");
+    assert_eq!(process_error.status.code(), Some(2));
+    assert!(process_error.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&process_error.stderr).contains("--workspace-dir"));
+}
+
+#[test]
+fn all_commands_inherit_the_same_directory_options() {
+    fn check(command: &clap::Command) {
+        for name in ["workspace-dir", "extensions-dir"] {
+            let option = command
+                .get_arguments()
+                .find(|arg| arg.get_long() == Some(name))
+                .unwrap_or_else(|| panic!("{} lacks --{name}", command.get_name()));
+            assert!(option.is_global_set());
+            assert_eq!(option.get_value_names().unwrap(), ["PATH"]);
+        }
+        assert!(
+            !command
+                .get_arguments()
+                .any(|arg| arg.get_long() == Some("workspace"))
+        );
+        for sub in command
+            .get_subcommands()
+            .filter(|sub| sub.get_name() != "help")
+        {
+            check(sub);
+        }
+    }
+
+    let mut command = Cli::command();
+    command.build();
+    check(&command);
+}
+
+#[test]
+fn extension_help_describes_paths_and_required_options() {
+    for (name, usage, description) in [
+        ("new", "<NAME> <PATH>", "new or empty project directory"),
+        ("check", "<PATH>", "directory containing extension.toml"),
+        (
+            "link",
+            "<PATH> --workspace-dir <PATH>",
+            "directory containing extension.toml",
+        ),
+    ] {
+        let output = ProcessCommand::new(env!("CARGO_BIN_EXE_tower"))
+            .args(["extension", name, "--help"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            help.contains(&format!(
+                "Usage: tower extension {name} [OPTIONS] {usage}\n"
+            )),
+            "{help}"
+        );
+        assert!(help.contains(description), "{help}");
+        assert!(help.contains("cargo build"), "{help}");
+        assert!(!help.contains("--workspace "), "{help}");
+    }
+}
+
+#[test]
+fn extension_help_documents_new_check_and_link() {
+    let output = ProcessCommand::new(env!("CARGO_BIN_EXE_tower"))
+        .args(["extension", "--help"])
+        .output()
+        .expect("run tower extension --help");
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stderr, b"");
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("help is UTF-8"),
+        concat!(
+            "Develop Tower extensions outside the engine workspace\n",
+            "\n",
+            "Usage: tower extension [OPTIONS] <COMMAND>\n",
+            "\n",
+            "Commands:\n",
+            "  new    Generate an independently buildable extension project\n",
+            "  check  Validate an extension package without launching it\n",
+            "  link   Link an external extension package to a Tower workspace\n",
+            "  help   Print this message or the help of the given subcommand(s)\n",
+            "\n",
+            "Options:\n",
+            "      --workspace-dir <PATH>   Workspace root (required for `extension link`, otherwise `$TOWER_WORKSPACE` or cwd)\n",
+            "      --extensions-dir <PATH>  Extension search dir. Overrides `$TOWER_EXTENSIONS_DIR`\n",
+            "  -h, --help                   Print help\n",
+            "\n",
+            "After `new`, run `cargo build` in the project directory before checking or linking the extension.\n",
+        )
+    );
+}
+
+#[test]
+fn extension_new_dispatch_is_not_gated_by_workspace_config() {
+    let workspace = tempfile::tempdir().expect("create workspace");
+    let tower_dir = workspace.path().join(".tower");
+    std::fs::create_dir(&tower_dir).expect("create .tower directory");
+    std::fs::write(tower_dir.join("config.toml"), "not valid TOML = [")
+        .expect("write malformed workspace config");
+    let destination = workspace.path().join("weather-extension");
+
+    let output = ProcessCommand::new(env!("CARGO_BIN_EXE_tower"))
+        .arg("extension")
+        .arg("--workspace-dir")
+        .arg(workspace.path())
+        .arg("new")
+        .arg("weather")
+        .arg(&destination)
+        .output()
+        .expect("run tower extension new");
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, b"tower: extension project created\n\nRun these commands in the new project directory:\n  cargo build\n  tower extension check .\n");
+    assert!(output.stderr.is_empty());
+    assert!(destination.join("extension.toml").is_file());
 }
 
 #[test]

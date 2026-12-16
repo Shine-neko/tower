@@ -10,7 +10,7 @@
 .PHONY: help
 .PHONY: build release
 .PHONY: run
-.PHONY: test semantic-index-durability-real-disk text-search-benchmark
+.PHONY: test semantic-index-durability-real-disk text-search-benchmark extension-cli-benchmark
 .PHONY: quality fmt fmt-check clippy deny
 .PHONY: dist install install-extensions
 .PHONY: clean
@@ -86,6 +86,13 @@ semantic-index-durability-real-disk: ## Run the ignored semantic-index durabilit
 
 text-search-benchmark: ## Run the ignored release text-search benchmark
 	cargo test -p core_engine --test text_search_benchmark --release --locked -- --ignored --exact release_text_search_preserves_results_and_meets_performance_limits --nocapture
+
+extension-cli-benchmark: ## Run the ignored release extension package-check benchmark
+	rustc --version --verbose
+	cargo --version --verbose
+	uname -a
+	cargo test -p core_engine --test extension_cli_benchmark --release --locked -- --list --ignored --color never
+	cargo test -p core_engine --test extension_cli_benchmark --release --locked -- --exact --ignored --nocapture --format pretty --color never package_check_with_one_hundred_tools_meets_local_budget
 
 ##@ Code quality
 quality: fmt-check clippy test deny ## Run all CI quality checks locally

@@ -50,7 +50,7 @@ pub(crate) fn project_public_tools(
     tools
 }
 
-pub(super) fn public_extension_tool_name(extension: &str, tool: &str) -> String {
+pub(crate) fn public_extension_tool_name(extension: &str, tool: &str) -> String {
     if owns_shortened_public_name(extension, tool) {
         format!("tower_{tool}")
     } else {

@@ -44,10 +44,16 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
+use core_engine::adapters::cli::extension::{
+    CheckArgs, CheckError, CheckOutcome, ExtensionCommand, LinkArgs, LinkDisposition, LinkError,
+    LinkOutcome, NewArgs, ScaffoldError, ScaffoldOutcome, check_extension, link_extension,
+    new_request, scaffold_extension,
+};
 use core_engine::adapters::cli::{
     Cli, Command, resolve_extensions_dir_arg, resolve_workspace_root,
 };
 use core_engine::adapters::config;
+use core_engine::adapters::extension::ExternalPackageError;
 use core_engine::adapters::extension::discovery::{
     Shadow, decide_shadowing, global_extensions_dir, resolve_extension_dirs,
 };
@@ -66,11 +72,31 @@ use extension_protocol::manifest::Activation;
 fn main() {
     let cli = Cli::parse();
     let result = match cli.command.unwrap_or(Command::Mcp) {
+        Command::Extension(args) => {
+            let outcome = run_extension_command(&args.command, &ProductionExtensionOperations);
+            if !outcome.stdout.is_empty() {
+                print!("{}", outcome.stdout);
+            }
+            if !outcome.stderr.is_empty() {
+                eprint!("{}", outcome.stderr);
+            }
+            if outcome.exit_code != 0 {
+                std::process::exit(outcome.exit_code);
+            }
+            Ok(())
+        }
         Command::Init { sync_instructions } => run_init(&cli.global_opts, sync_instructions),
         Command::Mcp => core_engine::adapters::daemon::client::run_mcp_client(&cli.global_opts),
         Command::Daemon { detach } => {
             let workspace_root = resolve_workspace_root(&cli.global_opts);
-            let cfg_result = config::load(&workspace_root).map_err(|e| e.to_string());
+            let cfg_result = config::load(&workspace_root).map_err(|error| match error {
+                config::ConfigError::Io { .. }
+                | config::ConfigError::Parse { .. }
+                | config::ConfigError::Merge { .. } => {
+                    "invalid Tower configuration; inspect configuration files and retry".to_owned()
+                }
+                error => error.to_string(),
+            });
             match cfg_result {
                 Err(e) => Err(e),
                 Ok(cfg) => {
@@ -116,6 +142,186 @@ fn main() {
     if let Err(e) = result {
         eprintln!("tower: {e}");
         std::process::exit(1);
+    }
+}
+
+trait ExtensionOperations {
+    fn scaffold(&self, args: &NewArgs) -> Result<ScaffoldOutcome, ScaffoldError>;
+    fn check(&self, args: &CheckArgs) -> Result<CheckOutcome, CheckError>;
+    fn link(&self, args: &LinkArgs) -> Result<LinkOutcome, LinkError>;
+}
+
+struct ExtensionProcessOutcome {
+    exit_code: i32,
+    stdout: &'static str,
+    stderr: &'static str,
+}
+
+fn run_extension_command(
+    command: &ExtensionCommand,
+    operations: &dyn ExtensionOperations,
+) -> ExtensionProcessOutcome {
+    match command {
+        ExtensionCommand::New(args) => run_extension_new(args, operations),
+        ExtensionCommand::Check(args) => run_extension_check(args, operations),
+        ExtensionCommand::Link(args) => run_extension_link(args, operations),
+    }
+}
+
+fn run_extension_new(
+    args: &NewArgs,
+    operations: &dyn ExtensionOperations,
+) -> ExtensionProcessOutcome {
+    match operations.scaffold(args) {
+        Ok(_) => ExtensionProcessOutcome {
+            exit_code: 0,
+            stdout: "tower: extension project created\n\nRun these commands in the new project directory:\n  cargo build\n  tower extension check .\n",
+            stderr: "",
+        },
+        Err(ScaffoldError::InvalidName) => ExtensionProcessOutcome {
+            exit_code: 1,
+            stdout: "",
+            stderr: "tower: extension new failed [E_EXT_NEW_NAME]: use a non-empty Rust package name containing only ASCII letters, digits, '_' or '-'\n",
+        },
+        Err(ScaffoldError::DestinationExists | ScaffoldError::DestinationNotEmpty) => {
+            ExtensionProcessOutcome {
+                exit_code: 1,
+                stdout: "",
+                stderr: "tower: extension new failed [E_EXT_NEW_DESTINATION]: choose a new or empty destination\n",
+            }
+        }
+        Err(
+            ScaffoldError::DestinationIo
+            | ScaffoldError::StageCreate
+            | ScaffoldError::TemplateWrite
+            | ScaffoldError::FileSync
+            | ScaffoldError::DirectorySync
+            | ScaffoldError::Publish
+            | ScaffoldError::Cleanup,
+        ) => ExtensionProcessOutcome {
+            exit_code: 1,
+            stdout: "",
+            stderr: "tower: extension new failed [E_EXT_NEW_WRITE]: could not publish the extension project\n",
+        },
+    }
+}
+
+fn run_extension_check(
+    args: &CheckArgs,
+    operations: &dyn ExtensionOperations,
+) -> ExtensionProcessOutcome {
+    match operations.check(args) {
+        Ok(_) => ExtensionProcessOutcome {
+            exit_code: 0,
+            stdout: "tower: extension package is valid\n",
+            stderr: "",
+        },
+        Err(CheckError::Package(error)) => ExtensionProcessOutcome {
+            exit_code: 1,
+            stdout: "",
+            stderr: package_error_diagnostic(&error),
+        },
+    }
+}
+
+fn run_extension_link(
+    args: &LinkArgs,
+    operations: &dyn ExtensionOperations,
+) -> ExtensionProcessOutcome {
+    match operations.link(args) {
+        Ok(LinkOutcome {
+            disposition: LinkDisposition::Unchanged | LinkDisposition::Committed,
+        }) => ExtensionProcessOutcome {
+            exit_code: 0,
+            stdout: "tower: extension linked; restart the workspace daemon to apply changes\n",
+            stderr: "",
+        },
+        Ok(LinkOutcome {
+            disposition: LinkDisposition::CommittedWithDurabilityWarning,
+        }) => ExtensionProcessOutcome {
+            exit_code: 0,
+            stdout: "tower: extension linked; restart the workspace daemon to apply changes\n",
+            stderr: "tower: warning — extension link committed but parent-directory durability could not be confirmed\n",
+        },
+        Err(LinkError::Package(error)) => ExtensionProcessOutcome {
+            exit_code: 1,
+            stdout: "",
+            stderr: package_error_diagnostic(&error),
+        },
+        Err(LinkError::Workspace) => ExtensionProcessOutcome {
+            exit_code: 1,
+            stdout: "",
+            stderr: "tower: extension link failed [E_EXT_LINK_WORKSPACE]: select a Tower workspace with a real .tower directory and valid workspace config\n",
+        },
+        Err(LinkError::IdentityConflict { .. } | LinkError::ToolConflict { .. }) => {
+            ExtensionProcessOutcome {
+                exit_code: 1,
+                stdout: "",
+                stderr: "tower: extension link failed [E_EXT_LINK_CONFLICT]: choose unique extension and tool names\n",
+            }
+        }
+        Err(LinkError::Persist(_)) => ExtensionProcessOutcome {
+            exit_code: 1,
+            stdout: "",
+            stderr: "tower: extension link failed [E_EXT_LINK_WRITE]: workspace configuration was not changed; fix permissions and retry\n",
+        },
+    }
+}
+
+struct ProductionExtensionOperations;
+
+impl ExtensionOperations for ProductionExtensionOperations {
+    fn scaffold(&self, args: &NewArgs) -> Result<ScaffoldOutcome, ScaffoldError> {
+        scaffold_extension(&new_request(args.clone()))
+    }
+
+    fn check(&self, args: &CheckArgs) -> Result<CheckOutcome, CheckError> {
+        check_extension(args)
+    }
+
+    fn link(&self, args: &LinkArgs) -> Result<LinkOutcome, LinkError> {
+        link_extension(args)
+    }
+}
+
+fn package_error_diagnostic(error: &ExternalPackageError) -> &'static str {
+    match error {
+        ExternalPackageError::PackageRoot => {
+            "tower: extension package failed [E_EXT_PACKAGE_ROOT]: select a readable extension package directory\n"
+        }
+        ExternalPackageError::ManifestRead => {
+            "tower: extension package failed [E_EXT_PACKAGE_MANIFEST_READ]: create a readable extension.toml at the package root\n"
+        }
+        ExternalPackageError::ManifestParse => {
+            "tower: extension package failed [E_EXT_PACKAGE_MANIFEST]: fix extension.toml syntax and required fields\n"
+        }
+        ExternalPackageError::ProtocolVersionMissing
+        | ExternalPackageError::ProtocolVersionWrongType
+        | ExternalPackageError::ProtocolVersionUnsupported { .. } => {
+            "tower: extension package failed [E_EXT_PACKAGE_PROTOCOL]: set integer protocol_version = 1\n"
+        }
+        ExternalPackageError::Declaration
+        | ExternalPackageError::Version
+        | ExternalPackageError::Identity
+        | ExternalPackageError::Capability
+        | ExternalPackageError::Grant => {
+            "tower: extension package failed [E_EXT_PACKAGE_DECLARATION]: fix the invalid extension declaration\n"
+        }
+        ExternalPackageError::CommandMissing
+        | ExternalPackageError::ExecutableAbsolute
+        | ExternalPackageError::ExecutableTraversal
+        | ExternalPackageError::ExecutableEscapesPackage => {
+            "tower: extension package failed [E_EXT_PACKAGE_EXECUTABLE_PATH]: set command[0] to a contained package-relative executable path\n"
+        }
+        ExternalPackageError::ExecutableMetadata => {
+            "tower: extension package failed [E_EXT_PACKAGE_EXECUTABLE]: cannot access the executable specified by command[0] in extension.toml. For a project created with `tower extension new`, run `cargo build` in the project directory and retry.\n"
+        }
+        ExternalPackageError::ExecutableNotFile => {
+            "tower: extension package failed [E_EXT_PACKAGE_EXECUTABLE]: command[0] in extension.toml must point to a regular file.\n"
+        }
+        ExternalPackageError::ExecutableNotExecutable => {
+            "tower: extension package failed [E_EXT_PACKAGE_EXECUTABLE]: the file specified by command[0] in extension.toml lacks execute permission.\n"
+        }
     }
 }
 
@@ -520,15 +726,401 @@ fn format_sync_result(result: &SyncResult) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
     use std::io;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
+    use core_engine::adapters::config::links::RecordLinkError;
+    use core_engine::adapters::extension::package::ExternalPackageError;
     use core_engine::adapters::instructions::SyncAction;
     use core_engine::adapters::instructions::fs::{
         InstructionSyncError, SyncResult, UnsafeTargetKind,
     };
 
     use super::*;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum ExtensionCall {
+        Scaffold(NewArgs),
+        Check(CheckArgs),
+        Link(LinkArgs),
+    }
+
+    struct FakeExtensionOperations {
+        calls: RefCell<Vec<ExtensionCall>>,
+        scaffold_results: RefCell<VecDeque<Result<ScaffoldOutcome, ScaffoldError>>>,
+        check_results: RefCell<VecDeque<Result<CheckOutcome, CheckError>>>,
+        link_results: RefCell<VecDeque<Result<LinkOutcome, LinkError>>>,
+    }
+
+    impl FakeExtensionOperations {
+        fn new(
+            scaffold_results: Vec<Result<ScaffoldOutcome, ScaffoldError>>,
+            check_results: Vec<Result<CheckOutcome, CheckError>>,
+            link_results: Vec<Result<LinkOutcome, LinkError>>,
+        ) -> Self {
+            Self {
+                calls: RefCell::new(Vec::new()),
+                scaffold_results: RefCell::new(scaffold_results.into()),
+                check_results: RefCell::new(check_results.into()),
+                link_results: RefCell::new(link_results.into()),
+            }
+        }
+    }
+
+    impl ExtensionOperations for FakeExtensionOperations {
+        fn scaffold(&self, args: &NewArgs) -> Result<ScaffoldOutcome, ScaffoldError> {
+            self.calls
+                .borrow_mut()
+                .push(ExtensionCall::Scaffold(args.clone()));
+            self.scaffold_results
+                .borrow_mut()
+                .pop_front()
+                .expect("one scaffold result")
+        }
+
+        fn check(&self, args: &CheckArgs) -> Result<CheckOutcome, CheckError> {
+            self.calls
+                .borrow_mut()
+                .push(ExtensionCall::Check(args.clone()));
+            self.check_results
+                .borrow_mut()
+                .pop_front()
+                .expect("one check result")
+        }
+
+        fn link(&self, args: &LinkArgs) -> Result<LinkOutcome, LinkError> {
+            self.calls
+                .borrow_mut()
+                .push(ExtensionCall::Link(args.clone()));
+            self.link_results
+                .borrow_mut()
+                .pop_front()
+                .expect("one link result")
+        }
+    }
+
+    fn assert_extension_outcome(
+        outcome: ExtensionProcessOutcome,
+        exit_code: i32,
+        stdout: &'static str,
+        stderr: &'static str,
+    ) {
+        assert_eq!(outcome.exit_code, exit_code);
+        assert_eq!(outcome.stdout, stdout);
+        assert_eq!(outcome.stderr, stderr);
+    }
+
+    fn assert_extension_failure(
+        command: ExtensionCommand,
+        operations: &FakeExtensionOperations,
+        expected_stderr: &'static str,
+        sentinels: &[&str],
+    ) {
+        let outcome = run_extension_command(&command, operations);
+        assert_extension_outcome(outcome, 1, "", expected_stderr);
+        for sentinel in sentinels {
+            assert!(!expected_stderr.contains(sentinel));
+        }
+    }
+
+    fn package_diagnostics() -> Vec<(ExternalPackageError, &'static str)> {
+        use ExternalPackageError::*;
+
+        vec![
+            (
+                PackageRoot,
+                "tower: extension package failed [E_EXT_PACKAGE_ROOT]: select a readable extension package directory\n",
+            ),
+            (
+                ManifestRead,
+                "tower: extension package failed [E_EXT_PACKAGE_MANIFEST_READ]: create a readable extension.toml at the package root\n",
+            ),
+            (
+                ManifestParse,
+                "tower: extension package failed [E_EXT_PACKAGE_MANIFEST]: fix extension.toml syntax and required fields\n",
+            ),
+            (
+                ProtocolVersionMissing,
+                "tower: extension package failed [E_EXT_PACKAGE_PROTOCOL]: set integer protocol_version = 1\n",
+            ),
+            (
+                ProtocolVersionWrongType,
+                "tower: extension package failed [E_EXT_PACKAGE_PROTOCOL]: set integer protocol_version = 1\n",
+            ),
+            (
+                ProtocolVersionUnsupported {
+                    found: 142,
+                    supported: 1,
+                },
+                "tower: extension package failed [E_EXT_PACKAGE_PROTOCOL]: set integer protocol_version = 1\n",
+            ),
+            (
+                Declaration,
+                "tower: extension package failed [E_EXT_PACKAGE_DECLARATION]: fix the invalid extension declaration\n",
+            ),
+            (
+                Version,
+                "tower: extension package failed [E_EXT_PACKAGE_DECLARATION]: fix the invalid extension declaration\n",
+            ),
+            (
+                Identity,
+                "tower: extension package failed [E_EXT_PACKAGE_DECLARATION]: fix the invalid extension declaration\n",
+            ),
+            (
+                Capability,
+                "tower: extension package failed [E_EXT_PACKAGE_DECLARATION]: fix the invalid extension declaration\n",
+            ),
+            (
+                Grant,
+                "tower: extension package failed [E_EXT_PACKAGE_DECLARATION]: fix the invalid extension declaration\n",
+            ),
+            (
+                CommandMissing,
+                "tower: extension package failed [E_EXT_PACKAGE_EXECUTABLE_PATH]: set command[0] to a contained package-relative executable path\n",
+            ),
+            (
+                ExecutableAbsolute,
+                "tower: extension package failed [E_EXT_PACKAGE_EXECUTABLE_PATH]: set command[0] to a contained package-relative executable path\n",
+            ),
+            (
+                ExecutableTraversal,
+                "tower: extension package failed [E_EXT_PACKAGE_EXECUTABLE_PATH]: set command[0] to a contained package-relative executable path\n",
+            ),
+            (
+                ExecutableEscapesPackage,
+                "tower: extension package failed [E_EXT_PACKAGE_EXECUTABLE_PATH]: set command[0] to a contained package-relative executable path\n",
+            ),
+            (
+                ExecutableMetadata,
+                "tower: extension package failed [E_EXT_PACKAGE_EXECUTABLE]: cannot access the executable specified by command[0] in extension.toml. For a project created with `tower extension new`, run `cargo build` in the project directory and retry.\n",
+            ),
+            (
+                ExecutableNotFile,
+                "tower: extension package failed [E_EXT_PACKAGE_EXECUTABLE]: command[0] in extension.toml must point to a regular file.\n",
+            ),
+            (
+                ExecutableNotExecutable,
+                "tower: extension package failed [E_EXT_PACKAGE_EXECUTABLE]: the file specified by command[0] in extension.toml lacks execute permission.\n",
+            ),
+        ]
+    }
+
+    #[test]
+    fn extension_command_dispatches_each_handler() {
+        use core_engine::adapters::cli::extension::LinkDisposition;
+
+        let new_args = NewArgs {
+            name: "weather-sidecar".to_owned(),
+            destination: PathBuf::from("external/weather-sidecar"),
+        };
+        let check_args = CheckArgs {
+            package: PathBuf::from("packages/check-only"),
+        };
+        let unchanged_args = LinkArgs {
+            package: PathBuf::from("packages/link-unchanged"),
+            workspace: PathBuf::from("workspaces/unchanged"),
+        };
+        let committed_args = LinkArgs {
+            package: PathBuf::from("packages/link-committed"),
+            workspace: PathBuf::from("workspaces/committed"),
+        };
+        let warning_args = LinkArgs {
+            package: PathBuf::from("packages/link-warning"),
+            workspace: PathBuf::from("workspaces/warning"),
+        };
+        let operations = FakeExtensionOperations::new(
+            vec![Ok(ScaffoldOutcome {
+                destination: new_args.destination.clone(),
+            })],
+            vec![Ok(CheckOutcome {
+                package_name: "check-only".to_owned(),
+                package_version: "1.2.3".parse().expect("valid version"),
+            })],
+            vec![
+                Ok(LinkOutcome {
+                    disposition: LinkDisposition::Unchanged,
+                }),
+                Ok(LinkOutcome {
+                    disposition: LinkDisposition::Committed,
+                }),
+                Ok(LinkOutcome {
+                    disposition: LinkDisposition::CommittedWithDurabilityWarning,
+                }),
+            ],
+        );
+
+        assert_extension_outcome(
+            run_extension_command(&ExtensionCommand::New(new_args.clone()), &operations),
+            0,
+            "tower: extension project created\n\nRun these commands in the new project directory:\n  cargo build\n  tower extension check .\n",
+            "",
+        );
+        assert_extension_outcome(
+            run_extension_command(&ExtensionCommand::Check(check_args.clone()), &operations),
+            0,
+            "tower: extension package is valid\n",
+            "",
+        );
+        for args in [&unchanged_args, &committed_args] {
+            assert_extension_outcome(
+                run_extension_command(&ExtensionCommand::Link(args.clone()), &operations),
+                0,
+                "tower: extension linked; restart the workspace daemon to apply changes\n",
+                "",
+            );
+        }
+        assert_extension_outcome(
+            run_extension_command(&ExtensionCommand::Link(warning_args.clone()), &operations),
+            0,
+            "tower: extension linked; restart the workspace daemon to apply changes\n",
+            "tower: warning — extension link committed but parent-directory durability could not be confirmed\n",
+        );
+        assert_eq!(
+            *operations.calls.borrow(),
+            vec![
+                ExtensionCall::Scaffold(new_args),
+                ExtensionCall::Check(check_args),
+                ExtensionCall::Link(unchanged_args),
+                ExtensionCall::Link(committed_args),
+                ExtensionCall::Link(warning_args),
+            ]
+        );
+    }
+
+    #[test]
+    fn extension_command_maps_handler_failures_to_stable_redacted_diagnostics() {
+        const PRIVATE_NAME: &str = "PRIVATE_EXTENSION_NAME_SENTINEL";
+        const PRIVATE_DESTINATION: &str = "PRIVATE_EXTENSION_DESTINATION_SENTINEL";
+        const PRIVATE_PACKAGE: &str = "PRIVATE_EXTENSION_PACKAGE_SENTINEL";
+        const PRIVATE_WORKSPACE: &str = "PRIVATE_EXTENSION_WORKSPACE_SENTINEL";
+        const PRIVATE_SOURCE: &str = "PRIVATE_EXTENSION_SOURCE_SENTINEL";
+
+        let new_diagnostics = [
+            (
+                ScaffoldError::InvalidName,
+                "tower: extension new failed [E_EXT_NEW_NAME]: use a non-empty Rust package name containing only ASCII letters, digits, '_' or '-'\n",
+            ),
+            (
+                ScaffoldError::DestinationExists,
+                "tower: extension new failed [E_EXT_NEW_DESTINATION]: choose a new or empty destination\n",
+            ),
+            (
+                ScaffoldError::DestinationNotEmpty,
+                "tower: extension new failed [E_EXT_NEW_DESTINATION]: choose a new or empty destination\n",
+            ),
+            (
+                ScaffoldError::DestinationIo,
+                "tower: extension new failed [E_EXT_NEW_WRITE]: could not publish the extension project\n",
+            ),
+            (
+                ScaffoldError::StageCreate,
+                "tower: extension new failed [E_EXT_NEW_WRITE]: could not publish the extension project\n",
+            ),
+            (
+                ScaffoldError::TemplateWrite,
+                "tower: extension new failed [E_EXT_NEW_WRITE]: could not publish the extension project\n",
+            ),
+            (
+                ScaffoldError::FileSync,
+                "tower: extension new failed [E_EXT_NEW_WRITE]: could not publish the extension project\n",
+            ),
+            (
+                ScaffoldError::DirectorySync,
+                "tower: extension new failed [E_EXT_NEW_WRITE]: could not publish the extension project\n",
+            ),
+            (
+                ScaffoldError::Publish,
+                "tower: extension new failed [E_EXT_NEW_WRITE]: could not publish the extension project\n",
+            ),
+            (
+                ScaffoldError::Cleanup,
+                "tower: extension new failed [E_EXT_NEW_WRITE]: could not publish the extension project\n",
+            ),
+        ];
+        for (error, diagnostic) in new_diagnostics {
+            let operations = FakeExtensionOperations::new(vec![Err(error)], vec![], vec![]);
+            assert_extension_failure(
+                ExtensionCommand::New(NewArgs {
+                    name: PRIVATE_NAME.to_owned(),
+                    destination: PathBuf::from(PRIVATE_DESTINATION),
+                }),
+                &operations,
+                diagnostic,
+                &[PRIVATE_NAME, PRIVATE_DESTINATION],
+            );
+        }
+
+        for (error, diagnostic) in package_diagnostics() {
+            let operations =
+                FakeExtensionOperations::new(vec![], vec![Err(CheckError::Package(error))], vec![]);
+            assert_extension_failure(
+                ExtensionCommand::Check(CheckArgs {
+                    package: PathBuf::from(PRIVATE_PACKAGE),
+                }),
+                &operations,
+                diagnostic,
+                &[PRIVATE_PACKAGE],
+            );
+        }
+        for (error, diagnostic) in package_diagnostics() {
+            let operations =
+                FakeExtensionOperations::new(vec![], vec![], vec![Err(LinkError::Package(error))]);
+            assert_extension_failure(
+                ExtensionCommand::Link(LinkArgs {
+                    package: PathBuf::from(PRIVATE_PACKAGE),
+                    workspace: PathBuf::from(PRIVATE_WORKSPACE),
+                }),
+                &operations,
+                diagnostic,
+                &[PRIVATE_PACKAGE, PRIVATE_WORKSPACE],
+            );
+        }
+
+        let link_failures = [
+            (
+                LinkError::Workspace,
+                "tower: extension link failed [E_EXT_LINK_WORKSPACE]: select a Tower workspace with a real .tower directory and valid workspace config\n",
+            ),
+            (
+                LinkError::IdentityConflict {
+                    name: PRIVATE_NAME.to_owned(),
+                },
+                "tower: extension link failed [E_EXT_LINK_CONFLICT]: choose unique extension and tool names\n",
+            ),
+            (
+                LinkError::ToolConflict {
+                    name: PRIVATE_NAME.to_owned(),
+                },
+                "tower: extension link failed [E_EXT_LINK_CONFLICT]: choose unique extension and tool names\n",
+            ),
+            (
+                LinkError::Persist(RecordLinkError::StageWrite {
+                    source: io::Error::other(PRIVATE_SOURCE),
+                    cleanup: None,
+                }),
+                "tower: extension link failed [E_EXT_LINK_WRITE]: workspace configuration was not changed; fix permissions and retry\n",
+            ),
+        ];
+        for (error, diagnostic) in link_failures {
+            let operations = FakeExtensionOperations::new(vec![], vec![], vec![Err(error)]);
+            assert_extension_failure(
+                ExtensionCommand::Link(LinkArgs {
+                    package: PathBuf::from(PRIVATE_PACKAGE),
+                    workspace: PathBuf::from(PRIVATE_WORKSPACE),
+                }),
+                &operations,
+                diagnostic,
+                &[
+                    PRIVATE_NAME,
+                    PRIVATE_PACKAGE,
+                    PRIVATE_WORKSPACE,
+                    PRIVATE_SOURCE,
+                ],
+            );
+        }
+    }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Operation {

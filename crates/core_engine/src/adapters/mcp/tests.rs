@@ -16,7 +16,6 @@
 use std::sync::{Arc, Mutex};
 
 use rmcp::model::ContentBlock as Content;
-use rmcp::service::PeerRequestOptions;
 use rmcp::{RoleClient, ServerHandler, ServiceExt};
 use serde_json::json;
 
@@ -120,6 +119,7 @@ fn make_native_registry() -> ExtensionMergedRegistry {
     ExtensionMergedRegistry::new(make_empty_engine_state(), ext_reg)
 }
 
+#[cfg(target_os = "linux")]
 fn make_cancellable_sidecar_registry(marker: &std::path::Path) -> ExtensionMergedRegistry {
     use crate::adapters::InMemoryAstIndex;
     use crate::adapters::extension::host_deps::UnsupportedApplyEditsHost;
@@ -583,6 +583,8 @@ fn ac3_call_tool_dispatches_and_returns_result() {
 #[cfg(target_os = "linux")]
 #[test]
 fn cancelling_an_unlimited_extension_call_reaps_the_child_and_the_next_call_recovers() {
+    use rmcp::service::PeerRequestOptions;
+
     struct ObservedRegistry {
         inner: ExtensionMergedRegistry,
         changes: tokio::sync::watch::Sender<()>,

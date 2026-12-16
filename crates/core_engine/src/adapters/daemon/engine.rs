@@ -1914,10 +1914,10 @@ fn load_extension_registry(
 ) -> Result<mpsc::Receiver<PushEvent>, String> {
     let (push_tx, push_rx) = mpsc::channel::<PushEvent>();
     let ext_dir_arg = resolve_extensions_dir_arg(opts);
-
+    let env_extension_dir = env::var("TOWER_EXTENSIONS_DIR").ok();
     let extension_dirs = resolve_extension_dirs(
         ext_dir_arg.as_deref(),
-        env::var("TOWER_EXTENSIONS_DIR").ok().as_deref(),
+        env_extension_dir.as_deref(),
         global_extensions_dir(),
         workspace_root,
     );
@@ -1948,6 +1948,11 @@ fn load_extension_registry(
     let mut registration_error = None;
     crate::adapters::extension::discovery::load_extensions_with_register_cancellable_with_timeouts(
         &extension_dirs,
+        linked_roots_for_extension_discovery(
+            ext_dir_arg.as_deref(),
+            env_extension_dir.as_deref(),
+            &tower_config.extensions.linked,
+        ),
         ext_deps.clone(),
         crate::adapters::extension::discovery::ExtensionRequestTimeouts::with_lint(
             tower_config.extensions.request_timeout(),
@@ -2046,6 +2051,22 @@ fn load_extension_registry(
         );
     }
     Ok(push_rx)
+}
+
+/// Explicit extension directories replace every default discovery source,
+/// including configured linked package roots.
+pub(crate) fn linked_roots_for_extension_discovery<'a>(
+    cli_arg: Option<&str>,
+    env_var: Option<&str>,
+    configured_links: &'a [std::path::PathBuf],
+) -> &'a [std::path::PathBuf] {
+    if cli_arg.is_some_and(|value| !value.is_empty())
+        || env_var.is_some_and(|value| !value.is_empty())
+    {
+        &[]
+    } else {
+        configured_links
+    }
 }
 
 fn extension_init_configs(
@@ -3033,6 +3054,7 @@ target = "append"
 
         crate::adapters::extension::discovery::load_extensions_with_register_cancellable_with_timeouts(
             &[extensions.path().to_path_buf()],
+            &[],
             extension_host_deps(),
             crate::adapters::extension::discovery::ExtensionRequestTimeouts::with_lint(
                 global.expect("configured global timeout"),

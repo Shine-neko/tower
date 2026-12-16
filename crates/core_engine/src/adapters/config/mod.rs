@@ -17,6 +17,7 @@
 #[path = "tests.rs"]
 mod agent_memory_tests;
 pub mod debug;
+pub mod links;
 pub mod lint;
 pub mod lsp;
 pub mod shell;
@@ -682,6 +683,9 @@ pub struct ExtensionConfig {
     #[serde(default)]
     pub request_timeout_secs: Option<u64>,
 
+    #[serde(default)]
+    pub linked: Vec<PathBuf>,
+
     /// Extension manifest names to skip loading, e.g. `["ast", "lsp"]`.
     ///
     /// Matched against `ExtensionManifest::name` (not the filesystem path).
@@ -1122,6 +1126,7 @@ fn effective_source_with_user(
     // Check each source before the merge: an overridden user array is discarded
     // by the merge, and an error must still name the file that holds it.
     if let (Some(contents), Some(path)) = (user.as_deref(), user_path) {
+        reject_user_extension_links(contents, path)?;
         parse_source(contents, path)?;
     }
     if let Some(contents) = workspace.as_deref() {
@@ -1139,6 +1144,31 @@ fn effective_source_with_user(
             Ok(Some((merged, workspace_path)))
         }
     }
+}
+
+/// `[extensions].linked` names workspace-owned package roots and must never be
+/// inherited from the user configuration. Inspect it before merging so a
+/// workspace `linked = []` cannot erase the source of the invalid setting.
+fn reject_user_extension_links(contents: &str, path: &Path) -> Result<(), ConfigError> {
+    let raw = parse_document(contents, path)?;
+    if raw
+        .get("extensions")
+        .and_then(|extensions| extensions.get("linked"))
+        .is_none()
+    {
+        return Ok(());
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct UserExtensionWorkspaceOnlyGuard {}
+
+    let source = toml::from_str::<UserExtensionWorkspaceOnlyGuard>("linked = []")
+        .expect_err("the workspace-only linked key must be rejected by the guard");
+    Err(ConfigError::Parse {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 /// Parses one source file and attributes every error to `path`: an unknown key,
@@ -3160,6 +3190,46 @@ mod tests {
                 assert!(source.to_string().contains("timeout_sec"), "{source}");
             }
             other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn workspace_extension_links_are_loaded_by_load_with_user() {
+        let workspace = tempdir().unwrap();
+        let empty = load_with_user(workspace.path(), None)
+            .expect("an absent workspace configuration uses empty links");
+        assert_eq!(empty.extensions.linked, Vec::<PathBuf>::new());
+
+        write_config(
+            workspace.path(),
+            "[extensions]\nlinked = [\"/packages/b\", \"/packages/a\"]\n",
+        );
+        let configured = load_with_user(workspace.path(), None)
+            .expect("workspace extension links must be accepted");
+        assert_eq!(
+            configured.extensions.linked,
+            [PathBuf::from("/packages/b"), PathBuf::from("/packages/a")]
+        );
+    }
+
+    #[test]
+    fn user_extension_links_are_rejected_by_load_with_user_before_merge() {
+        let workspace = tempdir().unwrap();
+        write_config(workspace.path(), "[extensions]\nlinked = []\n");
+        let user = workspace.path().join("user.toml");
+        fs::write(&user, "[extensions]\nlinked = [\"/private/package\"]\n").unwrap();
+
+        match load_with_user(workspace.path(), Some(&user)) {
+            Err(ConfigError::Parse { path, source }) => {
+                assert_eq!(path, user);
+                assert!(
+                    source.to_string().contains("linked"),
+                    "the parse source must identify the workspace-only key: {source}"
+                );
+            }
+            other => panic!(
+                "user-level linked must be rejected before the workspace override is merged: {other:?}"
+            ),
         }
     }
 

@@ -8,6 +8,8 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
+pub mod extension;
+
 /// `tower` command-line interface.
 #[derive(Debug, Parser)]
 #[command(name = "tower", version, about = "Tower core engine", long_about = None)]
@@ -22,8 +24,13 @@ pub struct Cli {
 /// Flags valid on every subcommand. Workspace resolution stays homogeneous.
 #[derive(Debug, clap::Args)]
 pub struct GlobalOpts {
-    /// Workspace root. Overrides `$TOWER_WORKSPACE`; defaults to the cwd.
-    #[arg(long, global = true, value_name = "PATH")]
+    /// Workspace root (required for `extension link`, otherwise `$TOWER_WORKSPACE` or cwd).
+    #[arg(
+        id = "--workspace-dir",
+        long = "workspace-dir",
+        global = true,
+        value_name = "PATH"
+    )]
     pub workspace_dir: Option<PathBuf>,
 
     /// Extension search dir. Overrides `$TOWER_EXTENSIONS_DIR`.
@@ -33,6 +40,8 @@ pub struct GlobalOpts {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Develop Tower extensions outside the engine workspace.
+    Extension(extension::ExtensionArgs),
     /// Run an MCP stdio client: connect-or-spawn the daemon and relay stdio.
     Mcp,
     /// Run the daemon in the foreground (auto-spawn target; systemd-friendly).

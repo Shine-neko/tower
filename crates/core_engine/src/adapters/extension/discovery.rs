@@ -36,7 +36,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -46,7 +46,12 @@ use extension_protocol::{
 use serde_json::Value;
 
 use super::host_deps::HostDeps;
+use super::package::{
+    ExternalPackageError, ManifestDeclarationError, load_external_package,
+    validate_manifest_declaration,
+};
 use super::supervisor::ExtensionSupervisor;
+use crate::adapters::mcp::tool_catalog::public_extension_tool_name;
 use crate::domain::extension_host::{
     CancellationSignal, ExtensionCallError, ExtensionInstance, ExtensionRegistry,
 };
@@ -362,27 +367,28 @@ pub fn read_manifests_from_dir(
             }
         };
 
-        if let Err(source) = manifest.validate() {
-            errors.push((
-                ext_dir.clone(),
-                ManifestLoadError::InvalidDeclaration {
-                    path: manifest_path,
-                    source,
-                },
-            ));
-            continue;
-        }
-
-        // Validate: lazy + events → error (UN1 / AC3).
-        if manifest.activation == Activation::Lazy && !manifest.events.subscribe.is_empty() {
-            errors.push((
-                ext_dir.clone(),
-                ManifestLoadError::LazyWithEvents {
-                    name: manifest.name.clone(),
-                    events: manifest.events.subscribe.clone(),
-                },
-            ));
-            continue;
+        match validate_manifest_declaration(&manifest) {
+            Ok(()) => {}
+            Err(ManifestDeclarationError::InvalidManifest(source)) => {
+                errors.push((
+                    ext_dir.clone(),
+                    ManifestLoadError::InvalidDeclaration {
+                        path: manifest_path,
+                        source,
+                    },
+                ));
+                continue;
+            }
+            Err(ManifestDeclarationError::LazyWithEvents) => {
+                errors.push((
+                    ext_dir.clone(),
+                    ManifestLoadError::LazyWithEvents {
+                        name: manifest.name.clone(),
+                        events: manifest.events.subscribe.clone(),
+                    },
+                ));
+                continue;
+            }
         }
 
         results.push((ext_dir, manifest));
@@ -571,6 +577,7 @@ pub(crate) fn load_extensions_with_register<T: Into<Option<Duration>>>(
 ) {
     load_extensions_with_register_cancellable(
         dirs,
+        &[],
         deps,
         request_timeout,
         disabled,
@@ -580,8 +587,10 @@ pub(crate) fn load_extensions_with_register<T: Into<Option<Duration>>>(
     );
 }
 
+#[allow(clippy::too_many_arguments)] // Required public composition signature includes linked roots.
 pub(crate) fn load_extensions_with_register_cancellable<T: Into<Option<Duration>>>(
     dirs: &[PathBuf],
+    linked_roots: &[PathBuf],
     deps: HostDeps,
     request_timeout: T,
     disabled: &[String],
@@ -591,6 +600,7 @@ pub(crate) fn load_extensions_with_register_cancellable<T: Into<Option<Duration>
 ) {
     load_extensions_with_register_cancellable_inner(
         dirs,
+        linked_roots,
         deps,
         ExtensionRequestTimeouts::default_only(request_timeout),
         disabled,
@@ -600,8 +610,10 @@ pub(crate) fn load_extensions_with_register_cancellable<T: Into<Option<Duration>
     );
 }
 
+#[allow(dead_code, clippy::too_many_arguments)] // Required public composition signature includes linked roots.
 pub(crate) fn load_extensions_with_register_cancellable_with_timeouts(
     dirs: &[PathBuf],
+    linked_roots: &[PathBuf],
     deps: HostDeps,
     request_timeouts: ExtensionRequestTimeouts,
     disabled: &[String],
@@ -611,6 +623,7 @@ pub(crate) fn load_extensions_with_register_cancellable_with_timeouts(
 ) {
     load_extensions_with_register_cancellable_inner(
         dirs,
+        linked_roots,
         deps,
         request_timeouts,
         disabled,
@@ -620,120 +633,344 @@ pub(crate) fn load_extensions_with_register_cancellable_with_timeouts(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_extensions_with_register_cancellable_inner(
     dirs: &[PathBuf],
+    linked_roots: &[PathBuf],
     deps: HostDeps,
     request_timeouts: ExtensionRequestTimeouts,
     disabled: &[String],
     init_configs: &ExtensionInitConfigMap,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
+    register_instance: impl FnMut(Box<dyn ExtensionInstance>, &str, &Path),
+) {
+    let Some(installed) = scan_installed_extensions(dirs, cancelled) else {
+        return;
+    };
+    let (mut admitted, mut reserved_identities, mut reserved_tools) =
+        admit_installed_extensions(installed, disabled, init_configs);
+    if !admit_linked_extensions(
+        linked_roots,
+        disabled,
+        init_configs,
+        cancelled,
+        &mut admitted,
+        &mut reserved_identities,
+        &mut reserved_tools,
+    ) {
+        return;
+    }
+    activate_extensions(
+        admitted,
+        &deps,
+        &request_timeouts,
+        init_configs,
+        cancelled,
+        register_instance,
+    );
+}
+
+fn scan_installed_extensions(
+    dirs: &[PathBuf],
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<Vec<(usize, PathBuf, ExtensionManifest)>> {
+    let mut entries = Vec::new();
+    let mut load_errors = Vec::new();
+    for (scope_idx, dir) in dirs.iter().enumerate() {
+        if is_cancelled(cancelled) {
+            return None;
+        }
+        entries.extend(
+            read_manifests_from_dir(dir, &mut load_errors)
+                .into_iter()
+                .map(|(ext_dir, manifest)| (scope_idx, ext_dir, manifest)),
+        );
+    }
+    for (_, error) in load_errors {
+        eprintln!("tower: warning — skipping extension: {error}");
+    }
+    Some(entries)
+}
+
+fn admit_installed_extensions(
+    entries: Vec<(usize, PathBuf, ExtensionManifest)>,
+    disabled: &[String],
+    init_configs: &ExtensionInitConfigMap,
+) -> (
+    Vec<(PathBuf, ExtensionManifest)>,
+    HashSet<String>,
+    HashSet<String>,
+) {
+    let shadow_input = entries
+        .iter()
+        .map(|(scope, _, manifest)| (*scope, manifest.name.clone()))
+        .collect::<Vec<_>>();
+    let decisions = decide_shadowing(&shadow_input);
+    let mut admitted = Vec::new();
+    let mut reserved_identities = HashSet::new();
+    let mut reserved_tools = HashSet::new();
+
+    for ((scope, ext_dir, manifest), decision) in entries.into_iter().zip(decisions) {
+        match decision {
+            Shadow::Keep => {
+                reserve_extension_contract(
+                    &manifest,
+                    &mut reserved_identities,
+                    &mut reserved_tools,
+                );
+                if !extension_is_filtered(&manifest, disabled, init_configs) {
+                    admitted.push((ext_dir, manifest));
+                }
+            }
+            Shadow::Overridden => eprintln!(
+                "tower: info — extension '{}' (scope {scope}) overridden by a \
+                 higher-precedence (local) scope",
+                manifest.name
+            ),
+            Shadow::DuplicateInScope => eprintln!(
+                "tower: warning — skipping extension '{}': duplicate name in the same scope",
+                manifest.name
+            ),
+        }
+    }
+    (admitted, reserved_identities, reserved_tools)
+}
+
+fn admit_linked_extensions(
+    linked_roots: &[PathBuf],
+    disabled: &[String],
+    init_configs: &ExtensionInitConfigMap,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+    admitted: &mut Vec<(PathBuf, ExtensionManifest)>,
+    reserved_identities: &mut HashSet<String>,
+    reserved_tools: &mut HashSet<String>,
+) -> bool {
+    for (index, root) in linked_roots.iter().enumerate() {
+        if is_cancelled(cancelled) {
+            return false;
+        }
+        let package = match load_linked_package(root) {
+            Ok(package) => package,
+            Err(code) => {
+                warn_linked_entry(index, code);
+                continue;
+            }
+        };
+        if is_cancelled(cancelled) {
+            return false;
+        }
+
+        let mut manifest = package.manifest;
+        if reserved_identities.contains(&manifest.name) {
+            warn_linked_entry(index, LinkedWarningCode::IdentityConflict);
+            continue;
+        }
+        let exposed_tools = manifest
+            .tools
+            .iter()
+            .map(|tool| public_extension_tool_name(&manifest.name, &tool.name))
+            .collect::<Vec<_>>();
+        if exposed_tools
+            .iter()
+            .any(|tool| reserved_tools.contains(tool))
+        {
+            warn_linked_entry(index, LinkedWarningCode::ToolConflict);
+            continue;
+        }
+
+        reserved_identities.insert(manifest.name.clone());
+        reserved_tools.extend(exposed_tools);
+        if !extension_is_filtered(&manifest, disabled, init_configs) {
+            manifest.command[0] = package.executable.canonical_path.to_string_lossy().into();
+            admitted.push((package.canonical_root, manifest));
+        }
+    }
+    true
+}
+
+fn activate_extensions(
+    admitted: Vec<(PathBuf, ExtensionManifest)>,
+    deps: &HostDeps,
+    request_timeouts: &ExtensionRequestTimeouts,
+    init_configs: &ExtensionInitConfigMap,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
     mut register_instance: impl FnMut(Box<dyn ExtensionInstance>, &str, &Path),
 ) {
-    // ── Phase 1: scan every scope, read manifests. ────────────────────────────
-    let mut all_entries: Vec<(usize, PathBuf, ExtensionManifest)> = Vec::new();
-    let mut load_errors: Vec<(PathBuf, ManifestLoadError)> = Vec::new();
-
-    for (scope_idx, dir) in dirs.iter().enumerate() {
-        if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
-            return;
-        }
-        let entries = read_manifests_from_dir(dir, &mut load_errors);
-        for (ext_dir, manifest) in entries {
-            all_entries.push((scope_idx, ext_dir, manifest));
-        }
-    }
-
-    // Log all manifest load errors as warnings (UN2 / AC5).
-    for (_, err) in &load_errors {
-        eprintln!("tower: warning — skipping extension: {err}");
-    }
-
-    // ── Phase 2: apply disable list and opt-in extension gates. ──────────────
-    let mut after_disable: Vec<(usize, PathBuf, ExtensionManifest)> = Vec::new();
-    for (scope_idx, ext_dir, manifest) in all_entries {
-        if disabled.iter().any(|d| d == &manifest.name) {
-            eprintln!(
-                "tower: info — extension '{}' disabled by [extensions] disabled",
-                manifest.name
-            );
-            continue;
-        }
-        if manifest.name == "debug" && !init_configs.contains_key("debug") {
-            continue;
-        }
-        after_disable.push((scope_idx, ext_dir, manifest));
-    }
-
-    // ── Phase 3: resolve shadowing (local overrides global). ─────────────────
-    let shadow_input: Vec<(usize, String)> = after_disable
-        .iter()
-        .map(|(idx, _, m)| (*idx, m.name.clone()))
-        .collect();
-    let decisions = decide_shadowing(&shadow_input);
-
-    // ── Phase 4: activate survivors and register. ─────────────────────────────
-    for ((scope_idx, ext_dir, manifest), decision) in after_disable.into_iter().zip(decisions) {
-        if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+    for (ext_dir, manifest) in admitted {
+        if is_cancelled(cancelled) {
             return;
         }
         let name = manifest.name.clone();
         let init_config = init_configs.get(&name).cloned();
-        match decision {
-            Shadow::Keep => {
-                let instance_timeout = request_timeouts.for_extension(&name);
-                // Resolve the command: if the first element is a relative path
-                // (not starting with '/'), resolve it relative to ext_dir.
-                let manifest = resolve_command_paths(manifest, &ext_dir);
-                let instance_deps = prepare_manifest_deps(&deps, &manifest);
+        let instance_timeout = request_timeouts.for_extension(&name);
+        let manifest = resolve_command_paths(manifest, &ext_dir);
+        let instance_deps = prepare_manifest_deps(deps, &manifest);
+        let mut instance: Box<dyn ExtensionInstance> = match manifest.activation {
+            Activation::Eager => match super::sidecar::SidecarHostAdapter::spawn(
+                manifest.clone(),
+                instance_deps,
+                instance_timeout,
+                init_config.clone(),
+            ) {
+                Ok(instance) => instance,
+                Err(fault) => {
+                    eprintln!(
+                        "tower: warning — failed to spawn eager extension '{name}' from {}: {fault}",
+                        ext_dir.display()
+                    );
+                    Box::new(FailedEagerExtension { manifest, fault })
+                }
+            },
+            Activation::Lazy => Box::new(ExtensionSupervisor::new(
+                manifest,
+                instance_deps,
+                instance_timeout,
+                init_config,
+            )),
+        };
 
-                let instance: Box<dyn ExtensionInstance> = match manifest.activation {
-                    Activation::Eager => {
-                        // Spawn immediately — must be running before events flow (EV1).
-                        match super::sidecar::SidecarHostAdapter::spawn(
-                            manifest.clone(),
-                            instance_deps,
-                            instance_timeout,
-                            init_config.clone(),
-                        ) {
-                            Ok(inst) => inst,
-                            Err(e) => {
-                                eprintln!(
-                                    "tower: warning — failed to spawn eager extension '{name}' from {}: {e}",
-                                    ext_dir.display()
-                                );
-                                Box::new(FailedEagerExtension { manifest, fault: e })
-                            }
-                        }
-                    }
-                    Activation::Lazy => {
-                        // Wrap in supervisor — spawn deferred to first call.
-                        Box::new(ExtensionSupervisor::new(
-                            manifest,
-                            instance_deps,
-                            instance_timeout,
-                            init_config,
-                        ))
-                    }
-                };
-
-                register_instance(instance, &name, &ext_dir);
-            }
-            Shadow::Overridden => {
-                eprintln!(
-                    "tower: info — extension '{name}' (scope {scope_idx}) overridden by a \
-                     higher-precedence (local) scope"
-                );
-            }
-            Shadow::DuplicateInScope => {
-                eprintln!(
-                    "tower: warning — skipping extension '{name}': duplicate name in the same scope"
-                );
-            }
+        if is_cancelled(cancelled) {
+            instance.shutdown();
+            return;
         }
+        register_instance(instance, &name, &ext_dir);
     }
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy)]
+pub(crate) enum LinkedWarningCode {
+    StalePath,
+    UnsafePath,
+    InvalidPackage,
+    IdentityConflict,
+    ToolConflict,
+}
+
+impl LinkedWarningCode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::StalePath => "stale-path",
+            Self::UnsafePath => "unsafe-path",
+            Self::InvalidPackage => "invalid-package",
+            Self::IdentityConflict => "identity-conflict",
+            Self::ToolConflict => "tool-conflict",
+        }
+    }
+}
+
+fn warn_linked_entry(index: usize, code: LinkedWarningCode) {
+    eprintln!(
+        "tower: warning — skipping linked extension entry {index} [{}]",
+        code.as_str()
+    );
+}
+
+fn is_cancelled(cancelled: Option<&std::sync::atomic::AtomicBool>) -> bool {
+    cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+}
+
+fn extension_is_filtered(
+    manifest: &ExtensionManifest,
+    disabled: &[String],
+    init_configs: &ExtensionInitConfigMap,
+) -> bool {
+    if disabled.iter().any(|name| name == &manifest.name) {
+        eprintln!(
+            "tower: info — extension '{}' disabled by [extensions] disabled",
+            manifest.name
+        );
+        return true;
+    }
+    manifest.name == "debug" && !init_configs.contains_key("debug")
+}
+
+fn reserve_extension_contract(
+    manifest: &ExtensionManifest,
+    identities: &mut HashSet<String>,
+    tools: &mut HashSet<String>,
+) {
+    identities.insert(manifest.name.clone());
+    tools.extend(
+        manifest
+            .tools
+            .iter()
+            .map(|tool| public_extension_tool_name(&manifest.name, &tool.name)),
+    );
+}
+
+/// Existing config entries must already be canonical, both during link conflict
+/// checks and at startup. A new CLI argument may still be a package alias.
+pub(crate) fn load_linked_package(
+    root: &Path,
+) -> Result<super::package::ExternalPackage, LinkedWarningCode> {
+    let canonical_root = validate_linked_root(root)?;
+    match load_external_package(root) {
+        Ok(package) => {
+            let current_root = validate_linked_root(root)?;
+            if package.canonical_root != canonical_root || package.canonical_root != current_root {
+                return Err(LinkedWarningCode::UnsafePath);
+            }
+            Ok(package)
+        }
+        Err(error) => Err(classify_linked_package_error(root, error)),
+    }
+}
+
+fn validate_linked_root(root: &Path) -> Result<PathBuf, LinkedWarningCode> {
+    if !root.is_absolute() || has_explicit_dot_or_parent(root) {
+        return Err(LinkedWarningCode::UnsafePath);
+    }
+
+    match std::fs::symlink_metadata(root) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(LinkedWarningCode::StalePath);
+        }
+        Err(_) => return Err(LinkedWarningCode::UnsafePath),
+    }
+
+    let canonical = match root.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(LinkedWarningCode::StalePath);
+        }
+        Err(_) => return Err(LinkedWarningCode::UnsafePath),
+    };
+    if canonical.as_os_str() != root.as_os_str() {
+        return Err(LinkedWarningCode::UnsafePath);
+    }
+    if !canonical.is_dir() {
+        return Err(LinkedWarningCode::StalePath);
+    }
+    Ok(canonical)
+}
+
+fn has_explicit_dot_or_parent(path: &Path) -> bool {
+    path.as_os_str()
+        .as_encoded_bytes()
+        .split(|byte| matches!(byte, b'/' | b'\\'))
+        .any(|component| component == b"." || component == b"..")
+}
+
+fn classify_linked_package_error(root: &Path, error: ExternalPackageError) -> LinkedWarningCode {
+    if let Err(code) = validate_linked_root(root) {
+        return code;
+    }
+
+    match error {
+        ExternalPackageError::PackageRoot => LinkedWarningCode::InvalidPackage,
+        ExternalPackageError::ManifestRead => match root.join("extension.toml").canonicalize() {
+            Ok(manifest) if !manifest.starts_with(root) => LinkedWarningCode::UnsafePath,
+            _ => LinkedWarningCode::InvalidPackage,
+        },
+        ExternalPackageError::ExecutableAbsolute
+        | ExternalPackageError::ExecutableTraversal
+        | ExternalPackageError::ExecutableEscapesPackage => LinkedWarningCode::UnsafePath,
+        _ => LinkedWarningCode::InvalidPackage,
+    }
+}
 
 /// Resolve relative command paths against the extension directory.
 ///
@@ -1207,6 +1444,7 @@ activation = "lazy"
             let started = Instant::now();
             super::load_extensions_with_register_cancellable_with_timeouts(
                 &[extensions.path().to_path_buf()],
+                &[],
                 make_host_deps(),
                 super::ExtensionRequestTimeouts::with_lint(Duration::from_millis(80), deadline),
                 &[],
@@ -1236,6 +1474,7 @@ activation = "lazy"
         let mut instances = Vec::new();
         super::load_extensions_with_register_cancellable_with_timeouts(
             &[extensions.path().to_path_buf()],
+            &[],
             make_host_deps(),
             super::ExtensionRequestTimeouts::with_lint(
                 Duration::from_millis(80),
@@ -1265,6 +1504,7 @@ activation = "lazy"
 
         super::load_extensions_with_register_cancellable_with_timeouts(
             &[extensions.path().to_path_buf()],
+            &[],
             make_host_deps(),
             super::ExtensionRequestTimeouts::with_lint(
                 Duration::from_millis(80),
@@ -1300,6 +1540,7 @@ activation = "lazy"
                 global_extensions.path().to_path_buf(),
                 local_extensions.path().to_path_buf(),
             ],
+            &[],
             make_host_deps(),
             super::ExtensionRequestTimeouts::with_lint(
                 Duration::from_millis(80),
@@ -1333,6 +1574,7 @@ activation = "lazy"
 
         super::load_extensions_with_register_cancellable_with_timeouts(
             &[extensions.path().to_path_buf()],
+            &[],
             make_host_deps(),
             super::ExtensionRequestTimeouts::with_lint(
                 Duration::from_millis(80),
@@ -1879,6 +2121,734 @@ printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"type":"Initialized","data":{"t
                 "unrelated extension received LSP config: {other_initialize}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    const LINKED_WARNING_CAPTURE_ROOT: &str = "TOWER_TEST_LINKED_WARNING_CAPTURE_ROOT";
+    #[cfg(unix)]
+    const LINKED_CANCELLATION_CAPTURE_ROOT: &str = "TOWER_TEST_LINKED_CANCELLATION_CAPTURE_ROOT";
+
+    #[cfg(unix)]
+    fn linked_manifest(name: &str, tool: &str, activation: &str, command: &str) -> String {
+        format!(
+            "protocol_version = 1\nname = {name:?}\nversion = \"0.1.0\"\ncommand = [{command:?}]\nactivation = {activation:?}\n\n[[tools]]\nname = {tool:?}\ndescription = \"linked fixture tool\"\nschema_json = \"{{}}\"\n"
+        )
+    }
+
+    #[cfg(unix)]
+    fn write_linked_package(root: &Path, name: &str, tool: &str, activation: &str, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::write(
+            root.join("extension.toml"),
+            linked_manifest(name, tool, activation, "sidecar"),
+        )
+        .unwrap();
+        let executable = root.join("sidecar");
+        std::fs::write(&executable, script).unwrap();
+        let mut permissions = std::fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(executable, permissions).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn installed_manifest(name: &str, tool: &str) -> String {
+        minimal_manifest_toml(name, "lazy")
+            + &tool_declaration(tool, "installed fixture tool", "{}")
+    }
+
+    #[cfg(unix)]
+    fn load_linked_for_test(
+        dirs: &[PathBuf],
+        linked_roots: &[PathBuf],
+        disabled: &[String],
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Vec<(
+        String,
+        PathBuf,
+        Box<dyn crate::domain::extension_host::ExtensionInstance>,
+    )> {
+        let mut registered = Vec::new();
+        super::load_extensions_with_register_cancellable(
+            dirs,
+            linked_roots,
+            make_host_deps(),
+            Duration::from_secs(2),
+            disabled,
+            &ExtensionInitConfigMap::new(),
+            cancelled,
+            |instance, name, root| {
+                registered.push((name.to_owned(), root.to_path_buf(), instance));
+            },
+        );
+        registered
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn valid_linked_package_is_loaded_without_changing_installed_discovery() {
+        let fixture = TempDir::new().unwrap();
+        let installed = fixture.path().join("installed");
+        write_manifest(
+            &installed,
+            "installed",
+            &installed_manifest("installed", "installed_tool"),
+        );
+
+        let links = fixture.path().join("links");
+        let first = links.join("first");
+        let second = links.join("second");
+        let unlisted_sibling = links.join("unlisted-sibling");
+        for (root, name, tool) in [
+            (&first, "first", "first_tool"),
+            (&second, "second", "second_tool"),
+            (&unlisted_sibling, "unlisted", "unlisted_tool"),
+        ] {
+            write_linked_package(root, name, tool, "lazy", "#!/bin/sh\nexit 0\n");
+        }
+
+        let registered = load_linked_for_test(
+            std::slice::from_ref(&installed),
+            &[second.clone(), first.clone()],
+            &[],
+            None,
+        );
+        let observed = registered
+            .iter()
+            .map(|(name, root, _)| (name.as_str(), root.as_path()))
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            observed,
+            vec![
+                ("installed", installed.join("installed").as_path()),
+                ("second", second.canonicalize().unwrap().as_path()),
+                ("first", first.canonicalize().unwrap().as_path()),
+            ]
+        );
+        assert!(
+            registered.iter().all(|(name, _, _)| name != "unlisted"),
+            "linked discovery must not scan siblings of configured package roots"
+        );
+    }
+
+    #[cfg(unix)]
+    fn invalid_link_roots(base: &Path) -> Vec<PathBuf> {
+        let mut explicit_dot = base.as_os_str().to_os_string();
+        explicit_dot.push("/./valid-contained");
+        vec![
+            PathBuf::from("PRIVATE_RELATIVE_LINK_SENTINEL"),
+            PathBuf::from(explicit_dot),
+            base.join("PRIVATE_MISSING_ROOT_SENTINEL"),
+            base.join("dangling-root-link"),
+            base.join("root-alias"),
+            base.join("not-a-directory"),
+            base.join("missing-manifest"),
+            base.join("missing-executable"),
+            base.join("dangling-executable"),
+            base.join("manifest-escape"),
+            base.join("absolute-executable"),
+            base.join("traversing-executable"),
+            base.join("escaping-executable"),
+            base.join("valid-contained"),
+            base.join("malformed-manifest"),
+            base.join("identity-conflict"),
+            base.join("tool-conflict"),
+            base.join("valid-sibling"),
+            base.join("earlier-link-conflict"),
+        ]
+    }
+
+    #[cfg(unix)]
+    fn install_invalid_link_fixtures(base: &Path) -> PathBuf {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let installed = base.join("installed");
+        write_manifest(
+            &installed,
+            "installed",
+            &installed_manifest("installed", "installed_tool"),
+        );
+        write_manifest(&installed, "ast", &installed_manifest("ast", "get_outline"));
+
+        let contained = base.join("valid-contained");
+        std::fs::create_dir_all(&contained).unwrap();
+        std::fs::write(
+            contained.join("extension.toml"),
+            linked_manifest("contained", "contained_tool", "lazy", "sidecar"),
+        )
+        .unwrap();
+        let real_executable = contained.join("real-sidecar");
+        std::fs::write(&real_executable, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut permissions = std::fs::metadata(&real_executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&real_executable, permissions).unwrap();
+        symlink("real-sidecar", contained.join("sidecar")).unwrap();
+
+        symlink(
+            base.join("PRIVATE_DANGLING_TARGET"),
+            base.join("dangling-root-link"),
+        )
+        .unwrap();
+        symlink(&contained, base.join("root-alias")).unwrap();
+        std::fs::write(base.join("not-a-directory"), "not a directory").unwrap();
+        std::fs::create_dir(base.join("missing-manifest")).unwrap();
+
+        let missing_executable = base.join("missing-executable");
+        std::fs::create_dir(&missing_executable).unwrap();
+        std::fs::write(
+            missing_executable.join("extension.toml"),
+            linked_manifest("missing_executable", "missing_tool", "lazy", "sidecar"),
+        )
+        .unwrap();
+
+        let dangling_executable = base.join("dangling-executable");
+        std::fs::create_dir(&dangling_executable).unwrap();
+        std::fs::write(
+            dangling_executable.join("extension.toml"),
+            linked_manifest("dangling_executable", "dangling_tool", "lazy", "sidecar"),
+        )
+        .unwrap();
+        symlink(
+            base.join("PRIVATE_DANGLING_EXECUTABLE_TARGET"),
+            dangling_executable.join("sidecar"),
+        )
+        .unwrap();
+
+        let manifest_escape = base.join("manifest-escape");
+        std::fs::create_dir(&manifest_escape).unwrap();
+        let escaped_manifest = base.join("PRIVATE_ESCAPED_MANIFEST.toml");
+        std::fs::write(
+            &escaped_manifest,
+            linked_manifest("escaped_manifest", "escaped_tool", "lazy", "sidecar"),
+        )
+        .unwrap();
+        symlink(&escaped_manifest, manifest_escape.join("extension.toml")).unwrap();
+
+        for (directory, name, command) in [
+            ("absolute-executable", "absolute", "/bin/sh"),
+            ("traversing-executable", "traversing", "../outside-sidecar"),
+        ] {
+            let root = base.join(directory);
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(
+                root.join("extension.toml"),
+                linked_manifest(name, "unsafe_tool", "lazy", command),
+            )
+            .unwrap();
+        }
+
+        let outside = base.join("PRIVATE_OUTSIDE_EXECUTABLE_SENTINEL");
+        std::fs::write(&outside, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut permissions = std::fs::metadata(&outside).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&outside, permissions).unwrap();
+        let escaping = base.join("escaping-executable");
+        std::fs::create_dir(&escaping).unwrap();
+        std::fs::write(
+            escaping.join("extension.toml"),
+            linked_manifest("escaping", "escaping_tool", "lazy", "sidecar"),
+        )
+        .unwrap();
+        symlink(&outside, escaping.join("sidecar")).unwrap();
+
+        let malformed = base.join("malformed-manifest");
+        std::fs::create_dir(&malformed).unwrap();
+        std::fs::write(
+            malformed.join("extension.toml"),
+            "PRIVATE_MANIFEST_SENTINEL = = =",
+        )
+        .unwrap();
+
+        write_linked_package(
+            &base.join("identity-conflict"),
+            "installed",
+            "other_tool",
+            "lazy",
+            "#!/bin/sh\nexit 0\n",
+        );
+        write_linked_package(
+            &base.join("tool-conflict"),
+            "ast_get",
+            "outline",
+            "lazy",
+            "#!/bin/sh\nexit 0\n",
+        );
+        write_linked_package(
+            &base.join("valid-sibling"),
+            "survivor",
+            "survivor_tool",
+            "lazy",
+            "#!/bin/sh\nexit 0\n",
+        );
+        write_linked_package(
+            &base.join("earlier-link-conflict"),
+            "survivor",
+            "later_tool",
+            "lazy",
+            "#!/bin/sh\nexit 0\n",
+        );
+        installed
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_linked_package_is_isolated_without_changing_installed_discovery() {
+        if let Some(base) = std::env::var_os(LINKED_WARNING_CAPTURE_ROOT) {
+            let base = PathBuf::from(base);
+            let installed = base.join("installed");
+            let registered = load_linked_for_test(
+                std::slice::from_ref(&installed),
+                &invalid_link_roots(&base),
+                &[],
+                None,
+            );
+            let names = registered
+                .iter()
+                .map(|(name, _, _)| name.as_str())
+                .collect::<Vec<_>>();
+            assert!(names.contains(&"installed"));
+            assert!(names.contains(&"ast"));
+            assert!(names.contains(&"contained"));
+            assert!(names.contains(&"survivor"));
+            return;
+        }
+
+        let fixture = TempDir::new().unwrap();
+        let installed = install_invalid_link_fixtures(fixture.path());
+        let roots = invalid_link_roots(fixture.path());
+        let canonical_contained = fixture
+            .path()
+            .join("valid-contained")
+            .canonicalize()
+            .unwrap();
+        assert_eq!(
+            roots[1].components().collect::<Vec<_>>(),
+            canonical_contained.components().collect::<Vec<_>>()
+        );
+        assert_ne!(roots[1].as_os_str(), canonical_contained.as_os_str());
+        assert_ne!(
+            roots[4].as_os_str(),
+            roots[4].canonicalize().unwrap().as_os_str()
+        );
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg(
+                "adapters::extension::discovery::tests::invalid_linked_package_is_isolated_without_changing_installed_discovery",
+            )
+            .arg("--exact")
+            .arg("--nocapture")
+            .env(LINKED_WARNING_CAPTURE_ROOT, fixture.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "linked-warning child failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let expected = [
+            (0, "unsafe-path"),
+            (1, "unsafe-path"),
+            (2, "stale-path"),
+            (3, "stale-path"),
+            (4, "unsafe-path"),
+            (5, "stale-path"),
+            (6, "invalid-package"),
+            (7, "invalid-package"),
+            (8, "invalid-package"),
+            (9, "unsafe-path"),
+            (10, "unsafe-path"),
+            (11, "unsafe-path"),
+            (12, "unsafe-path"),
+            (14, "invalid-package"),
+            (15, "identity-conflict"),
+            (16, "tool-conflict"),
+            (18, "identity-conflict"),
+        ]
+        .into_iter()
+        .map(|(index, code)| {
+            format!("tower: warning — skipping linked extension entry {index} [{code}]\n")
+        })
+        .collect::<String>();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(stderr, expected);
+        for secret in [
+            "PRIVATE_RELATIVE_LINK_SENTINEL",
+            "PRIVATE_MISSING_ROOT_SENTINEL",
+            "PRIVATE_DANGLING_TARGET",
+            "PRIVATE_DANGLING_EXECUTABLE_TARGET",
+            "PRIVATE_ESCAPED_MANIFEST",
+            "PRIVATE_OUTSIDE_EXECUTABLE_SENTINEL",
+            "PRIVATE_MANIFEST_SENTINEL",
+            installed.to_str().unwrap(),
+        ] {
+            assert!(
+                !stderr.contains(secret),
+                "warning leaked {secret:?}: {stderr}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installed_winners_and_explicit_overrides_take_priority_over_links() {
+        let fixture = TempDir::new().unwrap();
+        let installed = fixture.path().join("installed");
+        write_manifest(
+            &installed,
+            "ast",
+            &installed_manifest("ast", "installed_outline"),
+        );
+        let conflicting_link = fixture.path().join("linked-ast");
+        write_linked_package(
+            &conflicting_link,
+            "ast",
+            "linked_outline",
+            "lazy",
+            "#!/bin/sh\nexit 0\n",
+        );
+        let independent_link = fixture.path().join("linked-independent");
+        write_linked_package(
+            &independent_link,
+            "linked",
+            "linked_tool",
+            "lazy",
+            "#!/bin/sh\nexit 0\n",
+        );
+
+        let installed_first = load_linked_for_test(
+            std::slice::from_ref(&installed),
+            &[conflicting_link, independent_link.clone()],
+            &[],
+            None,
+        );
+        let tools = installed_first
+            .iter()
+            .flat_map(|(_, _, instance)| {
+                instance
+                    .manifest()
+                    .tools
+                    .iter()
+                    .map(|tool| tool.name.as_str())
+            })
+            .collect::<Vec<_>>();
+        assert!(tools.contains(&"installed_outline"));
+        assert!(tools.contains(&"linked_tool"));
+        assert!(!tools.contains(&"linked_outline"));
+
+        let workspace = fixture.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let cli = fixture.path().join("cli-override");
+        let env = fixture.path().join("env-override");
+        write_manifest(&cli, "cli", &installed_manifest("cli", "cli_tool"));
+        write_manifest(&env, "env", &installed_manifest("env", "env_tool"));
+
+        for (cli_arg, env_var, dirs, expected) in [
+            (
+                Some(cli.to_str().unwrap()),
+                Some(env.to_str().unwrap()),
+                resolve_extension_dirs(
+                    Some(cli.to_str().unwrap()),
+                    Some(env.to_str().unwrap()),
+                    Some(installed.clone()),
+                    &workspace,
+                ),
+                "cli",
+            ),
+            (
+                None,
+                Some(env.to_str().unwrap()),
+                resolve_extension_dirs(
+                    None,
+                    Some(env.to_str().unwrap()),
+                    Some(installed),
+                    &workspace,
+                ),
+                "env",
+            ),
+        ] {
+            let selected_links =
+                crate::adapters::daemon::engine::linked_roots_for_extension_discovery(
+                    cli_arg,
+                    env_var,
+                    std::slice::from_ref(&independent_link),
+                );
+            assert!(
+                selected_links.is_empty(),
+                "explicit override must suppress configured links"
+            );
+            let registered = load_linked_for_test(&dirs, selected_links, &[], None);
+            assert_eq!(
+                registered
+                    .iter()
+                    .map(|(name, _, _)| name.as_str())
+                    .collect::<Vec<_>>(),
+                vec![expected],
+                "explicit directory overrides must replace defaults and linked roots"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_packages_obey_disabled_names_and_cancellation_before_registration() {
+        if let Some(base) = std::env::var_os(LINKED_CANCELLATION_CAPTURE_ROOT) {
+            let base = PathBuf::from(base);
+            let disabled = load_linked_for_test(
+                &[],
+                &[base.join("reserved-first"), base.join("reserved-second")],
+                &["reserved".to_owned()],
+                None,
+            );
+            assert!(disabled.is_empty());
+
+            let cancelled = std::sync::atomic::AtomicBool::new(true);
+            let registered = load_linked_for_test(
+                &[],
+                &[base.join("PRIVATE_CANCELLED_LOADER_SENTINEL")],
+                &[],
+                Some(&cancelled),
+            );
+            assert!(registered.is_empty());
+
+            let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cancellation_signal = std::sync::Arc::clone(&cancelled);
+            let initialization_started = base.join("initialization-started");
+            let initialization_release = base.join("initialization-release");
+            let cancellation_thread = std::thread::spawn(move || {
+                while !initialization_started.exists() {
+                    std::thread::yield_now();
+                }
+                cancellation_signal.store(true, std::sync::atomic::Ordering::Release);
+                std::fs::write(initialization_release, []).unwrap();
+            });
+            let registered = load_linked_for_test(
+                &[],
+                &[base.join("cancel-during-initialize")],
+                &[],
+                Some(cancelled.as_ref()),
+            );
+            cancellation_thread.join().unwrap();
+            assert!(
+                registered.is_empty(),
+                "an eager linked extension must not register after cancellation during initialize"
+            );
+            assert!(
+                base.join("cancelled-instance-shutdown").exists(),
+                "the initialized sidecar must be shut down when cancellation wins"
+            );
+            return;
+        }
+
+        let fixture = TempDir::new().unwrap();
+        for directory in ["reserved-first", "reserved-second"] {
+            write_linked_package(
+                &fixture.path().join(directory),
+                "reserved",
+                directory,
+                "lazy",
+                "#!/bin/sh\nexit 0\n",
+            );
+        }
+        let cancellation_script = format!(
+            r#"#!/bin/sh
+touch '{}'
+while ! test -f '{}'; do sleep 0.01; done
+read -r initialize
+printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"type":"Initialized","data":{{"tools":[{{"name":"cancel_probe","description":"probe","schema_json":"{{}}"}}],"events":[],"capabilities":[]}}}}}}'
+read -r shutdown
+touch '{}'
+"#,
+            fixture.path().join("initialization-started").display(),
+            fixture.path().join("initialization-release").display(),
+            fixture.path().join("cancelled-instance-shutdown").display(),
+        );
+        write_linked_package(
+            &fixture.path().join("cancel-during-initialize"),
+            "cancel_during_initialize",
+            "cancel_probe",
+            "eager",
+            &cancellation_script,
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg(
+                "adapters::extension::discovery::tests::linked_packages_obey_disabled_names_and_cancellation_before_registration",
+            )
+            .arg("--exact")
+            .arg("--nocapture")
+            .env(LINKED_CANCELLATION_CAPTURE_ROOT, fixture.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "disabled/cancellation child failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(
+            stderr,
+            "tower: info — extension 'reserved' disabled by [extensions] disabled\n\
+             tower: warning — skipping linked extension entry 1 [identity-conflict]\n"
+        );
+        assert!(!stderr.contains("PRIVATE_CANCELLED_LOADER_SENTINEL"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_packages_use_existing_eager_and_lazy_supervision_paths() {
+        let fixture = TempDir::new().unwrap();
+        let eager_trace = fixture.path().join("eager-trace");
+        let lazy_trace = fixture.path().join("lazy-trace");
+        let restart_count = fixture.path().join("restart-count");
+
+        let eager_script = format!(
+            r#"#!/bin/sh
+printf '%s\n' spawned >> '{}'
+read -r initialize
+printf '%s\n' initialized >> '{}'
+printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"type":"Initialized","data":{{"tools":[{{"name":"eager_probe","description":"probe","schema_json":"{{}}"}}],"events":[],"capabilities":[]}}}}}}'
+while read -r request; do
+  case "$request" in
+    *'"method":"invokeTool"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"type":"ToolResult","data":{{"kind":"eager"}}}}}}' ;;
+    *'"method":"shutdown"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"type":"ShutdownAck"}}}}'; exit 0 ;;
+  esac
+done
+"#,
+            eager_trace.display(),
+            eager_trace.display()
+        );
+        let lazy_script = format!(
+            r#"#!/bin/sh
+printf '%s\n' spawned >> '{}'
+read -r initialize
+printf '%s\n' initialized >> '{}'
+printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"type":"Initialized","data":{{"tools":[{{"name":"lazy_probe","description":"probe","schema_json":"{{}}"}}],"events":[],"capabilities":[]}}}}}}'
+while read -r request; do
+  case "$request" in
+    *'"method":"invokeTool"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"type":"ToolResult","data":{{"kind":"lazy"}}}}}}' ;;
+    *'"method":"shutdown"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"type":"ShutdownAck"}}}}'; exit 0 ;;
+  esac
+done
+"#,
+            lazy_trace.display(),
+            lazy_trace.display()
+        );
+        let restart_script = format!(
+            r#"#!/bin/sh
+count=0
+if test -f '{}'; then count=$(cat '{}'); fi
+count=$((count + 1))
+printf '%s' "$count" > '{}'
+read -r initialize
+printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"type":"Initialized","data":{{"tools":[{{"name":"restart_probe","description":"probe","schema_json":"{{}}"}}],"events":[],"capabilities":[]}}}}}}'
+while read -r request; do
+  case "$request" in
+    *'"method":"invokeTool"'*)
+      if test "$count" -eq 1; then exit 1; fi
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"type":"ToolResult","data":{{"generation":2}}}}}}'
+      ;;
+    *'"method":"shutdown"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"type":"ShutdownAck"}}}}'; exit 0 ;;
+  esac
+done
+"#,
+            restart_count.display(),
+            restart_count.display(),
+            restart_count.display()
+        );
+
+        let eager = fixture.path().join("eager");
+        let lazy = fixture.path().join("lazy");
+        let restart = fixture.path().join("restart");
+        write_linked_package(&eager, "eager", "eager_probe", "eager", &eager_script);
+        write_linked_package(&lazy, "lazy", "lazy_probe", "lazy", &lazy_script);
+        write_linked_package(
+            &restart,
+            "restart",
+            "restart_probe",
+            "lazy",
+            &restart_script,
+        );
+
+        let mut registry = crate::domain::extension_host::ExtensionRegistry::new();
+        super::load_extensions_with_register_cancellable(
+            &[],
+            &[eager, lazy, restart],
+            make_host_deps(),
+            Duration::from_secs(2),
+            &[],
+            &ExtensionInitConfigMap::new(),
+            None,
+            |instance, _, _| registry.register(instance).unwrap(),
+        );
+
+        assert_eq!(
+            std::fs::read_to_string(&eager_trace).unwrap(),
+            "spawned\ninitialized\n"
+        );
+        assert!(
+            !lazy_trace.exists(),
+            "lazy package spawned during discovery"
+        );
+        assert!(
+            !restart_count.exists(),
+            "lazy supervisor spawned during discovery"
+        );
+        let declared = registry
+            .declared_tools()
+            .into_iter()
+            .map(|(_, tool)| tool.name)
+            .collect::<Vec<_>>();
+        assert_eq!(declared, vec!["eager_probe", "lazy_probe", "restart_probe"]);
+        assert_eq!(
+            registry
+                .invoke(
+                    "eager_probe",
+                    serde_json::json!({}),
+                    &crate::domain::NeverCancelled,
+                )
+                .unwrap(),
+            serde_json::json!({"kind": "eager"})
+        );
+        assert_eq!(
+            registry
+                .invoke(
+                    "lazy_probe",
+                    serde_json::json!({}),
+                    &crate::domain::NeverCancelled,
+                )
+                .unwrap(),
+            serde_json::json!({"kind": "lazy"})
+        );
+        assert_eq!(
+            std::fs::read_to_string(&lazy_trace).unwrap(),
+            "spawned\ninitialized\n"
+        );
+
+        assert!(
+            registry
+                .invoke(
+                    "restart_probe",
+                    serde_json::json!({}),
+                    &crate::domain::NeverCancelled,
+                )
+                .is_err()
+        );
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            registry
+                .invoke(
+                    "restart_probe",
+                    serde_json::json!({}),
+                    &crate::domain::NeverCancelled,
+                )
+                .unwrap(),
+            serde_json::json!({"generation": 2})
+        );
+        assert_eq!(std::fs::read_to_string(restart_count).unwrap(), "2");
     }
 
     // ── resolve_command_paths helper ──────────────────────────────────────────

@@ -80,6 +80,7 @@ serde = { version = "1.0.228", features = ["derive"] }
 # License: MIT/Apache-2.0 (transitive deps winnow/toml_edit/etc.), already
 # covered by deny.toml's allow list.
 toml = "1.1.2"
+toml_edit = "0.25.19"
 # Decision: sha2 for SHA-256 content hashes on indexed files (FileMetadata.content_hash).
 # Why: a 32-byte content fingerprint for change detection, computed in the fs adapter
 # (infra layer) — the domain only holds the opaque bytes. MIT/Apache-2.0 (RustCrypto),
@@ -92,6 +93,7 @@ sled = "0.34"
 # Trade-off: adds ~200 KB to binary vs. staying on postcard alone; unavoidable for
 # JSON-RPC compliance (spec U1). Scoped to the adapters/mcp layer — domain/ is untouched.
 serde_json = "1"
+semver = "1.0.28"
 regex = "1"
 url = "2.5.8"
 

@@ -512,3 +512,12 @@
 {"ts":1797262928,"op":"assert","clause":"trigger('lsp_lifecycle_fixture_deterministic_failures','extensions/fixtures/lsp_server/src/main.rs',file)"}
 {"ts":1797262929,"op":"assert","clause":"rule('lsp_initialization_public_diagnostics_coverage',test,'Exercise LSP initialization failure classification through the public diagnostics path using the real daemon, shipped sidecar, and native language-server fixture; assert the externally visible diagnostic outcome.',high,'implement')"}
 {"ts":1797262929,"op":"assert","clause":"trigger('lsp_initialization_public_diagnostics_coverage','crates/core_engine/tests/daemon_e2e.rs',file)"}
+{"ts":1797369250,"op":"assert","clause":"rule(focused_libtest_filter_requires_discovery, test, 'Pair every focused cargo test name filter with exact cargo test -- --list assertions because libtest exits successfully when the filter selects zero tests', high, 'F027 plan review remediation 2026-12-15')"}
+{"ts":1797423290,"op":"assert","clause":"rule('external_package_check_without_launch',pitfall,'Always validate external extension packages through shared manifest and executable checks without launching the extension process.',high,'implement')"}
+{"ts":1797423290,"op":"assert","clause":"trigger('external_package_check_without_launch','',project)"}
+{"ts":1797423291,"op":"assert","clause":"rule('external_extension_scaffold_atomic_publish',pitfall,'Always render external extension starter files in a staging directory and publish them only after complete successful generation.',high,'implement')"}
+{"ts":1797423291,"op":"assert","clause":"trigger('external_extension_scaffold_atomic_publish','',project)"}
+{"ts":1797423291,"op":"assert","clause":"rule('workspace_extension_links_canonical_atomic',architecture,'Ensure workspace extension links use canonical validated roots, reject collisions before mutation, and persist configuration atomically.',high,'implement')"}
+{"ts":1797423292,"op":"assert","clause":"trigger('workspace_extension_links_canonical_atomic','',project)"}
+{"ts":1797423292,"op":"assert","clause":"rule('linked_extension_discovery_isolates_invalid_links',pitfall,'Always revalidate workspace-linked extension packages before registration and isolate invalid links so one package cannot prevent valid extensions from loading.',high,'implement')"}
+{"ts":1797423292,"op":"assert","clause":"trigger('linked_extension_discovery_isolates_invalid_links','',project)"}

@@ -52,3 +52,15 @@ pub(crate) fn durable_write(dest: &Path, tmp: &Path, bytes: &[u8]) -> io::Result
     std::fs::rename(tmp, dest)?;
     Ok(())
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags};
+
+    rustix::fs::renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(io::Error::from)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn rename_noreplace(_from: &Path, _to: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
