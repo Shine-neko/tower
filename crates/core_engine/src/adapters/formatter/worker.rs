@@ -812,7 +812,10 @@ mod tests {
         .expect_err("non-zero formatter must retain exit evidence");
 
         assert!(matches!(missing, FormatterCommandError::Spawn(_)));
-        assert!(matches!(exited, FormatterCommandError::Exit));
+        assert!(
+            matches!(exited, FormatterCommandError::Exit),
+            "a formatter that exits non-zero before reading its input must report the exit, got {exited:?}"
+        );
     }
 
     #[cfg(unix)]
