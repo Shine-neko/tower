@@ -53,7 +53,8 @@ use super::package::{
 use super::supervisor::ExtensionSupervisor;
 use crate::adapters::mcp::tool_catalog::public_extension_tool_name;
 use crate::domain::extension_host::{
-    CancellationSignal, ExtensionCallError, ExtensionInstance, ExtensionRegistry,
+    CancellationSignal, ExtensionApplicationError, ExtensionCallError, ExtensionInstance,
+    ExtensionRegistry,
 };
 use crate::ports::AgentMemoryNamespace;
 
@@ -804,7 +805,22 @@ fn activate_extensions(
         let init_config = init_configs.get(&name).cloned();
         let instance_timeout = request_timeouts.for_extension(&name);
         let manifest = resolve_command_paths(manifest, &ext_dir);
-        let instance_deps = prepare_manifest_deps(deps, &manifest);
+        let instance_deps = match prepare_manifest_deps(deps, &manifest) {
+            Ok(instance_deps) => instance_deps,
+            Err(denial) => {
+                eprintln!(
+                    "tower: warning: extension '{name}' not loaded from {}: {}",
+                    ext_dir.display(),
+                    denial.detail()
+                );
+                register_instance(
+                    Box::new(StorageDeniedExtension { manifest, denial }),
+                    &name,
+                    &ext_dir,
+                );
+                continue;
+            }
+        };
         let mut instance: Box<dyn ExtensionInstance> = match manifest.activation {
             Activation::Eager => match super::sidecar::SidecarHostAdapter::spawn(
                 manifest.clone(),
@@ -1003,28 +1019,130 @@ fn resolve_command_paths(mut manifest: ExtensionManifest, ext_dir: &Path) -> Ext
     manifest
 }
 
+/// Why the host withholds agent memory storage from a manifest that needs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StorageDenial {
+    /// The `agent_memory` manifest does not declare `agent_memory_storage`.
+    NotDeclared,
+    /// Another extension declares `agent_memory_storage`.
+    NotPermitted,
+    /// The canonical workspace identity the namespace derives from is unavailable.
+    WorkspaceIdentityUnavailable,
+}
+
+impl StorageDenial {
+    /// JSON-RPC application error code for a tool call on a denied extension.
+    const ERROR_CODE: i32 = -32_008;
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::NotDeclared => "not_declared",
+            Self::NotPermitted => "not_permitted",
+            Self::WorkspaceIdentityUnavailable => "workspace_identity_unavailable",
+        }
+    }
+
+    fn detail(self) -> &'static str {
+        match self {
+            Self::NotDeclared => {
+                "its manifest does not declare the agent_memory_storage capability"
+            }
+            Self::NotPermitted => {
+                "only the 'agent_memory' extension may use the agent_memory_storage capability"
+            }
+            Self::WorkspaceIdentityUnavailable => {
+                "the workspace root could not be resolved to derive its agent memory namespace"
+            }
+        }
+    }
+}
+
+/// Stands in for an extension the host refused to spawn because it would run
+/// without the agent memory storage it needs. Every tool call answers with the
+/// typed reason instead of a protocol fault that would end in quarantine.
+struct StorageDeniedExtension {
+    manifest: ExtensionManifest,
+    denial: StorageDenial,
+}
+
+impl StorageDeniedExtension {
+    fn application_error(&self) -> ExtensionApplicationError {
+        ExtensionApplicationError {
+            code: StorageDenial::ERROR_CODE,
+            message: format!(
+                "extension '{}' not loaded: {}",
+                self.manifest.name,
+                self.denial.detail()
+            ),
+            data: Some(serde_json::json!({
+                "extension": self.manifest.name,
+                "capability": "agent_memory_storage",
+                "reason": self.denial.reason(),
+            })),
+        }
+    }
+}
+
+impl ExtensionInstance for StorageDeniedExtension {
+    fn manifest(&self) -> &ExtensionManifest {
+        &self.manifest
+    }
+
+    fn call_tool(
+        &mut self,
+        _: &str,
+        _: Value,
+        _: &dyn CancellationSignal,
+    ) -> Result<Value, ExtensionCallError> {
+        Err(ExtensionCallError::Application(self.application_error()))
+    }
+
+    fn deliver_event(&mut self, _: extension_protocol::Event) -> Result<(), ExtensionFault> {
+        Ok(())
+    }
+
+    fn shutdown(&mut self) {}
+}
+
 /// Bind storage to the manifest selected by normal scope precedence. Only the host
 /// supplies the project and extension identifiers used to derive the namespace.
-fn prepare_manifest_deps(deps: &HostDeps, manifest: &ExtensionManifest) -> HostDeps {
+///
+/// Returns the reason when the manifest needs storage the host will not grant, so
+/// the caller reports it instead of spawning a sidecar that cannot initialize.
+fn prepare_manifest_deps(
+    deps: &HostDeps,
+    manifest: &ExtensionManifest,
+) -> Result<HostDeps, StorageDenial> {
+    let memory = Capability::AgentMemoryStorage;
+    let declared = super::sidecar::declares_capability(manifest, &memory);
+    let permitted = super::sidecar::capability_allowed_for_manifest(manifest, &memory);
+    if declared && !permitted {
+        return Err(StorageDenial::NotPermitted);
+    }
     let mut instance = deps.clone();
     instance.agent_memory_namespace = None;
-    if instance.agent_memory_storage.is_some()
-        && super::sidecar::manifest_grants_capability(manifest, &Capability::AgentMemoryStorage)
-        && let Some(workspace) = deps
-            .fs
-            .workspace_root()
-            .and_then(|root| root.canonicalize().ok())
-    {
-        instance.agent_memory_namespace = AgentMemoryNamespace::from_trusted_identity(
-            workspace.as_os_str().as_encoded_bytes(),
-            manifest.name.as_bytes(),
-        )
-        .ok();
-    }
-    if instance.agent_memory_namespace.is_none() {
+    if deps.agent_memory_storage.is_none() || !permitted {
         instance.agent_memory_storage = None;
+        return Ok(instance);
     }
-    instance
+    if !declared {
+        return Err(StorageDenial::NotDeclared);
+    }
+    instance.agent_memory_namespace = deps
+        .fs
+        .workspace_root()
+        .and_then(|root| root.canonicalize().ok())
+        .and_then(|workspace| {
+            AgentMemoryNamespace::from_trusted_identity(
+                workspace.as_os_str().as_encoded_bytes(),
+                manifest.name.as_bytes(),
+            )
+            .ok()
+        });
+    if instance.agent_memory_namespace.is_none() {
+        return Err(StorageDenial::WorkspaceIdentityUnavailable);
+    }
+    Ok(instance)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -1396,20 +1514,228 @@ activation = "lazy"
             "../../../../../extensions/agent_memory/extension.toml"
         ))
         .unwrap();
-        let admitted = super::prepare_manifest_deps(&deps, &manifest);
+        let admitted = super::prepare_manifest_deps(&deps, &manifest).expect("storage granted");
         assert!(admitted.agent_memory_storage.is_some());
         assert!(admitted.agent_memory_namespace.is_some());
 
         manifest.name = "another_extension".to_owned();
-        let other = super::prepare_manifest_deps(&deps, &manifest);
-        assert!(other.agent_memory_storage.is_none());
-        assert!(other.agent_memory_namespace.is_none());
+        assert_eq!(
+            super::prepare_manifest_deps(&deps, &manifest).err(),
+            Some(super::StorageDenial::NotPermitted)
+        );
+        manifest.capabilities.required.clear();
+        let unrelated = super::prepare_manifest_deps(&deps, &manifest).expect("no storage asked");
+        assert!(unrelated.agent_memory_storage.is_none());
+        assert!(unrelated.agent_memory_namespace.is_none());
 
         manifest.name = "agent_memory".to_owned();
-        manifest.capabilities.required.clear();
-        let undeclared = super::prepare_manifest_deps(&deps, &manifest);
-        assert!(undeclared.agent_memory_storage.is_none());
-        assert!(undeclared.agent_memory_namespace.is_none());
+        assert_eq!(
+            super::prepare_manifest_deps(&deps, &manifest).err(),
+            Some(super::StorageDenial::NotDeclared)
+        );
+    }
+
+    // ── Withheld agent memory storage is reported, not spawned ───────────────
+
+    const CAPTURE_STORAGE_DENIAL_ROOT: &str = "TOWER_TEST_STORAGE_DENIAL_CAPTURE_ROOT";
+    const CAPTURE_STORAGE_DENIAL_WORKSPACE: &str = "TOWER_TEST_STORAGE_DENIAL_CAPTURE_WORKSPACE";
+
+    fn storage_manifest(name: &str, declares_storage: bool) -> String {
+        let capabilities = if declares_storage {
+            "[capabilities]\nrequired = [\"agent_memory_storage\"]\n"
+        } else {
+            ""
+        };
+        minimal_manifest_toml(name, "lazy")
+            + capabilities
+            + &tool_declaration("memory_get", "Get memory records", "{}")
+    }
+
+    fn storage_host_deps(workspace: &Path) -> HostDeps {
+        let bounds = AgentMemoryStorageBounds::try_new(32, 128, 16, 8, 8, 1024, 4)
+            .expect("valid storage bounds");
+        let mut deps = make_host_deps();
+        deps.fs = Arc::new(Mutex::new(RealFs::new(workspace)));
+        deps.agent_memory_storage = Some(Arc::new(InMemoryAgentMemoryStorage::new(bounds)));
+        deps
+    }
+
+    fn load_storage_fixture(
+        root: &Path,
+        workspace: &Path,
+    ) -> crate::domain::extension_host::ExtensionRegistry {
+        super::load_extensions_into_registry(
+            &[root.to_path_buf()],
+            storage_host_deps(workspace),
+            Duration::from_secs(5),
+            &[],
+            &ExtensionInitConfigMap::new(),
+        )
+    }
+
+    fn invoke_memory_get(
+        registry: &crate::domain::extension_host::ExtensionRegistry,
+    ) -> crate::domain::extension_host::InvokeError {
+        registry
+            .invoke(
+                "memory_get",
+                serde_json::json!({}),
+                &crate::domain::NeverCancelled,
+            )
+            .expect_err("the fixture command does not exist")
+    }
+
+    fn assert_storage_denied(
+        registry: &crate::domain::extension_host::ExtensionRegistry,
+        extension: &str,
+        reason: &str,
+        detail: &str,
+    ) {
+        match invoke_memory_get(registry) {
+            crate::domain::extension_host::InvokeError::Application(error) => {
+                assert_eq!(error.code, -32_008);
+                assert_eq!(
+                    error.message,
+                    format!("extension '{extension}' not loaded: {detail}")
+                );
+                assert_eq!(
+                    error.data,
+                    Some(serde_json::json!({
+                        "extension": extension,
+                        "capability": "agent_memory_storage",
+                        "reason": reason,
+                    }))
+                );
+            }
+            other => panic!("expected an explicit storage denial, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn agent_memory_without_its_storage_declaration_reports_the_denial() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        write_manifest(
+            root.path(),
+            "agent_memory",
+            &storage_manifest("agent_memory", false),
+        );
+
+        let registry = load_storage_fixture(root.path(), workspace.path());
+
+        assert_storage_denied(
+            &registry,
+            "agent_memory",
+            "not_declared",
+            "its manifest does not declare the agent_memory_storage capability",
+        );
+        // The denial is a configuration answer, not a fault: it never quarantines.
+        for _ in 0..5 {
+            invoke_memory_get(&registry);
+        }
+        assert_storage_denied(
+            &registry,
+            "agent_memory",
+            "not_declared",
+            "its manifest does not declare the agent_memory_storage capability",
+        );
+    }
+
+    #[test]
+    fn another_extension_declaring_agent_memory_storage_reports_the_denial() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        write_manifest(root.path(), "notes", &storage_manifest("notes", true));
+
+        let registry = load_storage_fixture(root.path(), workspace.path());
+
+        assert_storage_denied(
+            &registry,
+            "notes",
+            "not_permitted",
+            "only the 'agent_memory' extension may use the agent_memory_storage capability",
+        );
+    }
+
+    #[test]
+    fn agent_memory_without_a_workspace_identity_reports_the_denial() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let missing = workspace.path().join("removed-workspace");
+        write_manifest(
+            root.path(),
+            "agent_memory",
+            &storage_manifest("agent_memory", true),
+        );
+
+        let registry = load_storage_fixture(root.path(), &missing);
+
+        assert_storage_denied(
+            &registry,
+            "agent_memory",
+            "workspace_identity_unavailable",
+            "the workspace root could not be resolved to derive its agent memory namespace",
+        );
+    }
+
+    #[test]
+    fn agent_memory_granted_storage_is_spawned_normally() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        write_manifest(
+            root.path(),
+            "agent_memory",
+            &storage_manifest("agent_memory", true),
+        );
+
+        let registry = load_storage_fixture(root.path(), workspace.path());
+
+        // The fixture command does not exist, so a spawn was attempted: the
+        // failure is a host fault, not the storage denial.
+        assert!(matches!(
+            invoke_memory_get(&registry),
+            crate::domain::extension_host::InvokeError::Fault(_)
+        ));
+    }
+
+    #[test]
+    fn withheld_agent_memory_storage_is_logged_once_on_stderr() {
+        if let (Some(root), Some(workspace)) = (
+            std::env::var_os(CAPTURE_STORAGE_DENIAL_ROOT),
+            std::env::var_os(CAPTURE_STORAGE_DENIAL_WORKSPACE),
+        ) {
+            let registry = load_storage_fixture(Path::new(&root), Path::new(&workspace));
+            invoke_memory_get(&registry);
+            invoke_memory_get(&registry);
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        write_manifest(
+            root.path(),
+            "agent_memory",
+            &storage_manifest("agent_memory", false),
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("adapters::extension::discovery::tests::withheld_agent_memory_storage_is_logged_once_on_stderr")
+            .arg("--exact")
+            .arg("--nocapture")
+            .env(CAPTURE_STORAGE_DENIAL_ROOT, root.path())
+            .env(CAPTURE_STORAGE_DENIAL_WORKSPACE, workspace.path())
+            .output()
+            .expect("stderr-capture child test must run");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "child failed:\n{stderr}");
+        let warning = format!(
+            "tower: warning: extension 'agent_memory' not loaded from {}: its manifest does not \
+             declare the agent_memory_storage capability",
+            root.path().join("agent_memory").display()
+        );
+        assert_eq!(
+            stderr.lines().filter(|line| *line == warning).count(),
+            1,
+            "{stderr}"
+        );
     }
 
     use super::super::timeout_test_support::{assert_timeout_after, timeout_manifest};
