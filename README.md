@@ -88,7 +88,8 @@ This creates:
 The generated configuration uses the canonical `[extensions]` and
 `[formatter.tools.<id>]` sections. **BREAKING:** an existing `[plugins]` section now
 prevents startup and requires manual migration. `tower init` never overwrites an
-existing configuration or ignore file; see
+existing configuration or ignore file: it keeps the existing file, prints a note, and still
+creates the other one when it is missing; see
 [Configuration](https://docs.awf-project.ai/tower/user-guide/workspace-configuration/) for the schema and migration steps.
 
 After scaffolding succeeds, `tower init` also synchronizes concise Tower MCP guidance in one
