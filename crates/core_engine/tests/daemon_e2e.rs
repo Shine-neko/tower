@@ -350,16 +350,23 @@ fn control_errors_reap_the_child_before_returning() {
 #[cfg(unix)]
 #[test]
 fn production_daemon_guard_reaps_child_on_failure_path() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let workspace = tempdir().unwrap();
     let binary = workspace.path().join("hanging-shutdown");
-    fs::write(
-        &binary,
-        "#!/bin/sh\necho $$ > \"$HOME/shutdown.pid\"\nexec sleep 60\n",
-    )
-    .unwrap();
-    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    // The guard execs this script moments after it is written. Only a writer
+    // child opens it for writing: a sibling test's spawn would otherwise
+    // inherit the writable descriptor until its own exec, and the guard's
+    // exec would fail with ETXTBSY, leaving no shutdown.pid behind.
+    let status = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"printf '%s' "$2" > "$1" && chmod 700 "$1""#,
+            "write-fixture-executable",
+        ])
+        .arg(&binary)
+        .arg("#!/bin/sh\necho $$ > \"$HOME/shutdown.pid\"\nexec sleep 60\n")
+        .status()
+        .expect("spawn hanging shutdown writer");
+    assert!(status.success(), "write hanging shutdown: {status}");
     let child = Command::new("sleep").arg("60").spawn().unwrap();
     let pid = child.id().to_string();
     let guard = ProductionDaemonGuard::new(child, &binary, workspace.path());
