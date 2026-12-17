@@ -241,7 +241,7 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
 /// cannot silently alter an existing name, description, order, or schema.
 pub(super) fn expected_native_tool_descriptions() -> Vec<ToolDesc> {
     vec![
-        ToolDesc { name: "tower_find_file".into(), description: "Find files in the workspace whose path matches the query string.".into(), input_schema: json!({"type":"object","properties":{"query":{"type":"string","description":"Substring or fuzzy query to match against file paths."},"scope":{"type":"object","properties":{"workspace":{"type":"boolean"},"dependencies":{"type":"boolean"}},"required":["workspace","dependencies"],"additionalProperties":false}},"required":["query"],"examples":[{"query":"client","scope":{"workspace":true,"dependencies":false}},{"query":"client","scope":{"workspace":false,"dependencies":true}}]}) },
+        ToolDesc { name: "tower_find_file".into(), description: "Find files in the workspace whose path matches the query, best match first. A text query ranks exact file names (case-sensitive, then case-insensitive), then path suffixes, file-name prefixes, substrings and fuzzy word matches; a query with `*` or `?` is a glob and returns only matching paths. `match_kinds` gives each path's match kind and `total` the hit count before `limit`.".into(), input_schema: json!({"type":"object","properties":{"query":{"type":"string","description":"File name, path suffix, substring or fuzzy text; or a glob when it contains `*` or `?` (`*` and `?` stay within one path segment, `**` crosses directories; a glob without `/` matches the file name anywhere)."},"limit":{"type":"integer","minimum":1,"maximum":1000,"description":"Return at most this many results (best first). Omit for all matches."},"scope":{"type":"object","properties":{"workspace":{"type":"boolean"},"dependencies":{"type":"boolean"}},"required":["workspace","dependencies"],"additionalProperties":false}},"required":["query"],"examples":[{"query":"client","scope":{"workspace":true,"dependencies":false}},{"query":"client","scope":{"workspace":false,"dependencies":true}}]}) },
         ToolDesc { name: "tower_list_dir".into(), description: "List indexed files and synthesized directories under a workspace-relative path.".into(), input_schema: json!({"type":"object","properties":{"path":{"type":"string","description":"Workspace-relative directory path to list."},"recursive":{"type":"boolean","description":"When true, include descendants rather than only direct children."},"max_depth":{"type":"integer","minimum":1,"description":"Optional positive recursion depth limit; valid only when recursive is true."}},"required":["path"]}) },
         ToolDesc { name: "tower_search_text".into(), description: "Search all indexed file contents for lines matching the pattern.".into(), input_schema: json!({"type":"object","properties":{"pattern":{"type":"string","description":"Text pattern to search for across all indexed files."},"scope":{"type":"object","properties":{"workspace":{"type":"boolean"},"dependencies":{"type":"boolean"}},"required":["workspace","dependencies"],"additionalProperties":false}},"required":["pattern"],"examples":[{"pattern":"needle","scope":{"workspace":true,"dependencies":false}},{"pattern":"needle","scope":{"workspace":false,"dependencies":true}}]}) },
         ToolDesc { name: "tower_read_file".into(), description: "Read the raw UTF-8 content of a file at the given workspace-relative path. Pass with_version: true to receive a `version` field (hex SHA-256) alongside `content` for use as an expected_version in a subsequent mutating call (spec 18 optimistic CAS).".into(), input_schema: json!({"type":"object","properties":{"path":{"type":"string","description":"Workspace-relative path to the file to read."},"with_version":{"type":"boolean","description":"When true, include a `version` field (hex SHA-256) in the response for use as an optimistic concurrency token."}},"required":["path"]}) },
@@ -344,7 +344,7 @@ fn external_tool_metadata_preserves_native_registry_contract() {
             &crate::domain::NeverCancelled,
         )
         .expect("valid local dispatch must remain successful");
-    assert_eq!(result, json!({"paths": []}));
+    assert_eq!(result, json!({"paths": [], "match_kinds": [], "total": 0}));
     assert!(matches!(
         registry.call("tower_find_file", json!({}), &crate::domain::NeverCancelled,),
         Err(ToolError::InvalidArgs(_))
@@ -474,7 +474,7 @@ fn f008_application_successful_result_behavior_is_unchanged() {
         assert!(result.structured_content.is_none());
         let payload: serde_json::Value = serde_json::from_str(&extract_first_text(&result.content))
             .expect("successful content must remain serialized JSON text");
-        assert_eq!(payload, json!({"paths": []}));
+        assert_eq!(payload, json!({"paths": [], "match_kinds": [], "total": 0}));
         client.cancel().await.expect("cancel failed");
     });
 }

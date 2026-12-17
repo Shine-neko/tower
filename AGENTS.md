@@ -84,7 +84,7 @@ write is rejected with `PreconditionFailed` if the file changed since it was rea
 | `tower_create_directory` | Recursive `mkdir`.                                                                                                                                                                                       |
 | `tower_delete_file`      | Delete a file.                                                                                                                                                                                           |
 | `tower_list_dir`         | List indexed files and synthesized directories under a workspace-relative directory path.                                                                                                                |
-| `tower_find_file`        | Match a substring/fuzzy `query` against file paths.                                                                                                                                                      |
+| `tower_find_file`        | Find files by `query`, best first: exact file name, path suffix, name prefix, substring, then fuzzy; `*`/`?` make it a glob. Optional `limit` (1 to 1000); `match_kinds` and `total` in the response.    |
 | `tower_search_text`      | Grep `pattern` across all indexed file contents.                                                                                                                                                         |
 | `tower_reindex`          | Full workspace re-scan; rebuild file + text-search indexes (reconciles external create/delete).                                                                                                          |
 
@@ -302,7 +302,7 @@ Mutating tools accept an optional `expected_version` (hex SHA-256 from a prior `
 | `tower_create_directory` | Recursive `mkdir`.                                                                                                                                                                                       |
 | `tower_delete_file`      | Delete a file.                                                                                                                                                                                           |
 | `tower_list_dir`         | List indexed files and synthesized directories under a workspace-relative directory path.                                                                                                                |
-| `tower_find_file`        | Match a substring/fuzzy `query` against file paths.                                                                                                                                                      |
+| `tower_find_file`        | Find files by `query`, best first: exact file name, path suffix, name prefix, substring, then fuzzy; `*`/`?` make it a glob. Optional `limit` (1 to 1000); `match_kinds` and `total` in the response.    |
 | `tower_search_text`      | Grep `pattern` across all indexed file contents.                                                                                                                                                         |
 | `tower_reindex`          | Full workspace re-scan; rebuild file + text-search indexes (reconciles external create/delete).                                                                                                          |
 

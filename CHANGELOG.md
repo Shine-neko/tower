@@ -10,6 +10,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - An extension that cannot get agent memory storage is no longer started only to fail with a generic `ProtocolError` and then `Quarantined`. This happens when the `agent_memory` manifest does not declare `agent_memory_storage`, when another extension declares it, or when the workspace root cannot be resolved. The daemon logs one warning naming the extension and the reason, and its tool calls return a tool error naming the extension and the reason, with structured content `extension`, `capability` and `reason` (`not_declared`, `not_permitted` or `workspace_identity_unavailable`).
+### Changed
+
+- `tower_find_file` ranks an exact file name first (case-sensitive, then case-insensitive), then path suffixes, file-name prefixes, substrings, and fuzzy word matches; within each kind, paths sharing more query words come first. A query word no longer matches through its own short prefixes, so `RefsPushedHandler.php` no longer lists every file whose name starts with `php` or `han`. The response adds `match_kinds` (one per entry in `paths`) and `total`; scoped results carry a `match_kind`, and workspace and dependency hits are ranked together, so an exact dependency name comes before a fuzzy workspace hit.
+
+### Added
+
+- `tower_find_file` treats a query containing `*` or `?` as a glob and returns only matching paths: `*` and `?` stay within a path segment, `?` and `[...]` match one character (so `caf?.rs` finds `café.rs`), `**` crosses directories (including inside a brace alternative, so `src/{**,gen}/lib.rs` finds `src/lib.rs`), `{a,b}` alternates, and a glob or brace alternative without `/` matches the file name anywhere. An invalid or oversized glob (over 1024 bytes, over 1024 brace alternatives, braces expanding past 16K characters, or too complex to compile) is rejected as invalid arguments.
+- `tower_find_file` accepts an optional `limit` (1 to 1000) that keeps the best matches; `total` still counts every match.
 
 ## [0.1.10] - 2026-12-14
 

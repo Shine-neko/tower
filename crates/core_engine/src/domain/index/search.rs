@@ -11,35 +11,34 @@
 //!
 //! # Ranking
 //!
-//! Three tiers (lower ordinal = higher priority):
+//! `find_file` walks the workspace once and classifies every path with a
+//! [`FileQuery`]: exact file name (case-sensitive, then case-insensitive),
+//! path suffix, file-name prefix, substring, then fuzzy. A path is fuzzy when
+//! it shares a whole query word with the token index. Within a kind, paths
+//! sharing more query words come first, then paths sort lexicographically for
+//! determinism (AC2). A glob query keeps only the paths it matches, sorted by
+//! path.
 //!
-//! | Tier | Condition |
-//! |------|-----------|
-//! | 0 | the file's last path component equals `query` (case-insensitive) |
-//! | 1 | the file's last path component starts with `query` (case-insensitive) |
-//! | 2 | any other token hit (substring / prefix token match) |
+//! # Decision: whole query words against the prefix index
 //!
-//! Within each tier paths are sorted lexicographically for determinism (AC2).
-//!
-//! # Decision: union vs. intersection of posting lists
-//!
-//! A multi-token query unions all posting lists: candidates appear if they
-//! match *any* token. This maximises recall for file-name search where the
-//! user rarely types a complete tokenised path. An intersection strategy
-//! would require the file to contain every token simultaneously — too strict
-//! for typical fuzzy filename queries (e.g. `"Client.rs"` → tokens `["cli",
-//! "clie", "clien", "client", "rs"]`; most short files would not contain `rs`
-//! as a separate token).
+//! The index stores every path word and its prefixes, so the query side looks
+//! up whole words only ([`crate::domain::token::query_words`]). `cli` still
+//! finds `client.rs`, but `handler` no longer also looks up `han`, and a
+//! multi-word query still unions its words for recall. The linear pass keeps
+//! the cost proportional to the number of indexed paths and finds substring
+//! hits (`pushedhandler` in `RefsPushedHandler.php`) that the word index
+//! cannot.
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 
 use crate::domain::grep::TextSearch;
 use crate::domain::search::{
     DependencyIndexReport, DependencyIndexSnapshot, ScopedFileSearchResult, ScopedTextSearchResult,
     SearchScope, compose_filename_results, compose_text_results,
 };
-use crate::domain::token::tokenize;
+use crate::domain::token::query_words;
 use crate::domain::workspace::ProjectWorkspace;
 use crate::domain::{DomainError, FileId, RelativePath};
 use crate::ports::FileSystemPort;
@@ -48,6 +47,7 @@ use crate::ports::inbound::{
 };
 
 use super::InvertedIndex;
+use super::file_query::{FileMatch, FileMatchKind, FileQuery, RankedFiles};
 
 // ── FileSearch ────────────────────────────────────────────────────────────────
 
@@ -141,74 +141,70 @@ impl<'ws> FileSearch<'ws> {
         self
     }
 
-    /// Resolve a set of candidate `FileId`s to ranked `RelativePath` results.
+    /// Rank every workspace path against `query` in one linear pass.
     ///
-    /// Candidates that the workspace no longer recognises (stale handles) are
-    /// silently skipped — the index may lag behind workspace removes that have
-    /// not yet been propagated.
-    fn resolve_and_rank(&self, candidates: HashSet<FileId>, query: &str) -> Vec<RelativePath> {
-        // Pre-compute both case-sensitive and case-insensitive forms of the
-        // query for tier classification.
-        let query_lower = query.to_lowercase();
-
-        // Four tiers (lower ordinal = higher priority):
-        //   0 — exact case-sensitive filename match  (e.g. "Client.rs" == "Client.rs")
-        //   1 — exact case-insensitive filename match (e.g. "client.rs" == "client.rs")
-        //   2 — filename starts with query (case-insensitive prefix)
-        //   3 — any other token hit (substring / prefix token)
-        //
-        // Within each tier paths are sorted lexicographically for determinism (AC2).
-        let mut exact_cs: Vec<RelativePath> = Vec::new();
-        let mut exact_ci: Vec<RelativePath> = Vec::new();
-        let mut prefix_ci: Vec<RelativePath> = Vec::new();
-        let mut other: Vec<RelativePath> = Vec::new();
-
-        for id in candidates {
-            // Silently skip stale handles (spec U2 / EV2 lag tolerance).
-            let Ok(file) = self.workspace.get(id) else {
-                continue;
-            };
-            let path = file.path.clone();
-            let filename = last_component(path.as_str());
-            let filename_lower = filename.to_lowercase();
-
-            if filename == query {
-                // Exact case-sensitive match: highest priority.
-                exact_cs.push(path);
-            } else if filename_lower == query_lower {
-                // Exact case-insensitive match.
-                exact_ci.push(path);
-            } else if filename_lower.starts_with(&query_lower) {
-                // Filename prefix match (case-insensitive).
-                prefix_ci.push(path);
-            } else {
-                // General token hit.
-                other.push(path);
-            }
+    /// Each live path is classified by structure ([`FileQuery::classify`]); a
+    /// text query also keeps paths that share a whole query word in the token
+    /// index, as `Fuzzy`, scored by how many words they share. Hits sort by
+    /// match kind, then score (more shared words first), then path. With a
+    /// `limit`, only the best `limit` hits are fully sorted.
+    fn rank(&self, query: &FileQuery, limit: Option<NonZeroUsize>) -> RankedFiles {
+        if query.is_empty() {
+            return RankedFiles::default();
         }
 
-        exact_cs.sort();
-        exact_ci.sort();
-        prefix_ci.sort();
-        other.sort();
+        let shared_words = query
+            .text_str()
+            .map(|text| SharedWords::count(self.index, text))
+            .unwrap_or_default();
 
-        exact_cs.extend(exact_ci);
-        exact_cs.extend(prefix_ci);
-        exact_cs.extend(other);
-        exact_cs
+        let mut hits: Vec<(FileMatchKind, core::cmp::Reverse<u32>, &RelativePath)> = Vec::new();
+        for file in self.workspace.files() {
+            let shared = shared_words.get(file.id);
+            let kind = match query.classify(file.path.as_str()) {
+                Some(kind) => kind,
+                None if shared > 0 => FileMatchKind::Fuzzy,
+                None => continue,
+            };
+            hits.push((kind, core::cmp::Reverse(shared), &file.path));
+        }
+
+        let total = hits.len();
+        if let Some(limit) = limit
+            && limit.get() < total
+        {
+            hits.select_nth_unstable(limit.get() - 1);
+            hits.truncate(limit.get());
+        }
+        hits.sort_unstable();
+
+        RankedFiles {
+            matches: hits
+                .into_iter()
+                .map(|(kind, shared, path)| FileMatch {
+                    path: path.clone(),
+                    kind,
+                    shared_words: shared.0,
+                })
+                .collect(),
+            total,
+        }
     }
 }
 
 impl SearchUseCase for FileSearch<'_> {
     fn find_file_scoped(
         &self,
-        query: &str,
+        query: &FileQuery,
         scope: SearchScope,
+        limit: Option<NonZeroUsize>,
     ) -> Result<ScopedFileSearchResult, DomainError> {
+        // Cutting the workspace to `limit` first is safe: the best `limit`
+        // hits overall are among the best `limit` of each origin.
         let workspace_hits = if scope.workspace {
-            self.find_file(query)?
+            self.rank(query, limit)
         } else {
-            Vec::new()
+            RankedFiles::default()
         };
         let empty_snapshot = empty_dependency_snapshot();
         let snapshot = self.dependency_snapshot.unwrap_or(&empty_snapshot);
@@ -218,6 +214,7 @@ impl SearchUseCase for FileSearch<'_> {
             snapshot,
             query,
             scope,
+            limit,
         ))
     }
 
@@ -230,18 +227,21 @@ impl SearchUseCase for FileSearch<'_> {
     /// Currently infallible for well-formed queries — returns `Ok` always.
     /// The `Result` wrapper is kept for API compatibility with `SearchUseCase`.
     fn find_file(&self, query: &str) -> Result<Vec<RelativePath>, DomainError> {
-        let tokens = tokenize(query);
-        if tokens.is_empty() {
-            return Ok(Vec::new());
-        }
+        let query = FileQuery::parse(query).unwrap_or_else(|_| FileQuery::text(query));
+        Ok(self
+            .rank(&query, None)
+            .matches
+            .into_iter()
+            .map(|hit| hit.path)
+            .collect())
+    }
 
-        // Union all posting lists across all query tokens.
-        let mut candidates: HashSet<FileId> = HashSet::new();
-        for token in &tokens {
-            candidates.extend(self.index.query(token));
-        }
-
-        Ok(self.resolve_and_rank(candidates, query.trim()))
+    fn find_file_ranked(
+        &self,
+        query: &FileQuery,
+        limit: Option<NonZeroUsize>,
+    ) -> Result<RankedFiles, DomainError> {
+        Ok(self.rank(query, limit))
     }
 
     /// Search all tracked files for lines containing `pattern` (spec 07 EV1).
@@ -331,6 +331,45 @@ impl SearchUseCase for FileSearch<'_> {
         match self.fs {
             Some(fs) => TextSearch::new(self.workspace, fs).search(pattern, Some(cap)),
             None => Ok(Vec::new()),
+        }
+    }
+}
+
+/// Per-file count of the query words found in the token index, stored by
+/// slot index so the linear pass over the workspace needs no hashing.
+///
+/// A slot keeps the highest generation seen: the live file always has the
+/// newest generation, so a stale `FileId` left in a posting list never adds to
+/// the count of the file that reused its slot.
+#[derive(Default)]
+struct SharedWords {
+    by_slot: Vec<(u32, u32)>,
+}
+
+impl SharedWords {
+    fn count(index: &InvertedIndex, text: &str) -> Self {
+        let mut by_slot: Vec<(u32, u32)> = Vec::new();
+        for word in query_words(text) {
+            for id in index.query(&word) {
+                let slot = id.index() as usize;
+                if slot >= by_slot.len() {
+                    by_slot.resize(slot + 1, (0, 0));
+                }
+                let entry = &mut by_slot[slot];
+                if id.generation() > entry.0 || entry.1 == 0 {
+                    *entry = (id.generation(), 1);
+                } else if id.generation() == entry.0 {
+                    entry.1 += 1;
+                }
+            }
+        }
+        Self { by_slot }
+    }
+
+    fn get(&self, id: FileId) -> u32 {
+        match self.by_slot.get(id.index() as usize) {
+            Some(&(generation, count)) if generation == id.generation() => count,
+            _ => 0,
         }
     }
 }
@@ -529,7 +568,9 @@ mod tests {
             ),
             (SearchScope::none(), Vec::new()),
         ] {
-            let result = search.find_file_scoped("lib", scope).unwrap();
+            let result = search
+                .find_file_scoped(&FileQuery::parse("lib").unwrap(), scope, None)
+                .unwrap();
             assert_eq!(
                 result
                     .results
@@ -541,7 +582,7 @@ mod tests {
         }
 
         let without_snapshot = make_search(&idx, &ws)
-            .find_file_scoped("lib", SearchScope::all())
+            .find_file_scoped(&FileQuery::parse("lib").unwrap(), SearchScope::all(), None)
             .unwrap();
         assert_eq!(without_snapshot.results.len(), 1);
         assert_eq!(
@@ -564,9 +605,11 @@ mod tests {
 
         let result = make_search(&idx, &ws)
             .with_dependency_snapshot(&snapshot)
-            .find_file_scoped("lib", SearchScope::all())
+            .find_file_scoped(&FileQuery::parse("lib").unwrap(), SearchScope::all(), None)
             .unwrap();
 
+        // Dependency hits rank like workspace hits: the `lib.rs` name prefix
+        // beats the `a_lib.rs` substring, whatever the root order.
         assert_eq!(
             result
                 .results
@@ -575,10 +618,94 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 SearchResultLocator::Workspace(path("src/lib.rs")),
-                SearchResultLocator::Dependency(dependency_path("alpha", "src/a_lib.rs")),
                 SearchResultLocator::Dependency(dependency_path("zeta", "src/lib.rs")),
+                SearchResultLocator::Dependency(dependency_path("alpha", "src/a_lib.rs")),
             ]
         );
+    }
+
+    #[test]
+    fn scoped_search_ranks_an_exact_dependency_name_above_fuzzy_workspace_hits() {
+        let mut ws = ProjectWorkspace::new();
+        let mut idx = InvertedIndex::new();
+        add_file(&mut ws, &mut idx, "src/Server.rs");
+        add_file(&mut ws, &mut idx, "src/Client.rs");
+        let snapshot = dependency_snapshot(vec![
+            dependency_file("library", "src/Client.rs", "dependency"),
+            dependency_file("library", "src/Server.rs", "dependency"),
+        ]);
+
+        let result = make_search(&idx, &ws)
+            .with_dependency_snapshot(&snapshot)
+            .find_file_scoped(
+                &FileQuery::parse("Client.rs").unwrap(),
+                SearchScope::all(),
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(
+            result
+                .results
+                .iter()
+                .map(|entry| (entry.locator.clone(), entry.match_kind))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    SearchResultLocator::Workspace(path("src/Client.rs")),
+                    FileMatchKind::ExactName
+                ),
+                (
+                    SearchResultLocator::Dependency(dependency_path("library", "src/Client.rs")),
+                    FileMatchKind::ExactName
+                ),
+                (
+                    SearchResultLocator::Workspace(path("src/Server.rs")),
+                    FileMatchKind::Fuzzy
+                ),
+                (
+                    SearchResultLocator::Dependency(dependency_path("library", "src/Server.rs")),
+                    FileMatchKind::Fuzzy
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn scoped_search_limit_keeps_the_best_hits_and_counts_them_all() {
+        let mut ws = ProjectWorkspace::new();
+        let mut idx = InvertedIndex::new();
+        add_file(&mut ws, &mut idx, "src/Server.rs");
+        add_file(&mut ws, &mut idx, "src/Client.rs");
+        add_file(&mut ws, &mut idx, "src/b.rs");
+        let snapshot = dependency_snapshot(vec![
+            dependency_file("library", "src/Client.rs", "dependency"),
+            dependency_file("library", "src/Server.rs", "dependency"),
+            dependency_file("library", "src/a.rs", "dependency"),
+        ]);
+        let search = make_search(&idx, &ws).with_dependency_snapshot(&snapshot);
+
+        for (text, scope) in [
+            ("Client.rs", SearchScope::all()),
+            ("*", SearchScope::all()),
+            ("*", SearchScope::workspace_only()),
+            ("*.rs", SearchScope::dependencies_only()),
+        ] {
+            let query = FileQuery::parse(text).unwrap();
+            let unlimited = search.find_file_scoped(&query, scope, None).unwrap();
+            assert_eq!(unlimited.total, unlimited.results.len(), "{text}");
+            for limit in 1..=unlimited.total + 1 {
+                let limited = search
+                    .find_file_scoped(&query, scope, NonZeroUsize::new(limit))
+                    .unwrap();
+                assert_eq!(limited.total, unlimited.total, "{text} limit {limit}");
+                assert_eq!(
+                    limited.results,
+                    unlimited.results[..limit.min(unlimited.total)],
+                    "{text} limit {limit}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -601,7 +728,7 @@ mod tests {
         assert!(search.find_file("  ").unwrap().is_empty());
         assert!(
             search
-                .find_file_scoped("", SearchScope::all())
+                .find_file_scoped(&FileQuery::parse("").unwrap(), SearchScope::all(), None)
                 .unwrap()
                 .results
                 .is_empty()
@@ -629,7 +756,11 @@ mod tests {
 
         let result = make_search(&idx, &ws)
             .with_dependency_snapshot(&snapshot)
-            .find_file_scoped("lib", SearchScope::dependencies_only())
+            .find_file_scoped(
+                &FileQuery::parse("lib").unwrap(),
+                SearchScope::dependencies_only(),
+                None,
+            )
             .unwrap();
 
         assert!(result.results.is_empty());
@@ -645,7 +776,11 @@ mod tests {
         add_file(&mut ws, &mut idx, "valid/lib.rs");
 
         let result = make_search(&idx, &ws)
-            .find_file_scoped("lib", SearchScope::workspace_only())
+            .find_file_scoped(
+                &FileQuery::parse("lib").unwrap(),
+                SearchScope::workspace_only(),
+                None,
+            )
             .unwrap();
 
         assert_eq!(result.results.len(), 1);
@@ -1092,6 +1227,21 @@ mod tests {
         );
     }
 
+    /// A stale `FileId` whose slot was reused must not lend its words to the
+    /// file that now lives in that slot.
+    #[test]
+    fn stale_handle_words_do_not_leak_into_a_reused_slot() {
+        let mut ws = ProjectWorkspace::new();
+        let mut idx = InvertedIndex::new();
+        let stale = add_file(&mut ws, &mut idx, "src/handler.rs");
+        ws.remove(stale).unwrap();
+        let reused = add_file(&mut ws, &mut idx, "src/other.txt");
+        assert_eq!(reused.index(), stale.index(), "slot must be reused");
+
+        let paths = make_search(&idx, &ws).find_file("handler").unwrap();
+        assert!(paths.is_empty(), "got {paths:?}");
+    }
+
     // ── TDD step 7/8: ranking determinism ────────────────────────────────────
 
     /// Ranking is deterministic: same workspace + query produces same order.
@@ -1190,6 +1340,234 @@ mod tests {
             "find_file over 10k files took {}ms (expected < 100ms)",
             elapsed.as_millis()
         );
+    }
+
+    // ── Ranked find_file: exact name, path suffix, glob, limit ──────────────
+
+    /// The PHP repository that motivated the ranking: an exact file name must
+    /// beat every file that only shares the `php` extension or a short word.
+    fn php_workspace() -> (ProjectWorkspace, InvertedIndex) {
+        let mut ws = ProjectWorkspace::new();
+        let mut idx = InvertedIndex::new();
+        for p in [
+            "bin/phpunit",
+            "castor.php",
+            "config/bundles.php",
+            "config/preload.php",
+            "migrations/Version20260101.php",
+            "src/MessageHandler/RefsPushedHandler.php",
+            "src/MessageHandler/IssueClosedHandler.php",
+            "src/Message/RefsPushed.php",
+            "tests/MessageHandler/RefsPushedHandlerTest.php",
+            "cypress/e2e/refs.cy.ts",
+        ] {
+            add_file(&mut ws, &mut idx, p);
+        }
+        (ws, idx)
+    }
+
+    fn ranked(
+        idx: &InvertedIndex,
+        ws: &ProjectWorkspace,
+        query: &str,
+        limit: Option<usize>,
+    ) -> RankedFiles {
+        let query = FileQuery::parse(query).unwrap();
+        make_search(idx, ws)
+            .find_file_ranked(&query, limit.and_then(NonZeroUsize::new))
+            .unwrap()
+    }
+
+    fn hits(result: &RankedFiles) -> Vec<(&str, FileMatchKind)> {
+        result
+            .matches
+            .iter()
+            .map(|hit| (hit.path.as_str(), hit.kind))
+            .collect()
+    }
+
+    #[test]
+    fn exact_file_name_ranks_above_fuzzy_extension_matches() {
+        let (ws, idx) = php_workspace();
+        let result = ranked(&idx, &ws, "RefsPushedHandler.php", None);
+        let hits = hits(&result);
+        assert_eq!(
+            hits[0],
+            (
+                "src/MessageHandler/RefsPushedHandler.php",
+                FileMatchKind::ExactName
+            ),
+            "{hits:?}"
+        );
+        let fuzzy: Vec<&str> = hits[1..].iter().map(|(p, _)| *p).collect();
+        assert!(
+            hits[1..]
+                .iter()
+                .all(|(_, kind)| *kind == FileMatchKind::Fuzzy),
+            "{hits:?}"
+        );
+        assert_eq!(
+            &fuzzy[..3],
+            &[
+                // refs + pushed + handler + php
+                "tests/MessageHandler/RefsPushedHandlerTest.php",
+                // refs + pushed + php
+                "src/Message/RefsPushed.php",
+                // handler + php
+                "src/MessageHandler/IssueClosedHandler.php",
+            ],
+            "files sharing more query words rank first among fuzzy hits: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn query_words_do_not_match_through_their_own_short_prefixes() {
+        let mut ws = ProjectWorkspace::new();
+        let mut idx = InvertedIndex::new();
+        add_file(&mut ws, &mut idx, "src/Handler.php");
+        add_file(&mut ws, &mut idx, "src/hanoi.rs");
+        add_file(&mut ws, &mut idx, "src/client.rs");
+
+        let paths = make_search(&idx, &ws).find_file("handler").unwrap();
+        assert_eq!(paths, vec![path("src/Handler.php")]);
+        // A short query still finds longer path words through the index.
+        let paths = make_search(&idx, &ws).find_file("cli").unwrap();
+        assert_eq!(paths, vec![path("src/client.rs")]);
+    }
+
+    #[test]
+    fn case_sensitive_exact_name_beats_case_insensitive_one() {
+        let mut ws = ProjectWorkspace::new();
+        let mut idx = InvertedIndex::new();
+        add_file(&mut ws, &mut idx, "a/readme.md");
+        add_file(&mut ws, &mut idx, "b/README.md");
+        let result = ranked(&idx, &ws, "README.md", None);
+        assert_eq!(
+            hits(&result),
+            vec![
+                ("b/README.md", FileMatchKind::ExactName),
+                ("a/readme.md", FileMatchKind::ExactNameIgnoreCase),
+            ]
+        );
+    }
+
+    #[test]
+    fn bare_name_puts_prefix_hits_before_fuzzy_ones() {
+        let (ws, idx) = php_workspace();
+        let result = ranked(&idx, &ws, "RefsPushedHandler", None);
+        let hits = hits(&result);
+        assert_eq!(
+            &hits[..2],
+            &[
+                (
+                    "src/MessageHandler/RefsPushedHandler.php",
+                    FileMatchKind::NamePrefix
+                ),
+                (
+                    "tests/MessageHandler/RefsPushedHandlerTest.php",
+                    FileMatchKind::NamePrefix
+                ),
+            ],
+            "{hits:?}"
+        );
+        assert_eq!(
+            hits[2],
+            ("src/Message/RefsPushed.php", FileMatchKind::Fuzzy),
+            "two shared words beat one: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn lowercase_query_still_finds_camel_case_file() {
+        let (ws, idx) = php_workspace();
+        let result = ranked(&idx, &ws, "pushedhandler", None);
+        assert_eq!(
+            hits(&result)[0],
+            (
+                "src/MessageHandler/RefsPushedHandler.php",
+                FileMatchKind::Substring
+            )
+        );
+    }
+
+    #[test]
+    fn path_suffix_ranks_above_name_prefix_and_fuzzy() {
+        let (ws, idx) = php_workspace();
+        let result = ranked(&idx, &ws, "MessageHandler/RefsPushedHandler.php", None);
+        assert_eq!(
+            hits(&result)[0],
+            (
+                "src/MessageHandler/RefsPushedHandler.php",
+                FileMatchKind::PathSuffix
+            )
+        );
+    }
+
+    #[test]
+    fn glob_returns_only_matching_paths() {
+        let (ws, idx) = php_workspace();
+        let result = ranked(&idx, &ws, "**/RefsPushedHandler.php", None);
+        assert_eq!(
+            hits(&result),
+            vec![(
+                "src/MessageHandler/RefsPushedHandler.php",
+                FileMatchKind::Glob
+            )]
+        );
+        assert_eq!(result.total, 1);
+
+        let result = ranked(&idx, &ws, "src/**/*Handler.php", None);
+        assert_eq!(
+            hits(&result),
+            vec![
+                (
+                    "src/MessageHandler/IssueClosedHandler.php",
+                    FileMatchKind::Glob
+                ),
+                (
+                    "src/MessageHandler/RefsPushedHandler.php",
+                    FileMatchKind::Glob
+                ),
+            ]
+        );
+
+        let result = ranked(&idx, &ws, "config/*.php", None);
+        assert_eq!(
+            hits(&result),
+            vec![
+                ("config/bundles.php", FileMatchKind::Glob),
+                ("config/preload.php", FileMatchKind::Glob),
+            ]
+        );
+    }
+
+    #[test]
+    fn limit_keeps_the_best_hits_and_reports_the_total() {
+        let (ws, idx) = php_workspace();
+        let all = ranked(&idx, &ws, "RefsPushedHandler.php", None);
+        let limited = ranked(&idx, &ws, "RefsPushedHandler.php", Some(2));
+        assert_eq!(limited.matches.len(), 2);
+        assert_eq!(limited.matches, all.matches[..2]);
+        assert_eq!(limited.total, all.matches.len());
+        assert_eq!(all.total, all.matches.len());
+
+        let glob = ranked(&idx, &ws, "**/*.php", Some(3));
+        assert_eq!(glob.matches.len(), 3);
+        assert_eq!(glob.total, 8);
+    }
+
+    #[test]
+    fn find_file_keeps_returning_paths_in_ranked_order() {
+        let (ws, idx) = php_workspace();
+        let paths = make_search(&idx, &ws)
+            .find_file("**/RefsPushedHandler.php")
+            .unwrap();
+        assert_eq!(
+            paths,
+            vec![path("src/MessageHandler/RefsPushedHandler.php")]
+        );
+        // An invalid glob still searches literally instead of failing.
+        assert!(make_search(&idx, &ws).find_file("src/[*.php").is_ok());
     }
 
     // ── TDD step 9/10: search_text_capped (OP1 reachable from trait) ─────────

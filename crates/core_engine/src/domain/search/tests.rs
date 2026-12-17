@@ -1,5 +1,34 @@
 use super::*;
 use crate::domain::FileId;
+use crate::domain::index::FileMatch;
+
+fn query(text: &str) -> FileQuery {
+    FileQuery::parse(text).expect("valid file query")
+}
+
+/// Workspace hits as `FileSearch` would rank them for `text`.
+fn workspace_hits(paths: Vec<RelativePath>, text: &str) -> RankedFiles {
+    let parsed = query(text);
+    let words = query_words(text);
+    let matches: Vec<FileMatch> = paths
+        .into_iter()
+        .map(|path| {
+            let tokens = tokenize(path.as_str());
+            let shared = words.iter().filter(|w| tokens.contains(w)).count() as u32;
+            FileMatch {
+                kind: parsed
+                    .classify(path.as_str())
+                    .unwrap_or(FileMatchKind::Fuzzy),
+                path,
+                shared_words: shared,
+            }
+        })
+        .collect();
+    RankedFiles {
+        total: matches.len(),
+        matches,
+    }
+}
 
 fn root(value: &str) -> DependencyRootId {
     DependencyRootId::new(value.to_owned()).expect("valid dependency root")
@@ -205,25 +234,30 @@ fn dependency_results_follow_root_then_relative_path_order() {
     ]);
 
     let filenames = compose_filename_results(
-        vec![
-            RelativePath::new("z.rs"),
-            RelativePath::new("a.rs"),
-            RelativePath::new("z.rs"),
-        ],
+        workspace_hits(
+            vec![
+                RelativePath::new("z.rs"),
+                RelativePath::new("a.rs"),
+                RelativePath::new("z.rs"),
+            ],
+            "rs",
+        ),
         &snapshot,
-        "rs",
+        &query("rs"),
         SearchScope::all(),
+        None,
     );
     let filename_locators: Vec<_> = filenames
         .results
         .into_iter()
         .map(|result| result.locator)
         .collect();
+    // Equal kind and shared words: workspace first, then by path.
     assert_eq!(
         filename_locators,
         vec![
-            SearchResultLocator::Workspace(RelativePath::new("z.rs")),
             SearchResultLocator::Workspace(RelativePath::new("a.rs")),
+            SearchResultLocator::Workspace(RelativePath::new("z.rs")),
             SearchResultLocator::Dependency(dependency_path("alpha", "a.rs")),
             SearchResultLocator::Dependency(dependency_path("alpha", "z.rs")),
             SearchResultLocator::Dependency(dependency_path("zeta", "b.rs")),
@@ -272,10 +306,11 @@ fn dependency_results_suppress_duplicate_root_paths() {
     let snapshot = snapshot(vec![duplicate.clone(), duplicate]);
 
     let filenames = compose_filename_results(
-        Vec::new(),
+        RankedFiles::default(),
         &snapshot,
-        "lib",
+        &query("lib"),
         SearchScope::dependencies_only(),
+        None,
     );
     assert_eq!(filenames.results.len(), 1);
 
@@ -300,8 +335,13 @@ fn composition_keeps_same_suffix_workspace_and_dependency_files_distinct() {
     let path = RelativePath::new("src/lib.rs");
     let snapshot = snapshot(vec![file("library", path.as_str(), "needle")]);
 
-    let results =
-        compose_filename_results(vec![path.clone()], &snapshot, "lib", SearchScope::all());
+    let results = compose_filename_results(
+        workspace_hits(vec![path.clone()], "lib"),
+        &snapshot,
+        &query("lib"),
+        SearchScope::all(),
+        None,
+    );
     assert_eq!(results.results.len(), 2);
     assert_eq!(
         results.results[0].locator,
@@ -317,10 +357,11 @@ fn composition_keeps_same_suffix_workspace_and_dependency_files_distinct() {
 fn filename_composition_preserves_empty_pattern_behavior() {
     let snapshot = snapshot(vec![file("library", "src/lib.rs", "contents")]);
     let result = compose_filename_results(
-        vec![RelativePath::new("src/main.rs")],
+        workspace_hits(vec![RelativePath::new("src/main.rs")], ""),
         &snapshot,
-        "",
+        &query(""),
         SearchScope::all(),
+        None,
     );
 
     assert!(result.results.is_empty());
@@ -442,8 +483,13 @@ fn search_scope_and_origin_preserve_dependency_identity() {
         (SearchScope::all(), 2, 2),
         (SearchScope::none(), 0, 0),
     ] {
-        let filenames =
-            compose_filename_results(vec![workspace_file.clone()], &snapshot, "src", scope);
+        let filenames = compose_filename_results(
+            workspace_hits(vec![workspace_file.clone()], "src"),
+            &snapshot,
+            &query("src"),
+            scope,
+            None,
+        );
         let text = compose_text_results(vec![workspace_match.clone()], &snapshot, "needle", scope);
 
         assert_eq!(filenames.results.len(), expected_files);
@@ -451,4 +497,44 @@ fn search_scope_and_origin_preserve_dependency_identity() {
         assert_eq!(filenames.dependency_report, snapshot.report().clone());
         assert_eq!(text.dependency_report, snapshot.report().clone());
     }
+}
+
+#[test]
+fn filename_composition_limit_keeps_the_best_hits_from_either_origin() {
+    let snapshot = snapshot(vec![
+        file("library", "src/Client.rs", "dependency"),
+        file("library", "src/Server.rs", "dependency"),
+    ]);
+    let hits = || {
+        workspace_hits(
+            vec![
+                RelativePath::new("src/Server.rs"),
+                RelativePath::new("src/Client.rs"),
+            ],
+            "Client.rs",
+        )
+    };
+    let unlimited = compose_filename_results(
+        hits(),
+        &snapshot,
+        &query("Client.rs"),
+        SearchScope::all(),
+        None,
+    );
+    assert_eq!(unlimited.total, 4);
+    let limited = compose_filename_results(
+        hits(),
+        &snapshot,
+        &query("Client.rs"),
+        SearchScope::all(),
+        core::num::NonZeroUsize::new(2),
+    );
+    assert_eq!(limited.total, 4);
+    assert_eq!(limited.results, unlimited.results[..2]);
+    assert!(
+        limited
+            .results
+            .iter()
+            .all(|hit| hit.match_kind == FileMatchKind::ExactName)
+    );
 }

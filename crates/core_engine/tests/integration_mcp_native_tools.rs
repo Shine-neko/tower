@@ -2107,7 +2107,7 @@ fn search_includes_configured_dependencies_only_when_requested() {
                 .unwrap()
                 .keys()
                 .collect::<Vec<_>>(),
-            vec!["paths"]
+            vec!["match_kinds", "paths", "total"]
         );
         assert!(
             legacy_find_payload["paths"]
@@ -2141,7 +2141,8 @@ fn search_includes_configured_dependencies_only_when_requested() {
                 "locator": "dependency://lib%20%231/src/a%20b.rs",
                 "path": "src/a b.rs",
                 "origin": "dependency",
-                "root_id": "lib #1"
+                "root_id": "lib #1",
+                "match_kind": "exact_name"
             }])
         );
         let scoped_text = search_payload(
