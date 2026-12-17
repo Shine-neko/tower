@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A user-level `.towerignore` supplies ignore rules for every workspace: `$XDG_CONFIG_HOME/tower/.towerignore`, else `~/.config/tower/.towerignore`. A workspace `.towerignore` overrides those rules, including with `!` negation. When the user file exists, Tower no longer warns about a missing workspace `.towerignore`.
 - `tower_find_file` treats a query containing `*` or `?` as a glob and returns only matching paths: `*` and `?` stay within a path segment, `?` and `[...]` match one character (so `caf?.rs` finds `café.rs`), `**` crosses directories (including inside a brace alternative, so `src/{**,gen}/lib.rs` finds `src/lib.rs`), `{a,b}` alternates, and a glob or brace alternative without `/` matches the file name anywhere. An invalid or oversized glob (over 1024 bytes, over 1024 brace alternatives, braces expanding past 16K characters, or too complex to compile) is rejected as invalid arguments.
 - `tower_find_file` accepts an optional `limit` (1 to 1000) that keeps the best matches; `total` still counts every match.
+- `tower status` lists each extension after the summary line, with its state (ready, catching up, disabled by config, failed to spawn, quarantined with the fault that caused it, failed catch-up) and the number of tools it declares. The summary line is unchanged. `tower status --json` prints the full snapshot, including these states, so scripts can check readiness without MCP.
 
 ### Fixed
 

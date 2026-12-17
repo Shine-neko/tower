@@ -125,6 +125,7 @@ impl ExtensionDelivery {
 
 pub(crate) struct OrderedExtension {
     manifest: ExtensionManifest,
+    startup_fault: Option<ExtensionFault>,
     delivery: Arc<ExtensionDelivery>,
     worker: Option<JoinHandle<()>>,
 }
@@ -141,6 +142,7 @@ impl OrderedExtension {
             .map_err(|_| std::io::Error::other("publication is closed"))?
             .sequence;
         let manifest = instance.manifest().clone();
+        let startup_fault = instance.startup_fault().cloned();
         let extension_id = ExtensionId::new(&manifest.name);
         let subscriptions = manifest.events.subscribe.clone();
         let (sender, receiver) = mpsc::channel();
@@ -320,6 +322,7 @@ impl OrderedExtension {
         Ok((
             Box::new(Self {
                 manifest,
+                startup_fault,
                 delivery: Arc::clone(&delivery),
                 worker: Some(worker),
             }),
@@ -440,6 +443,9 @@ impl ExtensionInstance for OrderedExtension {
             .map_err(|_| protocol_failure())?;
         receiver.recv().unwrap_or_else(|_| Err(protocol_failure()))
     }
+    fn startup_fault(&self) -> Option<&ExtensionFault> {
+        self.startup_fault.as_ref()
+    }
     fn shutdown(&mut self) {
         self.delivery.cancel();
         if let Some(worker) = self.worker.take() {
@@ -523,6 +529,56 @@ pub(crate) mod tests {
         }
         fn shutdown(&mut self) {}
     }
+    struct StartupFailed(Recorder, ExtensionFault);
+    impl ExtensionInstance for StartupFailed {
+        fn manifest(&self) -> &ExtensionManifest {
+            self.0.manifest()
+        }
+        fn call_tool(
+            &mut self,
+            name: &str,
+            params: Value,
+            cancellation: &dyn crate::domain::CancellationSignal,
+        ) -> Result<Value, ExtensionCallError> {
+            self.0.call_tool(name, params, cancellation)
+        }
+        fn deliver_event(&mut self, event: Event) -> Result<(), ExtensionFault> {
+            self.0.deliver_event(event)
+        }
+        fn startup_fault(&self) -> Option<&ExtensionFault> {
+            Some(&self.1)
+        }
+        fn shutdown(&mut self) {}
+    }
+
+    #[test]
+    fn ordered_extension_keeps_the_wrapped_startup_fault_visible() {
+        let publisher = Arc::new(CommittedEventPublisher::new(1));
+        let (healthy, _) = OrderedExtension::spawn(
+            Box::new(Recorder::new(false)),
+            Arc::clone(&publisher),
+            vec![],
+            false,
+        )
+        .unwrap();
+        let (failed, _) = OrderedExtension::spawn(
+            Box::new(StartupFailed(
+                Recorder::new(false),
+                ExtensionFault::Crashed { code: None },
+            )),
+            publisher,
+            vec![],
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(healthy.startup_fault(), None);
+        assert_eq!(
+            failed.startup_fault(),
+            Some(&ExtensionFault::Crashed { code: None })
+        );
+    }
+
     fn changed(path: &str) -> CommittedFileEvent {
         CommittedFileEvent::Changed {
             file_id: FileId::new_for_testing(0, 0),

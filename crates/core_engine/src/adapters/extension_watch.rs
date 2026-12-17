@@ -10124,6 +10124,7 @@ mod tests {
             workspace: CapabilityReadiness::Ready,
             ast: CapabilityReadiness::Unavailable,
             lsp: CapabilityReadiness::Unavailable,
+            extension_states: Vec::new(),
         }
     }
 

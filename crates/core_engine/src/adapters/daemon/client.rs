@@ -2523,6 +2523,7 @@ mod watch_control_tests {
             workspace: CapabilityReadiness::Ready,
             ast: CapabilityReadiness::Ready,
             lsp: CapabilityReadiness::Unavailable,
+            extension_states: Vec::new(),
         }
     }
 
