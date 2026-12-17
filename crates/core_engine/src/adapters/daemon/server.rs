@@ -79,20 +79,26 @@ impl DaemonCtx {
                     .len()
             })
             .unwrap_or(0);
-        let extensions = prepared
+        let (extensions, extension_health) = prepared
             .as_ref()
             .map(|engine| {
-                engine
-                    .extension_registry()
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner())
+                let registry = engine.extension_registry();
+                let registry = registry.read().unwrap_or_else(|p| p.into_inner());
+                let tools = registry
                     .declared_tools()
                     .into_iter()
                     .map(|(_, decl)| decl.name)
-                    .collect()
+                    .collect();
+                (tools, registry.extension_health())
             })
             .unwrap_or_default();
         let readiness = self.early.readiness().snapshot();
+        let extension_states = crate::adapters::daemon::status::extension_states(
+            &extension_health,
+            &readiness,
+            &self.early.dependency_policy(),
+            self.early.disabled_extensions(),
+        );
         StatusSnapshot {
             uptime_secs: self.started.elapsed().as_secs(),
             mcp_clients: self.registry.keep_alive_count(),
@@ -104,6 +110,7 @@ impl DaemonCtx {
             workspace: readiness.workspace,
             ast: readiness.ast,
             lsp: readiness.lsp,
+            extension_states,
         }
     }
 }

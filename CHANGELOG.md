@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - An extension that cannot get agent memory storage is no longer started only to fail with a generic `ProtocolError` and then `Quarantined`. This happens when the `agent_memory` manifest does not declare `agent_memory_storage`, when another extension declares it, or when the workspace root cannot be resolved. The daemon logs one warning naming the extension and the reason, and its tool calls return a tool error naming the extension and the reason, with structured content `extension`, `capability` and `reason` (`not_declared`, `not_permitted` or `workspace_identity_unavailable`).
+### Added
+
+- `tower status` lists each extension after the summary line, with its state (ready, catching up, disabled by config, failed to spawn, quarantined with the fault that caused it, failed catch-up) and the number of tools it declares. The summary line is unchanged. `tower status --json` prints the full snapshot, including these states, so scripts can check readiness without MCP.
 
 ## [0.1.10] - 2026-12-14
 

@@ -240,6 +240,9 @@ pub struct StatusSnapshot {
     pub ast: CapabilityReadiness,
     #[serde(default = "conservative_preparing")]
     pub lsp: CapabilityReadiness,
+    /// Per-extension state: ready, catching up, disabled, quarantined, ...
+    #[serde(default)]
+    pub extension_states: Vec<crate::adapters::daemon::status::ExtensionStatus>,
 }
 
 /// Reply to a [`ControlRequest`].

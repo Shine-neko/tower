@@ -521,9 +521,15 @@ pub struct EarlyDaemonContext {
     shared: Arc<PreparationShared>,
     preparation_timeout: Option<Duration>,
     dependency_policy: Arc<ExtensionDependencyPolicy>,
+    disabled_extensions: Arc<[String]>,
 }
 
 impl EarlyDaemonContext {
+    /// Extension names listed in `[extensions] disabled`.
+    pub fn disabled_extensions(&self) -> &[String] {
+        &self.disabled_extensions
+    }
+
     pub fn queryable_projects(&self) -> &QueryableProjects {
         &self.queryable_projects
     }
@@ -740,6 +746,7 @@ pub fn build_early_context(
     let shell_policy = config.shell.enabled_policy().cloned().map(Arc::new);
     let preparation_timeout = config.daemon.preparation_timeout();
     let dependency_policy = Arc::new(extension_dependency_policy(&config));
+    let disabled_extensions = config.extensions.disabled.clone().into();
     let workspace_root = resolve_workspace_root(opts);
     let queryable_projects = config.projects.queryable().clone();
     let external_availability_timeout = config.projects.external_availability_timeout();
@@ -778,6 +785,7 @@ pub fn build_early_context(
         }),
         preparation_timeout,
         dependency_policy,
+        disabled_extensions,
     })
 }
 

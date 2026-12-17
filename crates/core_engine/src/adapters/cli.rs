@@ -58,7 +58,11 @@ pub enum Command {
         sync_instructions: bool,
     },
     /// Print the running daemon's status snapshot.
-    Status,
+    Status {
+        /// Print the full snapshot as JSON (including per-extension states).
+        #[arg(long)]
+        json: bool,
+    },
     /// Ask the running daemon to shut down.
     Shutdown,
 }

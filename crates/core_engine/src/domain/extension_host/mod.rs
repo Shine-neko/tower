@@ -263,6 +263,14 @@ pub trait ExtensionInstance: Send {
     /// Returns an [`ExtensionFault`] on any runtime or protocol error.
     fn deliver_event(&mut self, event: extension_protocol::Event) -> Result<(), ExtensionFault>;
 
+    /// The fault that prevented this instance from starting, if any.
+    ///
+    /// Read once at registration and cached, so status reporting never waits
+    /// on the instance lock held by an in-flight call.
+    fn startup_fault(&self) -> Option<&ExtensionFault> {
+        None
+    }
+
     /// Gracefully shut down this extension instance.
     ///
     /// Called by the registry on drop or explicit shutdown. Implementations
@@ -272,10 +280,34 @@ pub trait ExtensionInstance: Send {
 
 // ── Private handle ────────────────────────────────────────────────────────────
 
+/// Point-in-time health of one registered extension, for `tower status`.
+///
+/// Fault labels are fixed host strings: sidecar-controlled error text never
+/// leaves the registry.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExtensionHealth {
+    pub extension_id: ExtensionId,
+    /// Number of tools the extension declares.
+    pub tool_count: usize,
+    /// Why the extension failed to start, when it did.
+    pub startup_fault: Option<&'static str>,
+    /// The last counted fault when the extension is quarantined.
+    pub quarantine: Option<&'static str>,
+}
+
+/// Consecutive-fault counter plus the label of the last counted fault.
+#[derive(Default)]
+struct FaultState {
+    consecutive: u32,
+    last_fault: Option<&'static str>,
+}
+
 /// Per-extension slot: cached manifest + locked instance + quarantine state.
 struct ExtensionHandle {
     /// Cached (immutable for the extension's lifetime) manifest.
     manifest: ExtensionManifest,
+    /// Label of the fault that prevented the instance from starting.
+    startup_fault: Option<&'static str>,
     /// Live instance, exclusively accessed via Mutex.
     instance: Arc<Mutex<Box<dyn ExtensionInstance>>>,
     /// Consecutive-fault counter for quarantine policy (S1).
@@ -289,26 +321,38 @@ struct ExtensionHandle {
     /// Decision: `Mutex<u32>` separate from `Mutex<Box<dyn ExtensionInstance>>`.
     /// Why: the instance lock can be held for the full duration of an RPC call
     ///      (ms–s), while quarantine-only reads should remain cheap.
-    consecutive_faults: Arc<Mutex<u32>>,
+    consecutive_faults: Arc<Mutex<FaultState>>,
 }
 
 impl ExtensionHandle {
     fn new(instance: Box<dyn ExtensionInstance>) -> Self {
         let manifest = instance.manifest().clone();
+        let startup_fault = instance.startup_fault().map(event_fault_label);
         Self {
             manifest,
+            startup_fault,
             instance: Arc::new(Mutex::new(instance)),
-            consecutive_faults: Arc::new(Mutex::new(0)),
+            consecutive_faults: Arc::new(Mutex::new(FaultState::default())),
         }
     }
 
     /// Check whether this extension is currently quarantined.
     fn is_quarantined(&self) -> bool {
-        *self
-            .consecutive_faults
+        self.consecutive_faults
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .consecutive
             >= MAX_CONSECUTIVE_FAILURES
+    }
+
+    /// The last counted fault label when quarantined, `None` otherwise.
+    fn quarantine_reason(&self) -> Option<&'static str> {
+        let state = self
+            .consecutive_faults
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        (state.consecutive >= MAX_CONSECUTIVE_FAILURES)
+            .then(|| state.last_fault.unwrap_or("repeated faults"))
     }
 
     /// Record a successful call: reset the consecutive-fault counter.
@@ -316,17 +360,18 @@ impl ExtensionHandle {
         *self
             .consecutive_faults
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = 0;
+            .unwrap_or_else(|p| p.into_inner()) = FaultState::default();
     }
 
     /// Record a fault: increment the counter. Returns the new counter value.
-    fn record_fault(&self) -> u32 {
+    fn record_fault(&self, fault: &ExtensionFault) -> u32 {
         let mut guard = self
             .consecutive_faults
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        *guard += 1;
-        *guard
+        guard.consecutive += 1;
+        guard.last_fault = Some(event_fault_label(fault));
+        guard.consecutive
     }
 }
 
@@ -463,6 +508,22 @@ impl ExtensionRegistry {
             .collect()
     }
 
+    /// Report each registered extension's tool count, startup fault and
+    /// quarantine state.
+    ///
+    /// Never takes an instance lock, so it cannot wait on an in-flight call.
+    pub fn extension_health(&self) -> Vec<ExtensionHealth> {
+        self.handles
+            .iter()
+            .map(|h| ExtensionHealth {
+                extension_id: ExtensionId::new(h.manifest.name.clone()),
+                tool_count: h.manifest.tools.len(),
+                startup_fault: h.startup_fault,
+                quarantine: h.quarantine_reason(),
+            })
+            .collect()
+    }
+
     /// Invoke a named tool, routing to the owning extension instance (U2 / AC3).
     ///
     /// The `tool_name` is the bare tool name as declared in the extension's
@@ -553,7 +614,7 @@ impl ExtensionRegistry {
             Err(ExtensionCallError::Cancelled) => Err(InvokeError::Cancelled),
             Err(ExtensionCallError::Fault(fault)) => {
                 if counts_toward_quarantine(&fault) {
-                    handle.record_fault();
+                    handle.record_fault(&fault);
                 }
                 Err(InvokeError::Fault(fault))
             }
@@ -613,7 +674,7 @@ impl ExtensionRegistry {
                 }
                 Err(fault) => {
                     if counts_toward_quarantine(&fault) {
-                        let count = handle.record_fault();
+                        let count = handle.record_fault(&fault);
                         eprintln!(
                             "[tower] extension '{}' deliver_event fault ({count}/{MAX_CONSECUTIVE_FAILURES}): {}",
                             handle.manifest.name,
@@ -666,7 +727,7 @@ impl ExtensionRegistry {
                     Ok(()) => handle.record_success(),
                     Err(fault) => {
                         if counts_toward_quarantine(&fault) {
-                            let count = handle.record_fault();
+                            let count = handle.record_fault(&fault);
                             eprintln!(
                                 "[tower] extension '{}' deferred deliver_event fault ({count}/{MAX_CONSECUTIVE_FAILURES}): {}",
                                 handle.manifest.name,
@@ -790,8 +851,8 @@ mod tests {
     use serde_json::Value;
 
     use super::{
-        CancellationSignal, ExtensionApplicationError, ExtensionCallError, ExtensionId,
-        ExtensionInstance, ExtensionRegistry, InvokeError, MAX_CONSECUTIVE_FAILURES,
+        CancellationSignal, ExtensionApplicationError, ExtensionCallError, ExtensionHealth,
+        ExtensionId, ExtensionInstance, ExtensionRegistry, InvokeError, MAX_CONSECUTIVE_FAILURES,
         NeverCancelled, RegistrationError,
     };
     use crate::domain::{FileId, RelativePath};
@@ -2064,5 +2125,105 @@ mod tests {
         use crate::ports::NoOpExtensionHost;
         let host = NoOpExtensionHost;
         host.on_file_deleted(&file_path("src/main.rs")); // must not panic
+    }
+
+    // ── Per-extension health summaries (tower status) ──────────────────────
+
+    struct SpawnFailedExtension {
+        manifest: ExtensionManifest,
+        fault: ExtensionFault,
+    }
+
+    impl ExtensionInstance for SpawnFailedExtension {
+        fn manifest(&self) -> &ExtensionManifest {
+            &self.manifest
+        }
+        fn call_tool(
+            &mut self,
+            _: &str,
+            _: Value,
+            _: &dyn CancellationSignal,
+        ) -> Result<Value, ExtensionCallError> {
+            Err(self.fault.clone().into())
+        }
+        fn deliver_event(&mut self, _: Event) -> Result<(), ExtensionFault> {
+            Err(self.fault.clone())
+        }
+        fn startup_fault(&self) -> Option<&ExtensionFault> {
+            Some(&self.fault)
+        }
+        fn shutdown(&mut self) {}
+    }
+
+    #[test]
+    fn health_reports_tool_count_and_no_fault_for_a_healthy_extension() {
+        let mut registry = ExtensionRegistry::new();
+        registry
+            .register(Box::new(IdentifyingExtension::new(
+                "healthy",
+                vec![make_tool("a"), make_tool("b")],
+            )))
+            .expect("register");
+
+        assert_eq!(
+            registry.extension_health(),
+            vec![ExtensionHealth {
+                extension_id: ExtensionId::new("healthy"),
+                tool_count: 2,
+                startup_fault: None,
+                quarantine: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn health_reports_quarantine_with_the_last_fault_label() {
+        let mut registry = ExtensionRegistry::new();
+        registry
+            .register(Box::new(CountingFaultExtension::new(
+                "flaky",
+                vec![make_tool("run")],
+                MAX_CONSECUTIVE_FAILURES + 10,
+            )))
+            .expect("register");
+        for _ in 0..MAX_CONSECUTIVE_FAILURES {
+            let _ = registry.invoke("run", Value::Null, &NeverCancelled);
+        }
+
+        let health = registry.extension_health();
+        assert_eq!(health[0].quarantine, Some("extension crashed"));
+        assert_eq!(health[0].startup_fault, None);
+    }
+
+    #[test]
+    fn health_does_not_report_quarantine_below_the_threshold() {
+        let mut registry = ExtensionRegistry::new();
+        registry
+            .register(Box::new(CountingFaultExtension::new(
+                "flaky",
+                vec![make_tool("run")],
+                1,
+            )))
+            .expect("register");
+        let _ = registry.invoke("run", Value::Null, &NeverCancelled);
+
+        assert_eq!(registry.extension_health()[0].quarantine, None);
+    }
+
+    #[test]
+    fn health_reports_the_startup_fault_label_of_an_extension_that_failed_to_spawn() {
+        let mut registry = ExtensionRegistry::new();
+        registry
+            .register(Box::new(SpawnFailedExtension {
+                manifest: make_manifest("broken", vec![make_tool("x")], vec![]),
+                fault: ExtensionFault::ProtocolError {
+                    message: "sidecar-controlled text".to_owned(),
+                },
+            }))
+            .expect("register");
+
+        let health = registry.extension_health();
+        assert_eq!(health[0].startup_fault, Some("extension protocol error"));
+        assert_eq!(health[0].tool_count, 1);
     }
 }

@@ -105,20 +105,17 @@ fn main() {
                 }
             }
         }
-        Command::Status => {
+        Command::Status { json } => {
             use core_engine::adapters::daemon::wire::{ControlRequest, ControlResponse};
             match core_engine::adapters::daemon::client::send_control(
                 &cli.global_opts,
                 ControlRequest::Status,
             ) {
+                Ok(ControlResponse::Status(s)) if json => serde_json::to_string_pretty(&s)
+                    .map(|text| println!("{text}"))
+                    .map_err(|e| e.to_string()),
                 Ok(ControlResponse::Status(s)) => {
-                    println!(
-                        "tower daemon: up {}s, {} client(s), {} file(s) indexed, {} extension tool(s)",
-                        s.uptime_secs,
-                        s.mcp_clients,
-                        s.indexed_files,
-                        s.extensions.len()
-                    );
+                    print!("{}", core_engine::adapters::daemon::status::render_text(&s));
                     Ok(())
                 }
                 Ok(_) => Err("unexpected control response".to_string()),
