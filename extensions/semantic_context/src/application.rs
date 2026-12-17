@@ -8,8 +8,10 @@ use crate::{
     TaskContext, WorkspacePath, WorkspaceReadError, WorkspaceReadPort,
     chunking::chunk_document,
     retrieval::{
-        context_for_task_with_check, related_files_with_check, semantic_search_with_check,
+        context_for_task_with_check, fused_task_search_with_check, related_files_with_check,
+        semantic_search_with_check,
     },
+    task_query::{split_task_queries, task_identifiers},
 };
 
 pub trait SemanticClock: Send + Sync {
@@ -75,8 +77,11 @@ impl<'a> SemanticApplication<'a> {
         &self,
         request: &SemanticSearchRequest,
     ) -> Result<Vec<RankedHit>, SemanticApplicationError> {
-        self.query_hits(request, SemanticOperation::ContextForTask)
-            .await
+        let operation = self.operation_deadline(
+            SemanticOperation::ContextForTask,
+            Some(self.timeouts.operation),
+        );
+        self.task_hits(request, &operation).await
     }
 
     async fn query_hits(
@@ -165,23 +170,45 @@ impl<'a> SemanticApplication<'a> {
             SemanticOperation::ContextForTask,
             Some(self.timeouts.operation),
         );
-        self.check_active(&operation)?;
-        let snapshot = self
-            .index
-            .snapshot()
-            .map_err(SemanticApplicationError::Index)?;
-        let vectors = self
-            .embed_once(vec![request.query_text.clone()], &operation)
-            .await?;
-        self.check_active(&operation)?;
-        let hits = semantic_search_with_check(&snapshot, &vectors[0], request, || {
-            self.check_active(&operation)
-        })?;
+        let hits = self.task_hits(request, &operation).await?;
         let context = context_for_task_with_check(&hits, token_budget, limit, || {
             self.check_active(&operation)
         })?;
         self.check_active(&operation)?;
         Ok((hits, context))
+    }
+
+    /// Rank the chunks for a task. A short task is one query, as for a search.
+    /// A long one is split into sub-queries embedded in one batched provider
+    /// call, scored together in one pass over the index, keeping each chunk's
+    /// best score, with the identifiers the task names promoting the chunks
+    /// which mention them.
+    async fn task_hits(
+        &self,
+        request: &SemanticSearchRequest,
+        operation: &OperationDeadline,
+    ) -> Result<Vec<RankedHit>, SemanticApplicationError> {
+        self.check_active(operation)?;
+        let snapshot = self
+            .index
+            .snapshot()
+            .map_err(SemanticApplicationError::Index)?;
+        let queries = split_task_queries(&request.query_text);
+        let single = queries.len() == 1;
+        let vectors = self.embed_once(queries, operation).await?;
+        self.check_active(operation)?;
+        if single {
+            return semantic_search_with_check(&snapshot, &vectors[0], request, || {
+                self.check_active(operation)
+            });
+        }
+        fused_task_search_with_check(
+            &snapshot,
+            &vectors,
+            request,
+            &task_identifiers(&request.query_text),
+            || self.check_active(operation),
+        )
     }
 
     pub async fn replace_path(
