@@ -677,7 +677,7 @@ fn write_capturing_eager_extension(extensions: &Path, marker: &Path) {
     fs::write(
         extension.join("extension.toml"),
         format!(
-            "name = \"agent_memory\"\nversion = \"0.1.0\"\ncommand = [\"/bin/sh\", \"{}\"]\nactivation = \"eager\"\n",
+            "name = \"agent_memory\"\nversion = \"0.1.0\"\ncommand = [\"/bin/sh\", \"{}\"]\nactivation = \"eager\"\n\n[capabilities]\nrequired = [\"agent_memory_storage\"]\n",
             script.display()
         ),
     )

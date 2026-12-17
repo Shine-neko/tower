@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- An extension that cannot get agent memory storage is no longer started only to fail with a generic `ProtocolError` and then `Quarantined`. This happens when the `agent_memory` manifest does not declare `agent_memory_storage`, when another extension declares it, or when the workspace root cannot be resolved. The daemon logs one warning naming the extension and the reason, and its tool calls return a tool error naming the extension and the reason, with structured content `extension`, `capability` and `reason` (`not_declared`, `not_permitted` or `workspace_identity_unavailable`).
+
 ## [0.1.10] - 2026-12-14
 
 ## [0.1.9] - 2026-12-14

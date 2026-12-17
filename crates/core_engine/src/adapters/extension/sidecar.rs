@@ -1960,7 +1960,10 @@ fn allowed_capabilities_for_manifest(manifest: &ExtensionManifest) -> Vec<Capabi
         .collect()
 }
 
-fn capability_allowed_for_manifest(manifest: &ExtensionManifest, capability: &Capability) -> bool {
+pub(super) fn capability_allowed_for_manifest(
+    manifest: &ExtensionManifest,
+    capability: &Capability,
+) -> bool {
     match capability {
         Capability::RequestApplyEdits => is_trusted_apply_edits_extension(manifest),
         Capability::AgentMemoryStorage => manifest.name == "agent_memory",
@@ -1968,7 +1971,7 @@ fn capability_allowed_for_manifest(manifest: &ExtensionManifest, capability: &Ca
     }
 }
 
-fn declares_capability(manifest: &ExtensionManifest, capability: &Capability) -> bool {
+pub(super) fn declares_capability(manifest: &ExtensionManifest, capability: &Capability) -> bool {
     manifest
         .capabilities
         .required
