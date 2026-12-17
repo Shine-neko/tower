@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - The semantic catch-up no longer re-embeds files that did not change: it reuses the stored embeddings of a path when its content hash, chunking fingerprint, embedding model, dimensions and normalized provider endpoint all match, so restarting the daemon over an unchanged workspace makes no provider request. Paths that still need embeddings are sent in requests of up to `[semantic_context.embedding] batch_size` inputs instead of one request per chunk. An explicit `semantic_reindex` still recomputes everything.
+- `tower init` keeps an existing `.towerignore` instead of exiting with an error: it prints a note, still creates a missing `.tower/config.toml` and synchronizes the agent instructions, the same way it already treats an existing configuration. This revises FR-020 from #18, which made an existing ignore file stop initialization before the configuration was created, so a repository with a hand-written `.towerignore` could not get its configuration from `tower init`.
 
 ## [0.1.10] - 2026-12-14
 
