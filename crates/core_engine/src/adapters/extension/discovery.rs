@@ -95,6 +95,10 @@ impl ExtensionInstance for FailedEagerExtension {
         Err(self.fault.clone())
     }
 
+    fn startup_fault(&self) -> Option<&ExtensionFault> {
+        Some(&self.fault)
+    }
+
     fn shutdown(&mut self) {}
 }
 

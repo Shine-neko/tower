@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The semantic catch-up no longer re-embeds files that did not change: it reuses the stored embeddings of a path when its content hash, chunking fingerprint, embedding model, dimensions and normalized provider endpoint all match, so restarting the daemon over an unchanged workspace makes no provider request. Paths that still need embeddings are sent in requests of up to `[semantic_context.embedding] batch_size` inputs instead of one request per chunk. An explicit `semantic_reindex` still recomputes everything.
 
+### Added
+
+- `tower status` lists each extension after the summary line, with its state (ready, catching up, disabled by config, failed to spawn, quarantined with the fault that caused it, failed catch-up) and the number of tools it declares. The summary line is unchanged. `tower status --json` prints the full snapshot, including these states, so scripts can check readiness without MCP.
+
 ## [0.1.10] - 2026-12-14
 
 ## [0.1.9] - 2026-12-14

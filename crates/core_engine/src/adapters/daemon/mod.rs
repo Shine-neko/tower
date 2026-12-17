@@ -13,6 +13,7 @@ pub mod publication;
 pub mod server;
 pub mod session;
 pub mod socket;
+pub mod status;
 pub mod wire;
 
 pub use catch_up::{

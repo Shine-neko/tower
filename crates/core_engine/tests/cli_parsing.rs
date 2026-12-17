@@ -499,7 +499,11 @@ fn init_status_shutdown_parse() {
     ));
     assert!(matches!(
         parse(&["tower", "status"]).command,
-        Some(Command::Status)
+        Some(Command::Status { json: false })
+    ));
+    assert!(matches!(
+        parse(&["tower", "status", "--json"]).command,
+        Some(Command::Status { json: true })
     ));
     assert!(matches!(
         parse(&["tower", "shutdown"]).command,

@@ -1,6 +1,7 @@
 //! Wire-protocol unit tests (Task 3).
 #![forbid(unsafe_code)]
 
+use core_engine::adapters::daemon::status::{ExtensionState, ExtensionStatus};
 use core_engine::adapters::daemon::wire::{
     ClientRole, ControlRequest, ControlResponse, Handshake, HandshakeError, PROTOCOL_VERSION,
     StatusSnapshot, read_handshake,
@@ -89,6 +90,7 @@ fn control_response_status_round_trips() {
         lsp: CapabilityReadiness::Preparing {
             phase: StartupPhase::OwnershipAcquired,
         },
+        extension_states: Vec::new(),
     };
     let resp = ControlResponse::Status(snap);
     let json = serde_json::to_string(&resp).unwrap();
@@ -121,6 +123,20 @@ fn status_snapshot_round_trips_exact_readiness_wire_shape() {
         lsp: CapabilityReadiness::Failed {
             failure_class: StartupFailureClass::ExtensionProtocol,
         },
+        extension_states: vec![
+            ExtensionStatus {
+                name: "semantic_context".to_owned(),
+                state: ExtensionState::CatchingUp,
+                tools: 3,
+            },
+            ExtensionStatus {
+                name: "agent_memory".to_owned(),
+                state: ExtensionState::Quarantined {
+                    reason: "extension crashed".to_owned(),
+                },
+                tools: 4,
+            },
+        ],
     };
     let expected = json!({
         "uptime_secs": 12,
@@ -133,6 +149,10 @@ fn status_snapshot_round_trips_exact_readiness_wire_shape() {
         "workspace": {"state": "ready"},
         "ast": {"state": "preparing", "phase": "capabilities_catching_up"},
         "lsp": {"state": "failed", "failure_class": "extension_protocol"},
+        "extension_states": [
+            {"name": "semantic_context", "state": "catching_up", "tools": 3},
+            {"name": "agent_memory", "state": "quarantined", "reason": "extension crashed", "tools": 4},
+        ],
     });
 
     assert_eq!(serde_json::to_value(&snapshot).unwrap(), expected);

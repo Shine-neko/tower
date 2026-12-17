@@ -215,8 +215,27 @@ Useful local checks:
 
 ```bash
 tower status
+tower status --json
 tower shutdown
 ```
+
+`tower status` prints a summary line, then one line per extension with its state and the number of
+tools it declares:
+
+```text
+tower daemon: up 29s, 0 client(s), 609 file(s) indexed, 23 extension tool(s)
+  extension ast: ready, 2 tool(s)
+  extension semantic_context: catching up, 3 tool(s)
+  extension agent_memory: quarantined (extension crashed), 4 tool(s)
+  extension lint: disabled by config, 0 tool(s)
+```
+
+The first line keeps its format for scripts. An extension is `ready`, `catching up` (its tools stay
+hidden until catch-up completes), `disabled by config`, `failed to spawn`, `quarantined` after
+repeated faults, `failed` when catch-up failed, `unavailable`, or `stopping`. `tower status --json`
+prints the whole snapshot, including daemon lifecycle, workspace, AST and LSP readiness, and an
+`extension_states` array of `{"name", "state", "tools"}` objects (`quarantined` and `spawn_failed`
+add a `reason`, `failed` adds a `failure_class`), so scripts can check readiness without MCP.
 
 Commands that resolve a workspace use the following priority. `extension link` requires
 `--workspace-dir` and skips both fallbacks.
