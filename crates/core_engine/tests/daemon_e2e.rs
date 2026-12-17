@@ -20,8 +20,11 @@ use core_engine::adapters::daemon::wire::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{
+    AsyncBufReadExt as _, AsyncReadExt, AsyncWriteExt, BufReader as TokioBufReader, Lines,
+};
 use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 use extension_protocol::{Event, InitParams, PROTOCOL_VERSION, Request, Response};
 
@@ -914,8 +917,12 @@ fn indexed_paths_through_mcp(workspace: &Path) -> Result<Vec<String>, String> {
         })
 }
 
+/// An MCP session whose reads survive a timed-out call: lines are buffered
+/// across cancelled reads, and a late reply to an abandoned call is skipped
+/// instead of being taken for the reply to the next one.
 struct RoutedMcpSession {
-    connection: UnixStream,
+    writer: OwnedWriteHalf,
+    lines: Lines<TokioBufReader<OwnedReadHalf>>,
     next_id: u64,
 }
 
@@ -928,31 +935,31 @@ impl RoutedMcpSession {
             .write_all(Handshake::new(ClientRole::Mcp).to_line().as_bytes())
             .await
             .expect("write routed MCP handshake");
+        let (reader, mut writer) = connection.into_split();
+        let mut lines = TokioBufReader::new(reader).lines();
         write_line(
-            &mut connection,
+            &mut writer,
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"project-routing-e2e","version":"1"}}}"#,
         )
         .await
         .expect("initialize routed MCP session");
-        let initialized = tokio::time::timeout(
-            Duration::from_secs(5),
-            read_line_capped(&mut connection, 1 << 20),
-        )
-        .await
-        .expect("routed MCP initialization response exceeded 5s")
-        .expect("read routed MCP initialization")
-        .expect("routed daemon returned initialization response");
+        let initialized = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("routed MCP initialization response exceeded 5s")
+            .expect("read routed MCP initialization")
+            .expect("routed daemon returned initialization response");
         let response: Value =
             serde_json::from_str(&initialized).expect("parse routed MCP initialization");
         assert!(response["result"].is_object(), "{response}");
         write_line(
-            &mut connection,
+            &mut writer,
             r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
         )
         .await
         .expect("complete routed MCP initialization");
         Self {
-            connection,
+            writer,
+            lines,
             next_id: 2,
         }
     }
@@ -966,7 +973,7 @@ impl RoutedMcpSession {
         let id = self.next_id;
         self.next_id += 1;
         write_line(
-            &mut self.connection,
+            &mut self.writer,
             &json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -977,22 +984,30 @@ impl RoutedMcpSession {
         )
         .await
         .map_err(|error| format!("write {name} request: {error}"))?;
-        let line = tokio::time::timeout(
-            response_timeout,
-            read_line_capped(&mut self.connection, 1 << 20),
-        )
+        let lines = &mut self.lines;
+        tokio::time::timeout(response_timeout, async move {
+            loop {
+                let line = lines
+                    .next_line()
+                    .await
+                    .map_err(|error| format!("read {name} response: {error}"))?
+                    .ok_or_else(|| format!("daemon closed MCP connection during {name}"))?;
+                let response: Value = serde_json::from_str(&line)
+                    .map_err(|error| format!("parse {name} response: {error}; raw={line}"))?;
+                match response["id"].as_u64() {
+                    Some(received) if received == id => return Ok(response),
+                    // The reply to an earlier call that timed out on our side.
+                    Some(received) if received < id => continue,
+                    _ => {
+                        return Err(format!(
+                            "{name} response id mismatch: expected {id}, got {response}"
+                        ));
+                    }
+                }
+            }
+        })
         .await
         .map_err(|_| format!("{name} response exceeded {response_timeout:?}"))?
-        .map_err(|error| format!("read {name} response: {error}"))?
-        .ok_or_else(|| format!("daemon closed MCP connection during {name}"))?;
-        let response: Value = serde_json::from_str(&line)
-            .map_err(|error| format!("parse {name} response: {error}; raw={line}"))?;
-        if response["id"] != id {
-            return Err(format!(
-                "{name} response id mismatch: expected {id}, got {response}"
-            ));
-        }
-        Ok(response)
     }
 
     async fn call(&mut self, name: &str, arguments: Value) -> Value {
