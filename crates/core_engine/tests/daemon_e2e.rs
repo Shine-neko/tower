@@ -5434,48 +5434,247 @@ async fn control_call_before_extension_discovery_does_not_wait_for_catch_up() {
         .unwrap();
     let request = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tower_slow_start_probe_catch_up","arguments":{"release":false}}}"#;
     write_line(&mut connection, request).await.unwrap();
-    let response = tokio::time::timeout(
-        Duration::from_secs(1),
-        read_line_capped(&mut connection, 1 << 20),
-    )
-    .await
-    .expect("undeclared tool must not wait for discovery")
-    .unwrap()
-    .unwrap();
-    let response: Value = serde_json::from_str(&response).unwrap();
-    assert_eq!(response["result"]["isError"], true, "{response}");
+    // The declaring extension is not discovered yet: the call waits for
+    // discovery instead of answering that the tool does not exist.
+    let pending = read_line_capped(&mut connection, 1 << 20);
+    tokio::pin!(pending);
     assert!(
-        response["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("tool not found")
+        tokio::time::timeout(Duration::from_millis(300), &mut pending)
+            .await
+            .is_err(),
+        "a tool that discovery may still declare must not be reported missing"
     );
     release_preparation_barrier(&mut daemon.0);
-    // Retry only after a prompt NotFound: initialized controls remain usable
-    // while exhaustive tools still wait for catch-up.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let response = loop {
-        write_line(&mut connection, request).await.unwrap();
-        let response = tokio::time::timeout(
-            Duration::from_secs(1),
-            read_line_capped(&mut connection, 1 << 20),
-        )
+    // Initialized controls are usable while exhaustive tools still wait for catch-up.
+    let response = tokio::time::timeout(Duration::from_secs(5), pending)
         .await
-        .unwrap()
+        .expect("discovery releases the waiting control call")
         .unwrap()
         .unwrap();
-        let response: Value = serde_json::from_str(&response).unwrap();
-        if response["result"]["isError"] == false {
-            break response;
-        }
-        assert!(Instant::now() < deadline, "{response}");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
+    let response: Value = serde_json::from_str(&response).unwrap();
     assert_eq!(response["result"]["isError"], false, "{response}");
     let probe: Value =
         serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(probe["released"], false);
     assert_eq!(probe["barrier_observed"], false);
+}
+
+#[tokio::test]
+async fn extension_tool_called_before_discovery_waits_without_blocking_the_session() {
+    struct DaemonGuard(Child);
+    impl Drop for DaemonGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    async fn next_response(reader: &mut tokio::net::unix::ReadHalf<'_>) -> Value {
+        let line = tokio::time::timeout(Duration::from_secs(10), read_line_capped(reader, 1 << 20))
+            .await
+            .expect("response arrives")
+            .unwrap()
+            .expect("connection stays open");
+        serde_json::from_str(&line).unwrap()
+    }
+    let workspace = tempdir().expect("workspace");
+    fs::write(workspace.path().join("ready.rs"), "pub fn ready() {}\n").unwrap();
+    install_ast_extension(workspace.path());
+    let hooks = selected_binary("TOWER_TEST_BIN");
+    let mut daemon = DaemonGuard(spawn_daemon_at_preparation_barrier_with_config(
+        &hooks,
+        workspace.path(),
+        "before-extension-discovery",
+        "preparation_timeout_secs = 60\n",
+    ));
+    let mut connection = wait_for_socket(&socket_path(workspace.path()), Duration::from_secs(5))
+        .await
+        .unwrap();
+    connection
+        .write_all(Handshake::new(ClientRole::Mcp).to_line().as_bytes())
+        .await
+        .unwrap();
+    let (mut reader, mut writer) = connection.split();
+    write_line(&mut writer, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"early-extension-call","version":"1"}}}"#).await.unwrap();
+    next_response(&mut reader).await;
+
+    write_line(&mut writer, r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tower_ast_get_outline","arguments":{"path":"ready.rs"}}}"#).await.unwrap();
+    // The same session keeps serving other requests while the AST call waits.
+    write_line(&mut writer, r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"tower_read_file","arguments":{"path":"ready.rs"}}}"#).await.unwrap();
+    let read = next_response(&mut reader).await;
+    assert_eq!(read["id"], 3, "{read}");
+    assert_eq!(read["result"]["isError"], false, "{read}");
+    write_line(&mut writer, r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"not_a_tower_tool","arguments":{}}}"#).await.unwrap();
+    let unknown = next_response(&mut reader).await;
+    assert_eq!(unknown["id"], 4, "{unknown}");
+    assert!(
+        unknown["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("tool not found"),
+        "{unknown}"
+    );
+
+    release_preparation_barrier(&mut daemon.0);
+    let outline = next_response(&mut reader).await;
+    assert_eq!(outline["id"], 2, "{outline}");
+    assert_eq!(outline["result"]["isError"], false, "{outline}");
+    assert!(
+        outline["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("ready"),
+        "{outline}"
+    );
+    // Once discovery has settled, a name no extension declares is not found.
+    write_line(&mut writer, r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"tower_ast_missing","arguments":{}}}"#).await.unwrap();
+    let missing = next_response(&mut reader).await;
+    assert_eq!(missing["id"], 5, "{missing}");
+    assert!(
+        missing["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("tool not found"),
+        "{missing}"
+    );
+}
+
+#[tokio::test]
+async fn early_call_wakes_when_its_extension_registers_during_discovery() {
+    struct DaemonGuard(Child);
+    impl Drop for DaemonGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let workspace = tempdir().expect("workspace");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("repository root");
+    let extensions = workspace.path().join(".tower/extensions");
+    // `hello` has no readiness dependency: it is callable once registered.
+    fs::create_dir_all(extensions.join("hello")).unwrap();
+    let hello = fs::read_to_string(root.join("extensions/hello/extension.toml"))
+        .unwrap()
+        .replace(
+            "command    = [\"hello_extension\"]",
+            &format!(
+                "command = [{}]",
+                serde_json::to_string(&root.join("target/debug/hello_extension")).unwrap()
+            ),
+        );
+    fs::write(extensions.join("hello/extension.toml"), hello).unwrap();
+    // Discovered after `hello`, this eager sidecar keeps discovery busy.
+    let slow = extensions.join("zz_slow_init");
+    fs::create_dir_all(&slow).unwrap();
+    fs::write(
+        slow.join("init.sh"),
+        "sleep 6\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"type\":\"Initialized\",\"data\":{\"tools\":[],\"events\":[],\"capabilities\":[]}}}'\nexec cat > /dev/null\n",
+    )
+    .unwrap();
+    fs::write(
+        slow.join("extension.toml"),
+        format!(
+            "name = \"zz_slow_init\"\nversion = \"0.1.0\"\ncommand = [\"/bin/sh\", {}]\nactivation = \"eager\"\n",
+            serde_json::to_string(&slow.join("init.sh")).unwrap()
+        ),
+    )
+    .unwrap();
+    let hooks = selected_binary("TOWER_TEST_BIN");
+    let mut daemon = DaemonGuard(spawn_daemon_at_preparation_barrier(
+        &hooks,
+        workspace.path(),
+        "before-extension-discovery",
+    ));
+    let mut connection = wait_for_socket(&socket_path(workspace.path()), Duration::from_secs(5))
+        .await
+        .unwrap();
+    connection
+        .write_all(Handshake::new(ClientRole::Mcp).to_line().as_bytes())
+        .await
+        .unwrap();
+    write_line(&mut connection, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"early-registration","version":"1"}}}"#).await.unwrap();
+    read_line_capped(&mut connection, 1 << 20)
+        .await
+        .unwrap()
+        .unwrap();
+    write_line(&mut connection, r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tower_hello_greet","arguments":{"name":"early"}}}"#).await.unwrap();
+    let pending = read_line_capped(&mut connection, 1 << 20);
+    tokio::pin!(pending);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut pending)
+            .await
+            .is_err()
+    );
+    release_preparation_barrier(&mut daemon.0);
+    // Registration, not the end of discovery, releases the call.
+    let response = tokio::time::timeout(Duration::from_secs(4), pending)
+        .await
+        .expect("registering the extension wakes the early call")
+        .unwrap()
+        .unwrap();
+    let response: Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    assert!(
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("early"),
+        "{response}"
+    );
+}
+
+#[tokio::test]
+async fn early_call_answers_readiness_error_before_preparation_expiry_teardown() {
+    struct DaemonGuard(Child);
+    impl Drop for DaemonGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let workspace = tempdir().expect("workspace");
+    let hooks = selected_binary("TOWER_TEST_BIN");
+    // Blocked before the workspace engine is published: the daemon's
+    // preparation deadline expires and tears the generation down.
+    let _daemon = DaemonGuard(spawn_daemon_at_preparation_barrier_with_config(
+        &hooks,
+        workspace.path(),
+        "before-reconciliation-commit",
+        "preparation_timeout_secs = 2\n",
+    ));
+    let mut connection = wait_for_socket(&socket_path(workspace.path()), Duration::from_secs(5))
+        .await
+        .unwrap();
+    connection
+        .write_all(Handshake::new(ClientRole::Mcp).to_line().as_bytes())
+        .await
+        .unwrap();
+    write_line(&mut connection, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"preparation-expiry","version":"1"}}}"#).await.unwrap();
+    read_line_capped(&mut connection, 1 << 20)
+        .await
+        .unwrap()
+        .unwrap();
+    // Arrive late so a fresh per-call budget would outlive the daemon.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    write_line(&mut connection, r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tower_semantic_reindex","arguments":{}}}"#).await.unwrap();
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_line_capped(&mut connection, 1 << 20),
+    )
+    .await
+    .expect("the call is answered before teardown")
+    .unwrap()
+    .expect("the readiness error arrives before the connection closes");
+    let response: Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(response["id"], 2, "{response}");
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    let data = &response["result"]["structuredContent"];
+    assert_eq!(data["dependency"], "workspace", "{response}");
+    assert_eq!(data["wait_expired"], true, "{response}");
+    assert_eq!(data["tool"], "tower_semantic_reindex", "{response}");
+    assert!(data["phase"].is_string(), "{response}");
 }
 
 #[tokio::test]

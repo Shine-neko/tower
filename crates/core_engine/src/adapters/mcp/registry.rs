@@ -38,6 +38,9 @@
 //! }
 //! ```
 
+use std::future::Future;
+use std::pin::Pin;
+
 use serde_json::Value;
 
 use crate::domain::CancellationSignal;
@@ -55,6 +58,10 @@ use super::types::{ToolDesc, ToolError};
 ///
 /// Implementors MUST NOT panic. Any runtime failure must be returned as
 /// [`ToolError::ExecutionFailed`].
+/// Readiness a call must reach before it is dispatched, awaited without the
+/// registry held. `Ok` means dispatch now; `Err` is the call's answer.
+pub type DispatchReadiness = Pin<Box<dyn Future<Output = Result<(), ToolError>> + Send>>;
+
 pub trait ToolRegistry {
     /// Subscribe before reading the inventory so startup changes cannot be lost.
     /// Static registries do not need an inventory observer.
@@ -66,6 +73,15 @@ pub trait ToolRegistry {
     ///
     /// An empty `Vec` is valid (AC2: empty registry returns empty list).
     fn list(&self) -> Vec<ToolDesc>;
+
+    /// Wait to complete before calling an unlisted `name` that is not ready yet,
+    /// such as a tool declared by an extension that is still catching up.
+    ///
+    /// The transport awaits it asynchronously, without holding the registry, then
+    /// calls [`ToolRegistry::call`]. `None`, the default, dispatches right away.
+    fn dispatch_readiness(&self, _name: &str) -> Option<DispatchReadiness> {
+        None
+    }
 
     /// Dispatch `args` to the tool named `name`.
     ///

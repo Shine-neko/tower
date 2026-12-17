@@ -174,6 +174,8 @@ fn initialization_pending_error_has_exact_application_payload() {
                         dependency,
                         phase,
                         wait_expired,
+                        tool: None,
+                        extension: None,
                     }),
                     json!({
                         "code": -32004,

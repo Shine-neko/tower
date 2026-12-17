@@ -8,7 +8,7 @@
 
 use serde_json::Value;
 
-use crate::adapters::mcp::registry::ToolRegistry;
+use crate::adapters::mcp::registry::{DispatchReadiness, ToolRegistry};
 use crate::adapters::mcp::types::{ToolDesc, ToolError};
 
 /// A `ToolRegistry` that delegates to an ordered list of inner registries.
@@ -39,6 +39,19 @@ impl ToolRegistry for ChainRegistry {
 
     fn list(&self) -> Vec<ToolDesc> {
         self.inner.iter().flat_map(|r| r.list()).collect()
+    }
+
+    fn dispatch_readiness(&self, name: &str) -> Option<DispatchReadiness> {
+        let (index, readiness) = self
+            .inner
+            .iter()
+            .enumerate()
+            .find_map(|(index, registry)| Some((index, registry.dispatch_readiness(name)?)))?;
+        // A tool another registry already serves must not wait on this one.
+        let served_elsewhere = self.inner.iter().enumerate().any(|(other, registry)| {
+            other != index && registry.list().iter().any(|tool| tool.name == name)
+        });
+        (!served_elsewhere).then_some(readiness)
     }
 
     fn call(
