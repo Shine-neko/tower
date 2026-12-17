@@ -454,7 +454,7 @@ fn supervise(
             return Err(ProcessError::Cancelled);
         }
         if let Some(error) = failure {
-            terminate_and_collect(
+            let collected = terminate_and_collect(
                 &mut child,
                 cleanup_budget,
                 workers.writer,
@@ -462,6 +462,14 @@ fn supervise(
                 workers.stderr,
                 waiter,
             )?;
+            if error == ProcessError::StdinWriteFailed && is_failed_exit(&collected.status) {
+                return Ok(ProcessOutcome {
+                    status: collected.status,
+                    stdout: stdout_output.unwrap_or(collected.stdout),
+                    stderr: stderr_output.unwrap_or(collected.stderr),
+                    timed_out: false,
+                });
+            }
             return Err(error);
         }
         if let Some(exit_status) = status {
@@ -484,8 +492,12 @@ fn supervise(
                 workers.stderr,
                 waiter,
             )?;
+            let status = termination_status(exit_status);
+            if collected.writer_failed && !is_failed_exit(&status) {
+                return Err(ProcessError::StdinWriteFailed);
+            }
             return Ok(ProcessOutcome {
-                status: termination_status(exit_status),
+                status,
                 // Completed readers have already been removed from workers.
                 // Preserve their output when cleanup collects the remaining pipes.
                 stdout: stdout_output.unwrap_or(collected.stdout),
@@ -520,10 +532,19 @@ fn supervise(
     }
 }
 
+/// A child that fails before draining its input closes the pipe under the
+/// writer. Whether the writer notices before the exit is observed is
+/// scheduling luck, so a failed exit, not the broken pipe, is the evidence.
+/// A successful exit with undelivered input still fails the writer.
+fn is_failed_exit(status: &TerminationStatus) -> bool {
+    matches!(status, TerminationStatus::Exited { code } if *code != 0)
+}
+
 struct CollectedProcess {
     status: TerminationStatus,
     stdout: BoundedOutput,
     stderr: BoundedOutput,
+    writer_failed: bool,
 }
 
 fn terminate_and_collect(
@@ -542,11 +563,17 @@ fn terminate_and_collect(
     };
     let mut status = None;
     let mut writer_done = writer.is_none();
+    let mut writer_failed = false;
     let mut stdout_output = stdout.is_none().then(empty_output);
     let mut stderr_output = stderr.is_none().then(empty_output);
 
     loop {
-        let _ = poll_worker(&mut writer, &mut writer_done);
+        // A writer that failed has still finished; the caller decides
+        // whether its failure matters.
+        if poll_worker(&mut writer, &mut writer_done).is_err() {
+            writer_done = true;
+            writer_failed = true;
+        }
         let _ = poll_worker(&mut stdout, &mut stdout_output);
         let _ = poll_worker(&mut stderr, &mut stderr_output);
         if status.is_none() {
@@ -564,6 +591,7 @@ fn terminate_and_collect(
                 status: termination_status(exit_status),
                 stdout: stdout_output.unwrap_or_else(empty_output),
                 stderr: stderr_output.unwrap_or_else(empty_output),
+                writer_failed,
             };
             return if invalid_budget {
                 Err(ProcessError::CleanupFailed)
@@ -1367,6 +1395,25 @@ mod tests {
         assert_eq!(error, ProcessError::StdinWriteFailed);
         assert_eq!(error.to_string(), "process input write failed");
         assert_recorded_process_exits(&pid_path);
+    }
+
+    #[test]
+    fn failed_exit_before_reading_input_reports_the_exit_not_the_broken_pipe() {
+        let _fixture_lock = process_fixture_lock();
+        let dir = tempdir().unwrap();
+        // Input larger than a pipe buffer guarantees the writer is still
+        // blocked when the child exits, so it always sees the broken pipe.
+        let mut process = request(
+            vec!["sh".to_owned(), "-c".to_owned(), "exit 7".to_owned()],
+            dir.path().to_path_buf(),
+        );
+        process.stdin = Some(vec![b'x'; 1024 * 1024]);
+
+        let outcome = run_supervised_process(process, &NeverCancelled)
+            .expect("a failed exit is an outcome, not a writer failure");
+
+        assert_eq!(outcome.status, TerminationStatus::Exited { code: 7 });
+        assert!(!outcome.timed_out);
     }
 
     #[test]
