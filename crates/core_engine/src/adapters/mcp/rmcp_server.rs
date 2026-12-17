@@ -239,6 +239,30 @@ impl ServerHandler for TowerMcpHandler {
             .map(Value::Object)
             .unwrap_or(Value::Object(serde_json::Map::new()));
 
+        // A declared tool that is still preparing is awaited here, off the
+        // registry lock, so other requests and sessions keep flowing.
+        let lookup_registry = Arc::clone(&self.registry);
+        let lookup_name = name.clone();
+        let readiness = tokio::task::spawn_blocking(move || {
+            lookup_registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .dispatch_readiness(&lookup_name)
+        })
+        .await
+        .map_err(|error| {
+            McpError::internal_error(format!("tool dispatch task failed: {error}"), None)
+        })?;
+        if let Some(readiness) = readiness {
+            let outcome = tokio::select! {
+                outcome = readiness => outcome,
+                () = ctx.ct.cancelled() => Err(ToolError::Cancelled),
+            };
+            if let Err(error) = outcome {
+                return tool_error_to_rmcp(error).map(Into::into);
+            }
+        }
+
         // Registry dispatch is synchronous and extension calls may be
         // unlimited. Keep it off the async runtime so rmcp can process the
         // matching cancellation notification and cancel `ctx.ct`.

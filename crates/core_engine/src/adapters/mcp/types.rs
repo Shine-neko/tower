@@ -20,6 +20,12 @@ pub struct InitializationPending {
     pub dependency: CapabilityDependency,
     pub phase: StartupPhase,
     pub wait_expired: bool,
+    /// Public name of the extension tool the call waited for, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    /// Extension declaring that tool, once discovery has loaded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

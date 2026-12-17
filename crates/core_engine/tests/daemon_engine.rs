@@ -2104,6 +2104,113 @@ fn unknown_tools_do_not_wait_for_workspace_preparation() {
     ));
 }
 
+#[tokio::test]
+async fn extension_tool_call_before_preparation_waits_then_names_the_tool() {
+    use core_engine::adapters::config::DaemonConfig;
+    use core_engine::adapters::mcp::extension_merged_registry::ReadinessAwareRegistry;
+    let workspace = tempdir().unwrap();
+    let config = TowerConfig {
+        daemon: DaemonConfig {
+            preparation_timeout_secs: Some(1),
+            ..TowerConfig::default().daemon
+        },
+        ..TowerConfig::default()
+    };
+    let (_owner, context) = early_context_fixture(workspace.path(), config);
+    let registry = ReadinessAwareRegistry::new(context);
+    for name in [
+        "does_not_exist",
+        "tower_read_file",
+        "tower_ast__tower_catch_up_fence",
+    ] {
+        assert!(
+            registry.dispatch_readiness(name).is_none(),
+            "{name} must be answered without waiting"
+        );
+    }
+
+    // No extension is loaded before the workspace is prepared, so any
+    // extension-shaped name waits for preparation, then reports it explicitly.
+    let started = std::time::Instant::now();
+    let waited = registry
+        .dispatch_readiness("tower_semantic_reindex")
+        .expect("an extension-shaped name waits for preparation")
+        .await;
+    assert!(started.elapsed() >= Duration::from_millis(900));
+    match waited.expect_err("preparation never completes in this fixture") {
+        ToolError::Application {
+            code,
+            message,
+            data,
+        } => {
+            assert_eq!(code, -32_004);
+            assert_eq!(message, "capability initialization is still in progress");
+            assert_eq!(
+                data,
+                Some(serde_json::json!({
+                    "dependency": "workspace",
+                    "phase": "ownership_acquired",
+                    "wait_expired": true,
+                    "tool": "tower_semantic_reindex",
+                }))
+            );
+        }
+        other => panic!("expected an initialization-pending error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn extension_tool_call_reports_workspace_failure_instead_of_not_found() {
+    use core_engine::adapters::daemon::StartupFailureClass;
+    use core_engine::adapters::mcp::extension_merged_registry::ReadinessAwareRegistry;
+    let workspace = tempdir().unwrap();
+    let (_owner, context) = early_context_fixture(workspace.path(), TowerConfig::default());
+    let registry = ReadinessAwareRegistry::new(Arc::clone(&context));
+    let waiting = registry
+        .dispatch_readiness("tower_semantic_reindex")
+        .expect("an extension-shaped name waits for preparation");
+    let waiting = tokio::spawn(waiting);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!waiting.is_finished());
+
+    context
+        .readiness()
+        .transition_capability(
+            CapabilityDependency::Workspace,
+            CapabilityReadiness::Failed {
+                failure_class: StartupFailureClass::Storage,
+            },
+        )
+        .expect("workspace preparation fails");
+    let expected = serde_json::json!({"dependency": "workspace", "failure_class": "storage"});
+    let assert_failed = |outcome: Result<(), ToolError>| match outcome
+        .expect_err("a failed workspace is reported, not a missing tool")
+    {
+        ToolError::Application { code, data, .. } => {
+            assert_eq!(code, -32_005);
+            assert_eq!(data, Some(expected.clone()));
+        }
+        other => panic!("expected capability failure, got {other:?}"),
+    };
+    assert_failed(
+        tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .expect("the failure wakes the waiting call")
+            .unwrap(),
+    );
+    // A call made after the failure is answered the same way, without waiting.
+    assert_failed(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            registry
+                .dispatch_readiness("tower_semantic_reindex")
+                .expect("a failed workspace still answers through readiness"),
+        )
+        .await
+        .expect("no wait after the failure"),
+    );
+}
+
 #[test]
 fn readiness_aware_registry_unlimited_call_wakes_only_when_stopping() {
     use core_engine::adapters::mcp::extension_merged_registry::ReadinessAwareRegistry;

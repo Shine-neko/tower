@@ -51,7 +51,7 @@ pub use project_query::{
     ExternalQueryResult, ProjectListResult, ProjectQueryRegistry, ProjectSelector,
     QueryableProjectListing,
 };
-pub use registry::ToolRegistry;
+pub use registry::{DispatchReadiness, ToolRegistry};
 pub use rmcp_server::{TowerMcpHandler, spawn_push_task};
 pub use shell_command::ShellCommandRegistry;
 pub use types::{ToolDesc, ToolError};
