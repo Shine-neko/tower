@@ -205,6 +205,10 @@ fn configured_sidecar_timeout_reports_operation_layer_and_budget() {
 
 #[test]
 fn configured_sidecar_timeout_does_not_quarantine_a_healthy_restart() {
+    // The one budget covers both initialize and the call. Only the call
+    // hangs, so the budget must leave room for the restarted `sh` to spawn
+    // and initialize on a loaded machine; 125ms did not.
+    let budget = Duration::from_secs(2);
     let workspace = tempfile::tempdir().expect("create fixture directory");
     let attempts = workspace.path().join("attempts");
     let script = r#"
@@ -235,23 +239,21 @@ printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"type":"Ack"}}'
         description: "timeout then recover".to_owned(),
         schema_json: "{}".to_owned(),
     });
-    let supervisor = ExtensionSupervisor::new(
-        manifest,
-        make_deps(),
-        Some(Duration::from_millis(125)),
-        None,
-    );
+    let supervisor = ExtensionSupervisor::new(manifest, make_deps(), Some(budget), None);
     let mut registry = crate::domain::extension_host::ExtensionRegistry::new();
     registry
         .register(Box::new(supervisor))
         .expect("register supervised sidecar");
 
-    assert!(matches!(
-        registry.invoke("run", json!({}), &crate::domain::NeverCancelled),
-        Err(crate::domain::extension_host::InvokeError::Fault(
-            ExtensionFault::Timeout { .. }
-        ))
-    ));
+    match registry.invoke("run", json!({}), &crate::domain::NeverCancelled) {
+        Err(crate::domain::extension_host::InvokeError::Fault(ExtensionFault::Timeout {
+            detail,
+        })) => assert_eq!(
+            detail.operation, "invokeTool",
+            "the first attempt must time out on the hanging call, not on initialize"
+        ),
+        other => panic!("expected the hanging call to time out, got {other:?}"),
+    }
     std::thread::sleep(Duration::from_millis(150));
     assert_eq!(
         registry
