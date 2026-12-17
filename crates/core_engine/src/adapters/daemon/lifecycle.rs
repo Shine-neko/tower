@@ -279,6 +279,12 @@ impl ReadinessController {
         self.shared.async_changed.subscribe()
     }
 
+    /// Wake change observers without a readiness transition, e.g. when an
+    /// extension registers during discovery and its tools may become callable.
+    pub(crate) fn notify_observers(&self) {
+        self.shared.async_changed.send_replace(());
+    }
+
     /// Sticky observation: a failure published before subscription is still visible.
     pub(crate) async fn wait_for_workspace_failure(&self) {
         let mut changed = self.shared.async_changed.subscribe();

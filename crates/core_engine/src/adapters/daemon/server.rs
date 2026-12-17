@@ -252,6 +252,7 @@ pub fn run_daemon(opts: &GlobalOpts, config: TowerConfig, detach: bool) -> Resul
     pre_bind_test_milestone()?;
     let idle = config.daemon.idle_timeout();
     const FAILURE_CLEANUP_GRACE: Duration = Duration::from_secs(10);
+    const EXPIRED_PREPARATION_RESPONSE_GRACE: Duration = Duration::from_millis(500);
     let failure_grace = config
         .daemon
         .connection_timeout()
@@ -370,14 +371,20 @@ pub fn run_daemon(opts: &GlobalOpts, config: TowerConfig, detach: bool) -> Resul
         };
         tokio::pin!(failure_shutdown);
         let preparation_expiry = async {
-            let Some(timeout) = early.preparation_timeout() else {
+            let Some(deadline) = early.preparation_deadline() else {
                 std::future::pending::<()>().await;
                 return;
             };
-            tokio::time::sleep(timeout).await;
+            tokio::time::sleep_until(deadline.into()).await;
             // The daemon is usable once the workspace engine is published;
             // extension-family catch-up may legitimately continue afterward
             // under its own supervision budget.
+            if early.prepared_if_available().is_some() {
+                std::future::pending::<()>().await;
+            }
+            // Calls waiting on the same deadline answer with their readiness
+            // error before teardown closes their connections.
+            tokio::time::sleep(EXPIRED_PREPARATION_RESPONSE_GRACE).await;
             if early.prepared_if_available().is_some() {
                 std::future::pending::<()>().await;
             }

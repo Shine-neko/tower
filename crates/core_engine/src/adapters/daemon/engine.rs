@@ -520,6 +520,7 @@ pub struct EarlyDaemonContext {
     shell_policy: Option<Arc<ShellConfig>>,
     shared: Arc<PreparationShared>,
     preparation_timeout: Option<Duration>,
+    preparation_deadline: Option<Instant>,
     dependency_policy: Arc<ExtensionDependencyPolicy>,
 }
 
@@ -546,6 +547,12 @@ impl EarlyDaemonContext {
 
     pub fn preparation_timeout(&self) -> Option<Duration> {
         self.preparation_timeout
+    }
+
+    /// The instant the daemon gives up on an unpublished workspace: one
+    /// deadline shared by the generation's expiry and the calls waiting on it.
+    pub fn preparation_deadline(&self) -> Option<Instant> {
+        self.preparation_deadline
     }
 
     pub fn dependency_policy(&self) -> Arc<ExtensionDependencyPolicy> {
@@ -777,6 +784,8 @@ pub fn build_early_context(
             inventory_changed: Condvar::new(),
         }),
         preparation_timeout,
+        preparation_deadline: preparation_timeout
+            .and_then(|timeout| Instant::now().checked_add(timeout)),
         dependency_policy,
     })
 }
@@ -1094,6 +1103,8 @@ fn run_workspace_preparation(
         format_queue,
         agent_memory_storage,
         Some(&cancellation.cancelled),
+        // Early calls may be waiting for an extension discovery just loaded.
+        &|| readiness.notify_observers(),
     )
     .map_err(|_| PreparationError::ExtensionDiscovery)?;
     cancellation.check()?;
@@ -1911,6 +1922,7 @@ fn load_extension_registry(
     format_queue: Arc<dyn crate::adapters::formatter::FormatQueuePort + Send + Sync>,
     agent_memory_storage: Arc<dyn AgentMemoryStoragePort>,
     cancelled: Option<&AtomicBool>,
+    on_registered: &dyn Fn(),
 ) -> Result<mpsc::Receiver<PushEvent>, String> {
     let (push_tx, push_rx) = mpsc::channel::<PushEvent>();
     let ext_dir_arg = resolve_extensions_dir_arg(opts);
@@ -2004,6 +2016,8 @@ fn load_extension_registry(
                             .is_err()
                         {
                             registration_error = Some("duplicate extension identity".to_owned());
+                        } else {
+                            on_registered();
                         }
                     }
                     Err(_) => {
@@ -2021,6 +2035,8 @@ fn load_extension_registry(
                 .is_err()
             {
                 registration_error = Some("duplicate extension identity".to_owned());
+            } else {
+                on_registered();
             }
         },
     );
@@ -2034,6 +2050,7 @@ fn load_extension_registry(
         tower_config.extensions.request_timeout(),
         tower_config,
     )?;
+    on_registered();
     let ext_tool_count = ext_registry
         .read()
         .unwrap_or_else(|poison| poison.into_inner())
@@ -2433,6 +2450,7 @@ pub fn build_engine(
         format_queue,
         agent_memory.storage(),
         None,
+        &|| {},
     )?;
     replay_initial_index_to_extensions(&state, &ext_registry)?;
     let diag_reader: Arc<dyn DiagnosticsReader> = Arc::new(NoOpDiagnosticsReader);
@@ -3251,7 +3269,9 @@ schema_json = '{}'
             Some(json!({
                 "dependency":"semantic_context",
                 "phase":"capabilities_catching_up",
-                "wait_expired":true
+                "wait_expired":true,
+                "tool":"tower_semantic_context_search",
+                "extension":"semantic_context"
             }))
         );
         assert_eq!(fixture.search_calls.load(Ordering::SeqCst), 0);

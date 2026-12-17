@@ -190,7 +190,10 @@ clients remain.
 
 On a cold start, MCP initialization can complete while workspace preparation and extension catch-up
 continue. Use `tower status` to inspect workspace, AST, and LSP readiness. Workspace-dependent
-calls wait up to the configured preparation deadline; see
+calls wait up to the configured preparation deadline. Extension tools stay out of `tools/list` until
+their extension is ready, but a call by name waits for it under the same deadline and, if the deadline
+passes, answers with a readiness error naming the tool (and its extension once loaded) rather than
+"tool not found". Only a name that no loaded extension declares is not found; see
 [configuration](https://docs.awf-project.ai/tower/user-guide/workspace-configuration/) and
 [MCP readiness errors](https://docs.awf-project.ai/tower/reference/mcp-tool-reference/#daemon-startup-and-readiness).
 

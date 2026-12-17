@@ -44,11 +44,11 @@ use serde_json::Value as JsonValue;
 
 use crate::adapters::daemon::engine::EarlyDaemonContext;
 use crate::adapters::daemon::{
-    CapabilityDependency, CapabilityReadiness, ExtensionDependencyPolicy, ReadinessController,
-    ReadinessSnapshot, ReadinessWaitError,
+    CapabilityDependency, CapabilityReadiness, DaemonLifecycle, ExtensionDependencyPolicy,
+    ReadinessController, ReadinessSnapshot, ReadinessWaitError, StartupPhase,
 };
 use crate::adapters::mcp::native_tools::{EngineState, NativeToolRegistry};
-use crate::adapters::mcp::registry::ToolRegistry;
+use crate::adapters::mcp::registry::{DispatchReadiness, ToolRegistry};
 use crate::adapters::mcp::tool_catalog::{
     ExtensionToolCandidate, owns_shortened_public_name, project_public_tools,
     public_extension_tool_name,
@@ -99,6 +99,7 @@ pub struct ExtensionMergedRegistry {
     readiness: Option<ReadinessGate>,
 }
 
+#[derive(Clone)]
 struct ReadinessGate {
     controller: Arc<ReadinessController>,
     dependency_policy: Arc<ExtensionDependencyPolicy>,
@@ -115,6 +116,73 @@ impl ReadinessAwareRegistry {
     }
 }
 
+impl ReadinessAwareRegistry {
+    /// Where an unlisted public name stands across the whole daemon startup:
+    /// workspace preparation, extension discovery, then capability catch-up.
+    fn call_readiness(context: &EarlyDaemonContext, name: &str) -> CallReadiness {
+        let readiness = context.readiness();
+        let snapshot = readiness.snapshot();
+        let Some(prepared) = context.prepared_if_available() else {
+            // No extension is loaded before the workspace is prepared: the call
+            // shares the daemon's preparation deadline and terminal states.
+            let workspace = CapabilityDependency::Workspace;
+            if snapshot.lifecycle == DaemonLifecycle::Stopping {
+                return CallReadiness::Fail(map_workspace_wait_error(
+                    ReadinessWaitError::Stopping {
+                        dependency: workspace,
+                    },
+                ));
+            }
+            return match snapshot.workspace {
+                CapabilityReadiness::Preparing { phase } => {
+                    CallReadiness::pending(workspace, phase, name, None)
+                        .until(context.preparation_deadline())
+                }
+                CapabilityReadiness::Failed { failure_class }
+                | CapabilityReadiness::Degraded { failure_class } => {
+                    CallReadiness::Fail(map_workspace_wait_error(ReadinessWaitError::Failed {
+                        dependency: workspace,
+                        failure_class,
+                    }))
+                }
+                CapabilityReadiness::Stopping => {
+                    CallReadiness::Fail(map_workspace_wait_error(ReadinessWaitError::Stopping {
+                        dependency: workspace,
+                    }))
+                }
+                CapabilityReadiness::Ready | CapabilityReadiness::Unavailable => {
+                    CallReadiness::Dispatch
+                }
+            };
+        };
+        if snapshot.lifecycle == DaemonLifecycle::Stopping {
+            return CallReadiness::Dispatch;
+        }
+        let gate = ReadinessGate {
+            controller: readiness,
+            dependency_policy: context.dependency_policy(),
+            preparation_timeout: None,
+        };
+        match ExtensionMergedRegistry::declared_call_readiness(
+            &prepared.extension_registry(),
+            &gate,
+            &snapshot,
+            name,
+        ) {
+            // Discovery may still load the extension declaring this name.
+            CallReadiness::Undeclared => match snapshot.lifecycle {
+                DaemonLifecycle::Starting { phase }
+                    if phase < StartupPhase::CapabilitiesCatchingUp =>
+                {
+                    CallReadiness::pending(CapabilityDependency::Workspace, phase, name, None)
+                }
+                _ => CallReadiness::Dispatch,
+            },
+            other => other,
+        }
+    }
+}
+
 fn remaining_preparation_budget(budget: Option<Duration>, elapsed: Duration) -> Option<Duration> {
     budget.map(|timeout| timeout.saturating_sub(elapsed))
 }
@@ -122,6 +190,28 @@ fn remaining_preparation_budget(budget: Option<Duration>, elapsed: Duration) -> 
 impl ToolRegistry for ReadinessAwareRegistry {
     fn tool_list_changes(&self) -> Vec<tokio::sync::watch::Receiver<()>> {
         vec![self.context.readiness().subscribe_changes()]
+    }
+
+    fn dispatch_readiness(&self, name: &str) -> Option<DispatchReadiness> {
+        if !may_name_extension_tool(name)
+            || NativeToolRegistry::descriptions()
+                .iter()
+                .any(|tool| tool.name == name)
+        {
+            return None;
+        }
+        let changes = self.context.readiness().subscribe_changes();
+        let context = Arc::clone(&self.context);
+        let name = name.to_owned();
+        let evaluate = move || Self::call_readiness(&context, &name);
+        if !evaluate().must_wait() {
+            return None;
+        }
+        Some(Box::pin(wait_for_call_readiness(
+            changes,
+            self.context.preparation_timeout(),
+            evaluate,
+        )))
     }
 
     fn list(&self) -> Vec<ToolDesc> {
@@ -210,6 +300,8 @@ fn map_workspace_wait_error(error: ReadinessWaitError) -> ToolError {
                 dependency,
                 phase,
                 wait_expired: true,
+                tool: None,
+                extension: None,
             })
         }
         ReadinessWaitError::Failed {
@@ -228,7 +320,170 @@ fn map_workspace_wait_error(error: ReadinessWaitError) -> ToolError {
     }
 }
 
+fn map_extension_wait_error(error: ReadinessWaitError, tool: &str, extension: &str) -> ToolError {
+    match error {
+        ReadinessWaitError::Timeout { dependency, phase } => {
+            initialization_pending_error(InitializationPending {
+                dependency,
+                phase,
+                wait_expired: true,
+                tool: Some(tool.to_owned()),
+                extension: Some(extension.to_owned()),
+            })
+        }
+        other => map_workspace_wait_error(other),
+    }
+}
+
+/// Every extension tool is published under the reserved `tower_` namespace.
+fn may_name_extension_tool(name: &str) -> bool {
+    name.starts_with("tower_") && !name.ends_with(CATCH_UP_FENCE_TOOL)
+}
+
+/// Where an unlisted public tool name stands before dispatch.
+enum CallReadiness {
+    /// Dispatch now: `call` gives the answer, including readiness failures.
+    Dispatch,
+    /// No loaded extension declares the name.
+    Undeclared,
+    /// The tool is, or may still be, declared but is not ready yet. The wait
+    /// must also end by the optional instant (the daemon's own deadline).
+    Pending(InitializationPending, Option<std::time::Instant>),
+    /// The call cannot succeed: answer with this readiness error.
+    Fail(ToolError),
+}
+
+impl CallReadiness {
+    fn pending(
+        dependency: CapabilityDependency,
+        phase: StartupPhase,
+        tool: &str,
+        extension: Option<&str>,
+    ) -> Self {
+        Self::Pending(
+            InitializationPending {
+                dependency,
+                phase,
+                wait_expired: false,
+                tool: Some(tool.to_owned()),
+                extension: extension.map(str::to_owned),
+            },
+            None,
+        )
+    }
+
+    fn until(self, deadline: Option<std::time::Instant>) -> Self {
+        match self {
+            Self::Pending(pending, _) => Self::Pending(pending, deadline),
+            other => other,
+        }
+    }
+
+    /// Whether dispatch must go through the readiness future first.
+    fn must_wait(&self) -> bool {
+        matches!(self, Self::Pending(..) | Self::Fail(_))
+    }
+}
+
+/// Wait asynchronously until `evaluate` no longer reports a pending tool, waking
+/// on readiness changes. On expiry, answer with the explicit readiness error.
+async fn wait_for_call_readiness(
+    mut changes: tokio::sync::watch::Receiver<()>,
+    budget: Option<Duration>,
+    mut evaluate: impl FnMut() -> CallReadiness + Send,
+) -> Result<(), ToolError> {
+    let call_deadline = budget.map(|budget| tokio::time::Instant::now() + budget);
+    loop {
+        changes.borrow_and_update();
+        let until = match evaluate() {
+            CallReadiness::Pending(_, until) => until.map(tokio::time::Instant::from_std),
+            CallReadiness::Fail(error) => return Err(error),
+            CallReadiness::Dispatch | CallReadiness::Undeclared => return Ok(()),
+        };
+        let deadline = match (call_deadline, until) {
+            (Some(call), Some(until)) => Some(call.min(until)),
+            (call, until) => call.or(until),
+        };
+        let changed = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, changes.changed()).await,
+            None => Ok(changes.changed().await),
+        };
+        match changed {
+            Ok(Ok(())) => {}
+            // Without a controller there is nothing left to wait for.
+            Ok(Err(_)) => return Ok(()),
+            Err(_) => {
+                return match evaluate() {
+                    CallReadiness::Pending(pending, _) => {
+                        Err(initialization_pending_error(InitializationPending {
+                            wait_expired: true,
+                            ..pending
+                        }))
+                    }
+                    CallReadiness::Fail(error) => Err(error),
+                    CallReadiness::Dispatch | CallReadiness::Undeclared => Ok(()),
+                };
+            }
+        }
+    }
+}
+
 impl ExtensionMergedRegistry {
+    /// Classify `name` against the loaded extensions' declarations.
+    fn declared_call_readiness(
+        extension_host: &RwLock<ExtensionRegistry>,
+        gate: &ReadinessGate,
+        snapshot: &ReadinessSnapshot,
+        name: &str,
+    ) -> CallReadiness {
+        let mut owners: Vec<_> = extension_host
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .declared_tools()
+            .into_iter()
+            .filter(|(ext_id, tool)| {
+                tool.name != CATCH_UP_FENCE_TOOL
+                    && public_extension_tool_name(ext_id.as_str(), &tool.name) == name
+            })
+            .collect();
+        // Same owner selection and admission dependencies as `call`.
+        owners
+            .sort_by_key(|(ext_id, tool)| !owns_shortened_public_name(ext_id.as_str(), &tool.name));
+        let selected = owners
+            .iter()
+            .position(|(ext_id, tool)| {
+                Self::extension_is_visible(gate, snapshot, ext_id, &tool.name)
+            })
+            .unwrap_or(0);
+        let Some((ext_id, tool)) = owners.get(selected) else {
+            return CallReadiness::Undeclared;
+        };
+        if snapshot.lifecycle == DaemonLifecycle::Stopping
+            || gate
+                .dependency_policy
+                .is_readiness_control(ext_id, &tool.name)
+        {
+            return CallReadiness::Dispatch;
+        }
+        let Some(dependency) = gate.dependency_policy.dependency_for(ext_id) else {
+            return CallReadiness::Dispatch;
+        };
+        // `admit_dispatch` gates on the whole family, not on this member alone.
+        let family = match dependency {
+            CapabilityDependency::Workspace => &snapshot.workspace,
+            CapabilityDependency::Ast => &snapshot.ast,
+            CapabilityDependency::Lsp => &snapshot.lsp,
+            CapabilityDependency::SemanticContext => &snapshot.semantic_context,
+        };
+        match family {
+            CapabilityReadiness::Preparing { phase } => {
+                CallReadiness::pending(dependency, *phase, name, Some(ext_id.as_str()))
+            }
+            // Ready, or a terminal state that dispatch reports.
+            _ => CallReadiness::Dispatch,
+        }
+    }
+
     /// Construct from a shared engine state and extension registry.
     ///
     /// Both are reference-counted so they can be shared with the filesystem watcher
@@ -325,6 +580,29 @@ impl ToolRegistry for ExtensionMergedRegistry {
             .map(|gate| gate.controller.subscribe_changes())
             .into_iter()
             .collect()
+    }
+
+    fn dispatch_readiness(&self, name: &str) -> Option<DispatchReadiness> {
+        let gate = self.readiness.clone()?;
+        if !may_name_extension_tool(name) || self.native.list().iter().any(|tool| tool.name == name)
+        {
+            return None;
+        }
+        let changes = gate.controller.subscribe_changes();
+        let budget = gate.preparation_timeout;
+        let extension_host = Arc::clone(&self.extension_host);
+        let name = name.to_owned();
+        let evaluate = move || {
+            let snapshot = gate.controller.snapshot();
+            match Self::declared_call_readiness(&extension_host, &gate, &snapshot, &name) {
+                CallReadiness::Undeclared => CallReadiness::Dispatch,
+                other => other,
+            }
+        };
+        if !evaluate().must_wait() {
+            return None;
+        }
+        Some(Box::pin(wait_for_call_readiness(changes, budget, evaluate)))
     }
 
     /// Return all tools: native `tower_*` tools plus namespaced extension tools.
@@ -432,6 +710,7 @@ impl ToolRegistry for ExtensionMergedRegistry {
         if let Some(selected) = selected
             && let Some((ext_id, tool_decl)) = declarations.into_iter().nth(selected)
         {
+            let public_name = name;
             let _permit = if let Some(gate) = &self.readiness {
                 let dependencies = if gate
                     .dependency_policy
@@ -447,7 +726,9 @@ impl ToolRegistry for ExtensionMergedRegistry {
                 Some(
                     gate.controller
                         .admit_dispatch(&dependencies, gate.preparation_timeout)
-                        .map_err(map_workspace_wait_error)?,
+                        .map_err(|error| {
+                            map_extension_wait_error(error, public_name, ext_id.as_str())
+                        })?,
                 )
             } else {
                 None
@@ -632,6 +913,336 @@ mod tests {
             client.cancel().await.unwrap();
             server_task.await.unwrap();
         }
+    }
+
+    /// Serve `registries` as separate MCP sessions over in-memory transports.
+    async fn serve_sessions(
+        registries: Vec<ExtensionMergedRegistry>,
+    ) -> Vec<rmcp::service::RunningService<rmcp::RoleClient, ()>> {
+        use crate::adapters::mcp::{
+            diagnostics::NoOpDiagnosticsReader, lsp_tools::SubscriptionRegistry,
+            rmcp_server::TowerMcpHandler,
+        };
+        use rmcp::ServiceExt;
+
+        let mut clients = Vec::new();
+        for registry in registries {
+            let handler = TowerMcpHandler::new(
+                registry,
+                Arc::new(NoOpDiagnosticsReader),
+                Arc::new(Mutex::new(SubscriptionRegistry::new())),
+                vec![],
+            );
+            let (server_io, client_io) = tokio::io::duplex(65_536);
+            tokio::spawn(async move {
+                if let Ok(server) = handler.serve(server_io).await {
+                    let _ = server.waiting().await;
+                }
+            });
+            clients.push(().serve(client_io).await.unwrap());
+        }
+        clients
+    }
+
+    fn call_params(name: &str) -> rmcp::model::CallToolRequestParams {
+        rmcp::model::CallToolRequestParams::new(name.to_owned())
+    }
+
+    fn semantic_registry<T: Into<Option<Duration>>>(
+        timeout: T,
+    ) -> (
+        ExtensionMergedRegistry,
+        Arc<ReadinessController>,
+        Arc<AtomicUsize>,
+    ) {
+        readiness_registry(
+            "semantic_context",
+            vec![
+                make_tool("semantic_reindex"),
+                make_tool(CATCH_UP_FENCE_TOOL),
+            ],
+            CapabilityDependency::SemanticContext,
+            &[],
+            timeout,
+        )
+    }
+
+    #[tokio::test]
+    async fn mcp_call_to_catching_up_tool_waits_until_it_is_ready() {
+        let (registry, readiness, calls) = semantic_registry(Duration::from_secs(10));
+        let client = serve_sessions(vec![registry]).await.remove(0);
+        let peer = client.peer().clone();
+        let call =
+            tokio::spawn(
+                async move { peer.call_tool(call_params("tower_semantic_reindex")).await },
+            );
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!call.is_finished(), "a catching-up tool must be awaited");
+        readiness
+            .transition_extension(
+                &crate::domain::extension_host::ExtensionId::new("semantic_context"),
+                CapabilityReadiness::Ready,
+            )
+            .unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(2), call)
+            .await
+            .expect("readiness wakes the waiting call")
+            .unwrap()
+            .unwrap();
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        client.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mcp_call_to_catching_up_tool_reports_readiness_on_expiry() {
+        let (registry, _readiness, calls) = semantic_registry(Duration::from_millis(100));
+        let client = serve_sessions(vec![registry]).await.remove(0);
+
+        let result = client
+            .call_tool(call_params("tower_semantic_reindex"))
+            .await
+            .unwrap();
+
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(
+            result.structured_content,
+            Some(json!({
+                "dependency": "semantic_context",
+                "phase": "ownership_acquired",
+                "wait_expired": true,
+                "tool": "tower_semantic_reindex",
+                "extension": "semantic_context",
+            }))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        client.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mcp_call_to_undeclared_or_failed_tool_answers_without_waiting() {
+        let (registry, readiness, calls) = semantic_registry(None);
+        let client = serve_sessions(vec![registry]).await.remove(0);
+
+        // No loaded extension declares it: not found, even with no deadline.
+        let unknown = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.call_tool(call_params("tower_semantic_missing")),
+        )
+        .await
+        .expect("an undeclared name never waits")
+        .unwrap();
+        assert_eq!(unknown.is_error, Some(true));
+        assert!(format!("{:?}", unknown.content).contains("tool not found"));
+
+        readiness
+            .transition_extension(
+                &crate::domain::extension_host::ExtensionId::new("semantic_context"),
+                CapabilityReadiness::Failed {
+                    failure_class: StartupFailureClass::ExtensionProtocol,
+                },
+            )
+            .unwrap();
+        let failed = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.call_tool(call_params("tower_semantic_reindex")),
+        )
+        .await
+        .expect("a failed extension never waits")
+        .unwrap();
+        assert_eq!(failed.is_error, Some(true));
+        assert_eq!(
+            failed.structured_content,
+            Some(json!({
+                "dependency": "semantic_context",
+                "failure_class": "extension_protocol",
+            }))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        client.cancel().await.unwrap();
+    }
+
+    /// Two extensions sharing the AST readiness family, plus an unbound `fmt`.
+    fn shared_family_registry<T: Into<Option<Duration>>>(
+        timeout: T,
+    ) -> (ExtensionMergedRegistry, Arc<ReadinessController>) {
+        let extension_host = empty_ext_registry();
+        let readiness = Arc::new(ReadinessController::new(1));
+        let mut dependencies = HashMap::new();
+        {
+            let mut host = extension_host.write().unwrap();
+            for name in ["ast_a", "ast_b"] {
+                host.register(Box::new(TestExtension::echo(
+                    name,
+                    vec![make_tool("outline")],
+                )))
+                .unwrap();
+                let id = crate::domain::extension_host::ExtensionId::new(name);
+                readiness
+                    .register_extension(id.clone(), CapabilityDependency::Ast)
+                    .unwrap();
+                dependencies.insert(id, CapabilityDependency::Ast);
+            }
+            host.register(Box::new(TestExtension::echo(
+                "fmt",
+                vec![make_tool("format")],
+            )))
+            .unwrap();
+        }
+        let registry = ExtensionMergedRegistry::with_readiness(
+            empty_engine_state(),
+            extension_host,
+            Arc::new(crate::adapters::watcher::RenameCoordinator::default()),
+            Arc::clone(&readiness),
+            Arc::new(ExtensionDependencyPolicy::new(dependencies, HashMap::new())),
+            timeout.into(),
+        );
+        (registry, readiness)
+    }
+
+    #[tokio::test]
+    async fn ready_member_of_preparing_family_waits_once_without_holding_the_session() {
+        let deadline = Duration::from_millis(400);
+        let (registry, readiness) = shared_family_registry(deadline);
+        readiness
+            .transition_extension(
+                &crate::domain::extension_host::ExtensionId::new("ast_a"),
+                CapabilityReadiness::Ready,
+            )
+            .unwrap();
+        let client = serve_sessions(vec![registry]).await.remove(0);
+        let peer = client.peer().clone();
+        let started = std::time::Instant::now();
+        let pending =
+            tokio::spawn(async move { peer.call_tool(call_params("tower_ast_a_outline")).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let other = tokio::time::timeout(
+            Duration::from_millis(200),
+            client.call_tool(call_params("tower_fmt_format")),
+        )
+        .await
+        .expect("the family wait must not hold the session")
+        .unwrap();
+        assert_ne!(other.is_error, Some(true), "{other:?}");
+        assert!(!pending.is_finished());
+
+        let result = tokio::time::timeout(Duration::from_secs(5), pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < deadline * 2,
+            "one deadline for the whole call, took {elapsed:?}"
+        );
+        assert_eq!(
+            result.structured_content,
+            Some(json!({
+                "dependency": "ast",
+                "phase": "ownership_acquired",
+                "wait_expired": true,
+                "tool": "tower_ast_a_outline",
+                "extension": "ast_a",
+            }))
+        );
+        client.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn member_failing_the_family_ends_a_waiting_call() {
+        let (registry, readiness) = shared_family_registry(None);
+        let client = serve_sessions(vec![registry]).await.remove(0);
+        let peer = client.peer().clone();
+        let pending =
+            tokio::spawn(async move { peer.call_tool(call_params("tower_ast_a_outline")).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!pending.is_finished());
+
+        readiness
+            .transition_extension(
+                &crate::domain::extension_host::ExtensionId::new("ast_b"),
+                CapabilityReadiness::Failed {
+                    failure_class: StartupFailureClass::ExtensionProtocol,
+                },
+            )
+            .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), pending)
+            .await
+            .expect("a failed family ends the wait")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            result.structured_content,
+            Some(json!({"dependency": "ast", "failure_class": "extension_protocol"}))
+        );
+        client.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn waiting_call_blocks_neither_its_session_nor_other_sessions() {
+        let (registry, readiness, _) = semantic_registry(None);
+        registry
+            .extension_host
+            .write()
+            .unwrap()
+            .register(Box::new(TestExtension::echo(
+                "fmt",
+                vec![make_tool("format")],
+            )))
+            .unwrap();
+        let gate = registry.readiness.clone().unwrap();
+        let other = ExtensionMergedRegistry::with_readiness(
+            empty_engine_state(),
+            Arc::clone(&registry.extension_host),
+            Arc::new(crate::adapters::watcher::RenameCoordinator::default()),
+            Arc::clone(&readiness),
+            gate.dependency_policy,
+            None,
+        );
+        let mut clients = serve_sessions(vec![registry, other]).await;
+        let other = clients.pop().unwrap();
+        let waiting = clients.pop().unwrap();
+        let peer = waiting.peer().clone();
+        let pending =
+            tokio::spawn(
+                async move { peer.call_tool(call_params("tower_semantic_reindex")).await },
+            );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        for client in [&waiting, &other] {
+            let ready = tokio::time::timeout(
+                Duration::from_secs(2),
+                client.call_tool(call_params("tower_fmt_format")),
+            )
+            .await
+            .expect("a ready tool is served while another call waits")
+            .unwrap();
+            assert_ne!(ready.is_error, Some(true), "{ready:?}");
+            tokio::time::timeout(Duration::from_secs(2), client.list_tools(None))
+                .await
+                .expect("tools/list is served while another call waits")
+                .unwrap();
+        }
+        assert!(!pending.is_finished());
+
+        readiness
+            .transition_extension(
+                &crate::domain::extension_host::ExtensionId::new("semantic_context"),
+                CapabilityReadiness::Ready,
+            )
+            .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), pending)
+            .await
+            .expect("readiness releases the waiting call")
+            .unwrap()
+            .unwrap();
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        waiting.cancel().await.unwrap();
+        other.cancel().await.unwrap();
     }
 
     use std::collections::{HashMap, HashSet};
@@ -1046,7 +1657,13 @@ mod tests {
             error,
             -32_004,
             "capability initialization is still in progress",
-            json!({"dependency":"ast","phase":"ownership_acquired","wait_expired":true}),
+            json!({
+                "dependency":"ast",
+                "phase":"ownership_acquired",
+                "wait_expired":true,
+                "tool":"tower_ast_outline",
+                "extension":"ast"
+            }),
         );
         assert_eq!(readiness.snapshot().generation, 1);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -1592,7 +2209,13 @@ mod tests {
             error,
             -32_004,
             "capability initialization is still in progress",
-            json!({"dependency":"ast","phase":"ownership_acquired","wait_expired":true}),
+            json!({
+                "dependency":"ast",
+                "phase":"ownership_acquired",
+                "wait_expired":true,
+                "tool":"tower_ast_outline",
+                "extension":"ast"
+            }),
         );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
@@ -1705,7 +2328,13 @@ mod tests {
                 .expect_err("preparing semantic tool is not admitted"),
             -32_004,
             "capability initialization is still in progress",
-            json!({"dependency":"semantic_context","phase":"ownership_acquired","wait_expired":true}),
+            json!({
+                "dependency":"semantic_context",
+                "phase":"ownership_acquired",
+                "wait_expired":true,
+                "tool":"tower_semantic_search",
+                "extension":"semantic_context"
+            }),
         );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
