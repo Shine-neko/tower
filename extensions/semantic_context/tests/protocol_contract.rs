@@ -522,14 +522,18 @@ fn expired_catch_up_fence_preserves_generation_and_recovers_with_fresh_snapshot(
     std::fs::write(&clock, "0").unwrap();
     let mut child = SemanticChild::spawn_with_clock(Some(&clock));
     let mut config = enabled_config(&child);
-    config["timeouts"]["reindex_ms"] = json!(10);
+    // The controlled clock is real time plus an offset, so the budget must
+    // also cover the real work of the snapshot and of the recovery rebuild on
+    // a loaded host. Only the clock offset expires the first fence.
+    let budget_ms = 60_000_u64;
+    config["timeouts"]["reindex_ms"] = json!(budget_ms);
     child.initialize(config);
     child
         .files
         .insert("src/recovered.rs".into(), "fn recovered() {}".into());
     child.deliver(json!({"type":"FileIndexed","file_id":1,"path":"src/recovered.rs"}));
 
-    std::fs::write(&clock, "11").unwrap();
+    std::fs::write(&clock, (budget_ms + 1).to_string()).unwrap();
     let expired = child.invoke(
         "_tower_catch_up_fence",
         json!({"epoch":1,"delivered_events":1}),
