@@ -80,6 +80,177 @@ type SharedFormatQueue = Arc<dyn crate::adapters::formatter::FormatQueuePort + S
 type FormatterEchoSet = Arc<Mutex<HashMap<String, ()>>>;
 const BUNDLED_DEBUG_MANIFEST: &str = include_str!("../../../../../extensions/debug/extension.toml");
 
+/// Name prefix of the directories a new agent-memory store is staged in.
+const AGENT_MEMORY_STAGING_PREFIX: &str = "agent_memory.staging-";
+/// File proving that Tower created a staging directory.
+const AGENT_MEMORY_STAGING_MARKER: &str = ".tower-agent-memory-staging";
+const AGENT_MEMORY_STAGING_CONTENTS: &[u8] = b"tower agent-memory staging v1\n";
+const AGENT_MEMORY_SCHEMA: &str = "schema";
+const AGENT_MEMORY_SCHEMA_CONTENTS: &[u8] = b"1";
+
+/// Publish a new store root only once it durably carries its schema marker.
+///
+/// Writing the marker after Sled created the store left a window where a
+/// daemon killed mid-creation produced an unmarked root that every later
+/// start rejected as incompatible. The root is instead built in a uniquely
+/// named, exclusively created staging directory, flushed, and renamed into
+/// place before Sled opens it.
+fn create_marked_store_root(root: &Path) -> std::io::Result<()> {
+    let parent = root
+        .parent()
+        .ok_or_else(|| std::io::Error::other("agent-memory root has no parent"))?;
+    std::fs::create_dir_all(parent)?;
+    clear_interrupted_store_staging(parent);
+    let staged = create_unique_staging_directory(parent)?;
+    let published = (|| {
+        write_durably(
+            &staged.join(AGENT_MEMORY_STAGING_MARKER),
+            AGENT_MEMORY_STAGING_CONTENTS,
+        )?;
+        write_durably(
+            &staged.join(AGENT_MEMORY_SCHEMA),
+            AGENT_MEMORY_SCHEMA_CONTENTS,
+        )?;
+        std::fs::File::open(&staged)?.sync_all()?;
+        std::fs::rename(&staged, root)?;
+        std::fs::File::open(parent)?.sync_all()
+    })();
+    if published.is_err() {
+        remove_owned_staging(&staged);
+        return published;
+    }
+    // The ownership marker has no meaning inside the live store. Leaving it
+    // behind after a failure here is harmless, so this is best effort.
+    if std::fs::remove_file(root.join(AGENT_MEMORY_STAGING_MARKER)).is_ok()
+        && let Ok(directory) = std::fs::File::open(root)
+    {
+        let _ = directory.sync_all();
+    }
+    Ok(())
+}
+
+fn create_unique_staging_directory(parent: &Path) -> std::io::Result<std::path::PathBuf> {
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    for _ in 0..16 {
+        let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let staged = parent.join(format!(
+            "{AGENT_MEMORY_STAGING_PREFIX}{}-{nanos}-{sequence}",
+            std::process::id()
+        ));
+        // `create_dir` fails if anything already exists at that path, so a
+        // staging directory is never one Tower did not create.
+        match std::fs::create_dir(&staged) {
+            Ok(()) => return Ok(staged),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::other(
+        "no unused agent-memory staging directory name",
+    ))
+}
+
+fn write_durably(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(contents)?;
+    file.sync_all()
+}
+
+/// Remove staging directories left by a daemon killed before its rename.
+///
+/// Only directories Tower can prove it created are touched: they carry the
+/// staging name and Tower's exact ownership marker, and hold nothing else but
+/// Tower's exact schema marker. Files are removed one by one and the
+/// directory with a non-recursive removal, so anything else survives. An
+/// empty directory left by a kill before its marker was written is kept.
+fn clear_interrupted_store_staging(parent: &Path) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(AGENT_MEMORY_STAGING_PREFIX))
+        {
+            remove_owned_staging(&entry.path());
+        }
+    }
+}
+
+fn remove_owned_staging(staged: &Path) {
+    if !is_owned_staging(staged) {
+        return;
+    }
+    for name in [AGENT_MEMORY_SCHEMA, AGENT_MEMORY_STAGING_MARKER] {
+        match std::fs::remove_file(staged.join(name)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return,
+        }
+    }
+    let _ = std::fs::remove_dir(staged);
+}
+
+fn is_owned_staging(staged: &Path) -> bool {
+    // Each file must hold exactly what Tower writes there, and the ownership
+    // marker must be present: without it, nothing proves Tower made the
+    // directory, so an empty or partial one is left in place.
+    let holds = |name: &str, expected: &[u8]| {
+        let path = staged.join(name);
+        // Ownership is not established yet, so a file of the wrong size is
+        // rejected from its metadata and the read is bounded: a huge or sparse
+        // file under this name must never be loaded into memory.
+        let expected_len = expected.len() as u64;
+        if !std::fs::symlink_metadata(&path)
+            .is_ok_and(|metadata| metadata.file_type().is_file() && metadata.len() == expected_len)
+        {
+            return false;
+        }
+        let Ok(file) = std::fs::File::open(&path) else {
+            return false;
+        };
+        let mut contents = Vec::with_capacity(expected.len() + 1);
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(file, expected_len + 1),
+            &mut contents,
+        )
+        .is_ok_and(|_| contents == expected)
+    };
+    if !std::fs::symlink_metadata(staged).is_ok_and(|metadata| metadata.file_type().is_dir()) {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(staged) else {
+        return false;
+    };
+    let mut marked = false;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let name = entry.file_name();
+        let expected = if name == AGENT_MEMORY_STAGING_MARKER {
+            marked = true;
+            AGENT_MEMORY_STAGING_CONTENTS
+        } else if name == AGENT_MEMORY_SCHEMA {
+            AGENT_MEMORY_SCHEMA_CONTENTS
+        } else {
+            return false;
+        };
+        if !name.to_str().is_some_and(|name| holds(name, expected)) {
+            return false;
+        }
+    }
+    marked
+}
+
 pub fn host_memory_configuration(
     workspace_root: &Path,
     config: &AgentMemoryConfig,
@@ -109,11 +280,11 @@ pub fn host_memory_configuration(
         if root.exists() && !compatible {
             return Err(incompatible_startup());
         }
+        if new_store {
+            create_marked_store_root(&root).map_err(|_| incompatible_startup())?;
+        }
         let storage =
             SledAgentMemoryStorage::open(&root, bounds).map_err(|_| incompatible_startup())?;
-        if new_store {
-            std::fs::write(&schema, b"1").map_err(|_| incompatible_startup())?;
-        }
         Ok(Arc::new(storage))
     };
 

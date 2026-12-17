@@ -435,6 +435,257 @@ fn agent_memory_runtime_storage_failure_preserves_selected_mode_and_store() {
     );
 }
 
+/// The staging contract a new durable store is built under: a directory
+/// named `agent_memory.staging-<unique>` beside the store root, holding the
+/// ownership marker and the schema marker until it is renamed into place.
+const STAGING_OWNERSHIP_MARKER: &str = ".tower-agent-memory-staging";
+const STAGING_OWNERSHIP_CONTENTS: &[u8] = b"tower agent-memory staging v1\n";
+
+fn assert_durable_store_started(workspace: &Path) {
+    let config = load(workspace)
+        .expect("default memory configuration")
+        .agent_memory;
+    let (_, initialized) =
+        host_memory_configuration(workspace, &config).expect("the durable store starts");
+    assert_eq!(
+        initialized.persistence_mode,
+        AgentMemoryPersistenceMode::Durable
+    );
+    assert!(!initialized.durable_data_unavailable);
+    assert_eq!(
+        fs::read(workspace.join(".tower/agent_memory/schema")).expect("read schema marker"),
+        b"1"
+    );
+}
+
+fn staging_entries(workspace: &Path) -> Vec<String> {
+    let mut entries: Vec<String> = fs::read_dir(workspace.join(".tower"))
+        .expect("list tower directory")
+        .map(|entry| {
+            entry
+                .expect("tower entry")
+                .file_name()
+                .into_string()
+                .unwrap()
+        })
+        .filter(|name| name.starts_with("agent_memory."))
+        .collect();
+    entries.sort();
+    entries
+}
+
+#[test]
+fn agent_memory_store_interrupted_after_its_schema_marker_starts_durable() {
+    // A daemon killed after the marked root was renamed into place, but
+    // before Sled created the store, leaves a marked root without data.
+    let workspace = tempdir().expect("create interrupted-store workspace");
+    let root = workspace.path().join(".tower/agent_memory");
+    fs::create_dir_all(&root).expect("create interrupted store root");
+    fs::write(root.join("schema"), b"1").expect("write schema marker");
+
+    assert_durable_store_started(workspace.path());
+    assert!(staging_entries(workspace.path()).is_empty());
+}
+
+#[test]
+fn agent_memory_store_interrupted_while_staging_starts_durable_and_clears_its_staging() {
+    // A daemon killed before the rename leaves no store root, only staging
+    // directories that Tower created and marked as its own.
+    let workspace = tempdir().expect("create interrupted-staging workspace");
+    let tower = workspace.path().join(".tower");
+    for (name, with_schema) in [
+        ("agent_memory.staging-4242-1", true),
+        ("agent_memory.staging-4242-2", false),
+    ] {
+        let staged = tower.join(name);
+        fs::create_dir_all(&staged).expect("create interrupted staging directory");
+        fs::write(
+            staged.join(STAGING_OWNERSHIP_MARKER),
+            STAGING_OWNERSHIP_CONTENTS,
+        )
+        .expect("write staging ownership marker");
+        if with_schema {
+            fs::write(staged.join("schema"), b"1").expect("write staged schema marker");
+        }
+    }
+
+    // A kill between creating the directory and writing its marker leaves
+    // an empty directory with no proof of ownership. It is harmless and kept.
+    fs::create_dir_all(tower.join("agent_memory.staging-4242-3"))
+        .expect("create unmarked staging directory");
+
+    assert_durable_store_started(workspace.path());
+    assert_eq!(
+        staging_entries(workspace.path()),
+        ["agent_memory.staging-4242-3"],
+        "only Tower's marked interrupted staging must be cleared"
+    );
+}
+
+/// A directory at a staging-like path: its name, the ownership marker it
+/// holds (if any), and one other file it holds (if any).
+type ForeignStaging = (
+    &'static str,
+    Option<&'static [u8]>,
+    Option<(&'static str, &'static [u8])>,
+);
+
+#[test]
+fn agent_memory_store_creation_never_touches_directories_it_did_not_stage() {
+    // Anything at a staging-like path that Tower cannot prove it created,
+    // such as a backup or a manual migration, must survive startup intact.
+    let workspace = tempdir().expect("create foreign-directory workspace");
+    let tower = workspace.path().join(".tower");
+    let data: Option<(&str, &[u8])> = Some(("db", b"precious user data"));
+    let foreign: [ForeignStaging; 6] = [
+        // A manual backup at the name an earlier fix used for staging.
+        ("agent_memory.new", None, data),
+        // The staging name pattern without Tower's ownership marker.
+        ("agent_memory.staging-1-1", None, data),
+        // Tower's marker beside content Tower never stages.
+        (
+            "agent_memory.staging-1-2",
+            Some(STAGING_OWNERSHIP_CONTENTS),
+            data,
+        ),
+        // A marker whose contents Tower did not write.
+        ("agent_memory.staging-1-3", Some(b"someone else\n"), data),
+        // An empty directory that only shares the staging name prefix.
+        ("agent_memory.staging-backup", None, None),
+        // Tower's marker beside a schema marker Tower never writes.
+        (
+            "agent_memory.staging-1-4",
+            Some(STAGING_OWNERSHIP_CONTENTS),
+            Some(("schema", b"2")),
+        ),
+    ];
+    for (name, marker, file) in foreign {
+        let directory = tower.join(name);
+        fs::create_dir_all(&directory).expect("create foreign directory");
+        if let Some((file_name, contents)) = file {
+            fs::write(directory.join(file_name), contents).expect("write foreign data");
+        }
+        if let Some(contents) = marker {
+            fs::write(directory.join(STAGING_OWNERSHIP_MARKER), contents)
+                .expect("write foreign marker");
+        }
+    }
+
+    assert_durable_store_started(workspace.path());
+    for (name, marker, file) in foreign {
+        let directory = tower.join(name);
+        assert!(directory.is_dir(), "{name} must be left in place");
+        if let Some((file_name, contents)) = file {
+            assert_eq!(
+                fs::read(directory.join(file_name)).unwrap_or_default(),
+                contents,
+                "{name}/{file_name} must be left untouched"
+            );
+        }
+        if let Some(contents) = marker {
+            assert_eq!(
+                fs::read(directory.join(STAGING_OWNERSHIP_MARKER)).unwrap_or_default(),
+                contents,
+                "{name} marker must be left untouched"
+            );
+        }
+    }
+}
+
+/// Peak resident memory of this process, in KiB.
+#[cfg(target_os = "linux")]
+fn peak_resident_kib() -> u64 {
+    fs::read_to_string("/proc/self/status")
+        .expect("read process status")
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|value| value.trim().trim_end_matches("kB").trim().parse().ok())
+        .expect("process status reports peak resident memory")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_memory_staging_check_never_reads_oversized_files() {
+    // Ownership is not established yet when a staging-like directory is
+    // inspected, so a huge or sparse file under the marker or schema name must
+    // be rejected without being read. The startup runs in a child process so
+    // its peak memory is not shared with other tests.
+    const OVERSIZED: u64 = 1 << 30;
+    const CHILD_WORKSPACE: &str = "TOWER_TEST_OVERSIZED_STAGING_WORKSPACE";
+    if let Some(workspace) = std::env::var_os(CHILD_WORKSPACE) {
+        let before = peak_resident_kib();
+        assert_durable_store_started(Path::new(&workspace));
+        println!("PEAK_GROWTH_KIB={}", peak_resident_kib() - before);
+        return;
+    }
+
+    let workspace = tempdir().expect("create oversized-staging workspace");
+    let tower = workspace.path().join(".tower");
+    let oversized_marker = tower.join("agent_memory.staging-9-1");
+    let oversized_schema = tower.join("agent_memory.staging-9-2");
+    for directory in [&oversized_marker, &oversized_schema] {
+        fs::create_dir_all(directory).expect("create oversized staging directory");
+    }
+    fs::File::create(oversized_marker.join(STAGING_OWNERSHIP_MARKER))
+        .and_then(|file| file.set_len(OVERSIZED))
+        .expect("create sparse oversized marker");
+    fs::write(
+        oversized_schema.join(STAGING_OWNERSHIP_MARKER),
+        STAGING_OWNERSHIP_CONTENTS,
+    )
+    .expect("write ownership marker");
+    fs::File::create(oversized_schema.join("schema"))
+        .and_then(|file| file.set_len(OVERSIZED))
+        .expect("create sparse oversized schema");
+
+    let test_name = format!(
+        "{}::agent_memory_staging_check_never_reads_oversized_files",
+        module_path!().split_once("::").expect("test module path").1
+    );
+    let child = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args([
+            test_name.as_str(),
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD_WORKSPACE, workspace.path())
+        .output()
+        .expect("run startup in a child process");
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success(),
+        "child startup failed: {stdout}{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let growth_kib: u64 = stdout
+        .lines()
+        // libtest prints the test name on the same line.
+        .find_map(|line| line.split_once("PEAK_GROWTH_KIB=").map(|(_, value)| value))
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or_else(|| panic!("child reported no memory growth: {stdout}"));
+    assert!(
+        growth_kib < 64 * 1024,
+        "startup read oversized staging files: peak memory grew by {growth_kib} KiB"
+    );
+
+    for (directory, name) in [
+        (&oversized_marker, STAGING_OWNERSHIP_MARKER),
+        (&oversized_schema, "schema"),
+    ] {
+        assert_eq!(
+            fs::metadata(directory.join(name))
+                .expect("oversized file is left in place")
+                .len(),
+            OVERSIZED
+        );
+    }
+    assert_eq!(
+        fs::read(oversized_schema.join(STAGING_OWNERSHIP_MARKER)).expect("marker is kept"),
+        STAGING_OWNERSHIP_CONTENTS
+    );
+}
+
 #[test]
 fn agent_memory_startup_policy_preserves_unavailable_corrupt_and_future_stores() {
     let workspace = tempdir().expect("create durable workspace");
