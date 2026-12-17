@@ -65,7 +65,8 @@ watcher, and extensions. The daemon listens on `<workspace>/.tower/daemon.sock` 
 serves one MCP session per client over shared state, so several agents can drive the
 same workspace concurrently (writes stay safe via the existing `expected_version`
 CAS). The daemon self-terminates after `[daemon] idle_timeout_secs` (default 30s)
-with no connected clients. **Migration:** point MCP client configs at `tower mcp`
+with no connected clients; the countdown starts only once workspace preparation and extension
+catch-up have settled (ready or failed), held for at most one hour. **Migration:** point MCP client configs at `tower mcp`
 (was `tower`).
 
 The `core_engine` binary exposes these tools to MCP clients. All `path` arguments are
@@ -190,7 +191,8 @@ result rather than a transport error.
 - **Local config**: `<workspace>/.tower/config.toml` (TOML) holds per-project settings.
   `[extensions] disabled = ["<name>"]` skips loading the named extension by manifest name.
   `[lsp.<lang>]` configures a language-server binding for the `lsp_extension` sidecar.
-  `[daemon] idle_timeout_secs` — seconds with no connected clients before the daemon exits (default 30).
+  `[daemon] idle_timeout_secs`: seconds with no connected clients before the daemon exits (default 30),
+  counted from the moment preparation and extension catch-up settle (hold capped at one hour).
   Absent file → defaults; malformed file → startup fails (exit 1). Parser: `adapters/config`.
 
 ## KNOWN PROTOCOL HAZARDS (sidecar extension multiplexing)
