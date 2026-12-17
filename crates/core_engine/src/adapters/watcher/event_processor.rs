@@ -65,6 +65,10 @@ use crate::ports::{
     PathExclusionPort, StoragePort,
 };
 
+/// Disk reads a create of a tracked path retries when newer commits keep
+/// landing between its read and the workspace lock.
+const MAX_CREATE_ATTEMPTS: usize = 3;
+
 // ── WatchEvent ────────────────────────────────────────────────────────────────
 
 /// An event that the watcher adapter emits after debouncing OS filesystem
@@ -563,19 +567,24 @@ impl EventProcessor {
         if !abs_path.is_file() {
             return self.handle_delete(abs_path);
         }
-        let metadata =
-            read_identity_metadata(&abs_path).unwrap_or_else(|| read_metadata(&abs_path));
         let tokens = tokenize(rel_path.as_str());
+        let mut attempt = 0;
+        let (file_id, virtual_file) = loop {
+            attempt += 1;
+            // Without a publication gate, a native write or reindex can commit
+            // newer content between the disk read below and the lock. The
+            // record seen before the read tells whether that happened.
+            let before = self.tracked_record(&rel_path);
+            let metadata =
+                read_identity_metadata(&abs_path).unwrap_or_else(|| read_metadata(&abs_path));
 
-        #[cfg(test)]
-        if let Some(hook) = self.before_commit.take() {
-            hook();
-        }
+            #[cfg(test)]
+            if let Some(hook) = self.before_commit.take() {
+                hook();
+            }
 
-        // ── Write lock: minimal critical section ──────────────────────────────
-        // Acquire workspace lock first, then index lock (anti-deadlock order).
-        // If the path is already tracked (e.g. duplicate event), skip silently.
-        let (file_id, virtual_file) = {
+            // ── Write lock: minimal critical section ──────────────────────────
+            // Acquire workspace lock first, then index lock (anti-deadlock order).
             let mut ws = self
                 .workspace
                 .write()
@@ -589,8 +598,38 @@ impl EventProcessor {
                 return self.handle_delete(abs_path);
             }
 
-            // Idempotency: if already tracked, do not re-insert.
-            if ws.get_by_path(&rel_path).is_some() {
+            // Idempotency: if already tracked, do not re-insert. The debouncer
+            // splits a native rename into Delete(from) + Create(to), so an
+            // atomic save (temp file renamed over a tracked file) arrives here:
+            // new content is a modification of the tracked file. Without a
+            // recorded hash the content cannot be proven unchanged (mtime has
+            // whole-second precision), so it is reindexed. The engine's own
+            // rename echoes need nothing more: a hashed record compares equal.
+            if let Some(file_id) = ws.get_by_path(&rel_path) {
+                let current = ws.get(file_id).ok().cloned();
+                let unchanged = current.as_ref().is_some_and(|file| {
+                    file.content_hash.is_some() && file.content_hash == metadata.content_hash
+                });
+                drop(ws);
+                if unchanged {
+                    return Ok(());
+                }
+                // A record committed after our read may hold newer content
+                // than our snapshot: read again rather than overwrite it.
+                if current == before
+                    && self.update_tracked(
+                        abs_path.clone(),
+                        rel_path.clone(),
+                        metadata,
+                        current.as_ref(),
+                    )?
+                {
+                    return Ok(());
+                }
+                if attempt < MAX_CREATE_ATTEMPTS {
+                    continue;
+                }
+                // Each retry met a newer commit; the latest one is authoritative.
                 return Ok(());
             }
 
@@ -620,7 +659,7 @@ impl EventProcessor {
                 idx.insert(file_id, &tokens);
             }
 
-            (file_id, virtual_file)
+            break (file_id, virtual_file);
         }; // workspace write lock released here
 
         // Storage I/O outside the lock (ST1).
@@ -685,6 +724,32 @@ impl EventProcessor {
         }
         let metadata =
             read_identity_metadata(&abs_path).unwrap_or_else(|| read_metadata(&abs_path));
+        self.update_tracked(abs_path, rel_path, metadata, None)
+            .map(|_| ())
+    }
+
+    /// The workspace record tracked at `rel_path`, if any.
+    fn tracked_record(&self, rel_path: &RelativePath) -> Option<crate::domain::VirtualFile> {
+        let workspace = self.workspace.read().unwrap_or_else(|p| p.into_inner());
+        workspace
+            .get_by_path(rel_path)
+            .and_then(|id| workspace.get(id).ok())
+            .cloned()
+    }
+
+    /// Update a tracked file in place from `metadata` already read from disk,
+    /// preserving its `FileId`; shared by Modify and by a Create of a tracked
+    /// path, so neither reads and hashes the file twice. An untracked path is
+    /// handled as a late Create. With `expected`, the update only applies
+    /// while the record is still that one, and `Ok(false)` reports a newer
+    /// commit that the caller must read again.
+    fn update_tracked(
+        &mut self,
+        abs_path: PathBuf,
+        rel_path: RelativePath,
+        metadata: FileMetadata,
+        expected: Option<&crate::domain::VirtualFile>,
+    ) -> Result<bool, crate::ports::PortError> {
         let new_tokens = tokenize(rel_path.as_str());
 
         let content_unchanged = {
@@ -706,8 +771,11 @@ impl EventProcessor {
             let Some(file_id) = ws.get_by_path(&rel_path) else {
                 // Not tracked — treat as a late Create.
                 drop(ws);
-                return self.handle_create(abs_path);
+                return self.handle_create(abs_path).map(|()| true);
             };
+            if expected.is_some_and(|expected| ws.get(file_id).ok() != Some(expected)) {
+                return Ok(false);
+            }
 
             // Update metadata in-place; FileId and path are preserved.
             ws.update(file_id, metadata)
@@ -749,7 +817,7 @@ impl EventProcessor {
             self.extension_host.on_file_changed(file_id, &rel_path);
         }
 
-        Ok(())
+        Ok(true)
     }
 
     /// EV3: Delete → remove from workspace + index + persist, free FileId.
@@ -2998,6 +3066,395 @@ mod tests {
             self.0
                 .invoke(tool_name, params, &crate::domain::NeverCancelled)
         }
+    }
+
+    /// The debouncer splits a native rename into Delete(from) + Create(to), so
+    /// an atomic save (temp file renamed over a tracked file) reaches the
+    /// processor as a create of a path it already tracks. The new content must
+    /// be indexed in place, under the same `FileId`, and broadcast once.
+    #[test]
+    fn create_of_a_tracked_path_with_new_content_reindexes_it_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let file_path = root.join("service.rs");
+        std::fs::write(&file_path, b"fn before() {}").unwrap();
+        let recording = Arc::new(RecordingExtensionHost::default());
+        let (mut processor, workspace, _) = make_processor_with_extension_host(
+            root.clone(),
+            Box::new(ArcExtHost(Arc::clone(&recording))),
+        );
+        processor
+            .process_event(WatchEvent::Create(file_path.clone()))
+            .unwrap();
+        let path = RelativePath::new("service.rs");
+        let id_before = workspace.read().unwrap().get_by_path(&path).unwrap();
+        recording.changed.lock().unwrap().clear();
+
+        let temp = root.join(".service.rs.swp");
+        std::fs::write(&temp, b"fn after_the_save() {}").unwrap();
+        std::fs::rename(&temp, &file_path).unwrap();
+        processor.process_event(WatchEvent::Delete(temp)).unwrap();
+        processor
+            .process_event(WatchEvent::Create(file_path))
+            .unwrap();
+
+        let ws = workspace.read().unwrap();
+        let id_after = ws.get_by_path(&path).unwrap();
+        assert_eq!(id_before, id_after, "an atomic save keeps the FileId");
+        assert_eq!(
+            ws.get(id_after).unwrap().content_hash,
+            Some(scan::content_hash_of(b"fn after_the_save() {}"))
+        );
+        assert_eq!(
+            recording.changed.lock().unwrap().as_slice(),
+            &[(id_after, path)]
+        );
+    }
+
+    /// A record without a content hash (e.g. left by a global replace) cannot
+    /// prove its content unchanged: size and mtime (whole seconds) miss an
+    /// equal-length save within the same second. An atomic save over it must
+    /// still be reindexed and broadcast.
+    #[test]
+    fn create_of_a_hashless_tracked_path_with_same_size_and_second_is_reindexed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let file_path = root.join("service.rs");
+        std::fs::write(&file_path, b"fn before() {}").unwrap();
+        let recording = Arc::new(RecordingExtensionHost::default());
+        let (mut processor, workspace, _) = make_processor_with_extension_host(
+            root.clone(),
+            Box::new(ArcExtHost(Arc::clone(&recording))),
+        );
+        processor
+            .process_event(WatchEvent::Create(file_path.clone()))
+            .unwrap();
+        let path = RelativePath::new("service.rs");
+        let id = workspace.read().unwrap().get_by_path(&path).unwrap();
+        recording.changed.lock().unwrap().clear();
+
+        let temp = root.join(".service.rs.swp");
+        std::fs::write(&temp, b"fn after() {}\n").unwrap();
+        std::fs::rename(&temp, &file_path).unwrap();
+        // The record matches the new file on size and whole-second mtime, and
+        // carries no hash.
+        let on_disk = read_metadata(&file_path);
+        workspace
+            .write()
+            .unwrap()
+            .update(
+                id,
+                FileMetadata {
+                    size: on_disk.size,
+                    modified: on_disk.modified,
+                    content_hash: None,
+                },
+            )
+            .unwrap();
+        processor
+            .process_event(WatchEvent::Create(file_path))
+            .unwrap();
+
+        let ws = workspace.read().unwrap();
+        assert_eq!(ws.get_by_path(&path), Some(id));
+        assert_eq!(
+            ws.get(id).unwrap().content_hash,
+            Some(scan::content_hash_of(b"fn after() {}\n"))
+        );
+        assert_eq!(recording.changed.lock().unwrap().as_slice(), &[(id, path)]);
+    }
+
+    /// Commit an engine-owned rename of `old.rs` to `new.rs` the way native
+    /// tools do: register, rename on disk, remap, commit, release. The
+    /// committed record carries `content_hash` (or none).
+    fn engine_rename(
+        root: &Path,
+        coordinator: &RenameCoordinator,
+        workspace: &RwLock<ProjectWorkspace>,
+        hashed: bool,
+    ) -> crate::domain::FileId {
+        let source = root.join("old.rs");
+        let destination = root.join("new.rs");
+        let id = workspace
+            .write()
+            .unwrap()
+            .insert(RelativePath::new("old.rs"), read_metadata(&source))
+            .unwrap();
+        let mut guard = coordinator
+            .register_engine_owned(&[file_move("old.rs", "new.rs")])
+            .unwrap();
+        std::fs::rename(&source, &destination).unwrap();
+        let committed = {
+            let mut ws = workspace.write().unwrap();
+            ws.remap_paths(&[file_move("old.rs", "new.rs")]).unwrap();
+            let metadata = if hashed {
+                read_identity_metadata(&destination).unwrap()
+            } else {
+                read_metadata(&destination)
+            };
+            ws.update(id, metadata).unwrap();
+            ws.get(id).unwrap().clone()
+        };
+        guard.commit(&[committed]);
+        drop(guard);
+        id
+    }
+
+    fn echo_processor(
+        root: &Path,
+    ) -> (
+        EventProcessor,
+        Arc<RwLock<ProjectWorkspace>>,
+        Arc<RecordingExtensionHost>,
+        Arc<RenameCoordinator>,
+    ) {
+        let recording = Arc::new(RecordingExtensionHost::default());
+        let coordinator = Arc::new(RenameCoordinator::default());
+        coordinator.set_watcher_active(true);
+        let (processor, workspace, _) = configured_processor(
+            root.to_path_buf(),
+            Box::new(ArcExtHost(Arc::clone(&recording))),
+            InMemoryPathExclusion::new(PathExclusionFixture::default()),
+            Arc::clone(&coordinator),
+        );
+        (processor, workspace, recording, coordinator)
+    }
+
+    /// The engine's own rename reaches the worker as creates of its
+    /// destination (the debouncer splits it, and inotify reports it twice).
+    /// The record carries the content hash, so those echoes compare equal and
+    /// stay silent.
+    #[test]
+    fn creates_echoing_a_hashed_engine_owned_rename_are_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("old.rs"), b"fn renamed() {}").unwrap();
+        let (mut processor, workspace, recording, coordinator) = echo_processor(root);
+        let id = engine_rename(root, &coordinator, &workspace, true);
+
+        for _ in 0..2 {
+            processor
+                .process_event(WatchEvent::Delete(root.join("old.rs")))
+                .unwrap();
+            processor
+                .process_event(WatchEvent::Create(root.join("new.rs")))
+                .unwrap();
+        }
+        assert!(recording.changed.lock().unwrap().is_empty());
+        assert_eq!(
+            workspace
+                .read()
+                .unwrap()
+                .get_by_path(&RelativePath::new("new.rs")),
+            Some(id)
+        );
+    }
+
+    /// A hashless record cannot prove an echo unchanged, so the echo of a
+    /// hashless engine rename reindexes the destination in place: one extra
+    /// notification, same `FileId`, hash filled in.
+    #[test]
+    fn creates_echoing_a_hashless_engine_owned_rename_fill_in_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("old.rs"), b"fn renamed() {}").unwrap();
+        let (mut processor, workspace, recording, coordinator) = echo_processor(root);
+        let id = engine_rename(root, &coordinator, &workspace, false);
+
+        for _ in 0..2 {
+            processor
+                .process_event(WatchEvent::Delete(root.join("old.rs")))
+                .unwrap();
+            processor
+                .process_event(WatchEvent::Create(root.join("new.rs")))
+                .unwrap();
+        }
+        let path = RelativePath::new("new.rs");
+        let ws = workspace.read().unwrap();
+        assert_eq!(ws.get_by_path(&path), Some(id));
+        assert_eq!(
+            ws.get(id).unwrap().content_hash,
+            Some(scan::content_hash_of(b"fn renamed() {}"))
+        );
+        assert_eq!(recording.changed.lock().unwrap().as_slice(), &[(id, path)]);
+    }
+
+    /// Size and whole-second mtime cannot prove an echo: after a hashless
+    /// engine rename, an equal-length atomic save within the same second must
+    /// still be reindexed.
+    #[test]
+    fn save_after_a_hashless_engine_rename_in_the_same_second_is_reindexed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let destination = root.join("new.rs");
+        std::fs::write(root.join("old.rs"), b"fn before() {}").unwrap();
+        let (mut processor, workspace, recording, coordinator) = echo_processor(root);
+        let id = workspace
+            .write()
+            .unwrap()
+            .insert(RelativePath::new("old.rs"), FileMetadata::default())
+            .unwrap();
+        let mut guard = coordinator
+            .register_engine_owned(&[file_move("old.rs", "new.rs")])
+            .unwrap();
+        std::fs::rename(root.join("old.rs"), &destination).unwrap();
+        // The save lands before the echo; the committed record matches the
+        // saved file on size and whole-second mtime, and has no hash.
+        std::fs::write(root.join(".new.rs.swp"), b"fn after() {}\n").unwrap();
+        std::fs::rename(root.join(".new.rs.swp"), &destination).unwrap();
+        let committed = {
+            let mut ws = workspace.write().unwrap();
+            ws.remap_paths(&[file_move("old.rs", "new.rs")]).unwrap();
+            ws.update(id, read_metadata(&destination)).unwrap();
+            ws.get(id).unwrap().clone()
+        };
+        guard.commit(&[committed]);
+        drop(guard);
+
+        processor
+            .process_event(WatchEvent::Create(destination))
+            .unwrap();
+
+        let path = RelativePath::new("new.rs");
+        let ws = workspace.read().unwrap();
+        assert_eq!(
+            ws.get(id).unwrap().content_hash,
+            Some(scan::content_hash_of(b"fn after() {}\n"))
+        );
+        assert_eq!(recording.changed.lock().unwrap().as_slice(), &[(id, path)]);
+    }
+
+    /// A retained echo only describes the engine's rename while the workspace
+    /// still tracks that file there: after the destination left the workspace
+    /// and came back, its create must track and persist it again.
+    #[test]
+    fn destination_moved_out_and_back_after_an_engine_rename_is_tracked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        let outside = dir.path().join("outside.rs");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("old.rs"), b"fn renamed() {}").unwrap();
+        let (mut processor, workspace, _, coordinator) = echo_processor(&root);
+        engine_rename(&root, &coordinator, &workspace, true);
+        let destination = root.join("new.rs");
+
+        std::fs::rename(&destination, &outside).unwrap();
+        processor
+            .process_event(WatchEvent::Delete(destination.clone()))
+            .unwrap();
+        let path = RelativePath::new("new.rs");
+        assert!(workspace.read().unwrap().get_by_path(&path).is_none());
+        std::fs::rename(&outside, &destination).unwrap();
+        processor
+            .process_event(WatchEvent::Create(destination))
+            .unwrap();
+
+        let id = workspace
+            .read()
+            .unwrap()
+            .get_by_path(&path)
+            .expect("the returning destination is tracked again");
+        assert_eq!(processor.storage.get(id).unwrap().path, path);
+    }
+
+    /// Echo verification must not read a FIFO at the destination: opening it
+    /// would block the watcher until a writer appears.
+    #[cfg(unix)]
+    #[test]
+    fn fifo_at_an_engine_rename_destination_does_not_block_the_watcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::write(root.join("old.rs"), b"fn renamed() {}").unwrap();
+        let (mut processor, workspace, _, coordinator) = echo_processor(&root);
+        engine_rename(&root, &coordinator, &workspace, true);
+        let destination = root.join("new.rs");
+        std::fs::remove_file(&destination).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(&destination)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = processor.process_event(WatchEvent::Create(destination));
+            let _ = done.send(result.is_ok());
+        });
+        assert_eq!(
+            finished.recv_timeout(Duration::from_secs(5)),
+            Ok(true),
+            "the watcher must not block on a FIFO"
+        );
+    }
+
+    /// Without a publication gate, a native write can commit newer content
+    /// after the create read the file but before it takes the workspace lock.
+    /// The older disk snapshot must not overwrite that newer record.
+    #[test]
+    fn create_does_not_overwrite_a_record_committed_after_its_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let file_path = root.join("service.rs");
+        std::fs::write(&file_path, b"fn original() {}").unwrap();
+        let recording = Arc::new(RecordingExtensionHost::default());
+        let (mut processor, workspace, _) = make_processor_with_extension_host(
+            root.clone(),
+            Box::new(ArcExtHost(Arc::clone(&recording))),
+        );
+        processor
+            .process_event(WatchEvent::Create(file_path.clone()))
+            .unwrap();
+        let path = RelativePath::new("service.rs");
+        let id = workspace.read().unwrap().get_by_path(&path).unwrap();
+        recording.changed.lock().unwrap().clear();
+
+        // An atomic save the watcher reads...
+        std::fs::write(root.join(".service.rs.swp"), b"fn saved() {}").unwrap();
+        std::fs::rename(root.join(".service.rs.swp"), &file_path).unwrap();
+        // ...then a native write commits newer content before the lock.
+        let native_workspace = Arc::clone(&workspace);
+        let native_path = file_path.clone();
+        processor.before_commit = Some(Box::new(move || {
+            let mut ws = native_workspace.write().unwrap();
+            std::fs::write(&native_path, b"fn natively_written() {}").unwrap();
+            ws.update(id, read_identity_metadata(&native_path).unwrap())
+                .unwrap();
+        }));
+        processor
+            .process_event(WatchEvent::Create(file_path))
+            .unwrap();
+
+        let newer = Some(scan::content_hash_of(b"fn natively_written() {}"));
+        assert_eq!(
+            workspace.read().unwrap().get(id).unwrap().content_hash,
+            newer
+        );
+        assert_ne!(
+            processor.storage.get(id).unwrap().content_hash,
+            Some(scan::content_hash_of(b"fn saved() {}")),
+            "the obsolete snapshot must not be persisted"
+        );
+    }
+
+    /// A duplicate create of a tracked path whose content did not change is
+    /// still a no-op: no metadata rewrite, no broadcast.
+    #[test]
+    fn create_of_a_tracked_path_with_unchanged_content_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let file_path = root.join("service.rs");
+        std::fs::write(&file_path, b"fn unchanged() {}").unwrap();
+        let recording = Arc::new(RecordingExtensionHost::default());
+        let (mut processor, _, _) =
+            make_processor_with_extension_host(root, Box::new(ArcExtHost(Arc::clone(&recording))));
+        processor
+            .process_event(WatchEvent::Create(file_path.clone()))
+            .unwrap();
+        processor
+            .process_event(WatchEvent::Create(file_path))
+            .unwrap();
+
+        assert_eq!(recording.changed.lock().unwrap().len(), 1);
     }
 
     /// OP1: on_file_changed is broadcast after Create and Modify.
