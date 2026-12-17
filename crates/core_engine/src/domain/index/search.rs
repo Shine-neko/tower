@@ -444,6 +444,7 @@ mod tests {
     use crate::domain::virtual_file::FileMetadata;
     use crate::domain::workspace::ProjectWorkspace;
     use crate::ports::inbound::{DirectoryEntry, DirectoryEntryKind};
+    use std::time::{Duration, Instant};
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
@@ -1160,35 +1161,84 @@ mod tests {
         );
     }
 
-    /// AC4 — 10k-file workspace; find_file completes correctly (sub-ms, informational).
-    #[test]
-    fn ac4_ten_thousand_files_resolve_correctly() {
+    /// Build a workspace of `count` files named `src/module_{i}/file_{i}.rs`.
+    ///
+    /// Every path shares the `file` token, so a `file_42` query hits all of
+    /// them and `find_file` has to resolve and rank `count` candidates.
+    fn numbered_workspace(count: u32) -> (ProjectWorkspace, InvertedIndex) {
         let mut ws = ProjectWorkspace::new();
         let mut idx = InvertedIndex::new();
-
-        for i in 0..10_000u32 {
-            let p = format!("src/module_{i}/file_{i}.rs");
-            let rel = RelativePath::new(p.clone());
-            let id = ws.insert(rel, FileMetadata::default()).unwrap();
-            idx.insert(id, &tokenize(&p));
+        for i in 0..count {
+            add_file(&mut ws, &mut idx, &format!("src/module_{i}/file_{i}.rs"));
         }
+        (ws, idx)
+    }
 
-        let start = std::time::Instant::now();
+    /// Fastest of several `find_file` runs, so a preemption on a loaded
+    /// machine inflates at most some samples, not the measurement.
+    fn fastest_find_file(idx: &InvertedIndex, ws: &ProjectWorkspace, query: &str) -> Duration {
+        (0..7)
+            .map(|_| {
+                let start = Instant::now();
+                let results = FileSearch::new(idx, ws).find_file(query).unwrap();
+                let elapsed = start.elapsed();
+                assert!(!results.is_empty(), "{query} must match");
+                elapsed
+            })
+            .min()
+            .expect("at least one sample")
+    }
+
+    /// AC4: a 10k-file workspace resolves the requested file.
+    #[test]
+    fn ac4_ten_thousand_files_resolve_correctly() {
+        let (ws, idx) = numbered_workspace(10_000);
+
         let results = FileSearch::new(&idx, &ws).find_file("file_42").unwrap();
-        let elapsed = start.elapsed();
 
-        // Correctness: the specific file must appear.
         let paths: Vec<&str> = results.iter().map(|r| r.as_str()).collect();
-        assert!(
-            paths.contains(&"src/module_42/file_42.rs"),
-            "must find file_42; got {paths:?}"
+        assert_eq!(paths.len(), 10_000, "every file shares the `file` token");
+        assert_eq!(
+            paths.first(),
+            Some(&"src/module_42/file_42.rs"),
+            "the prefix match must rank first; got {:?}",
+            &paths[..paths.len().min(5)]
         );
+    }
 
-        // Informational: sub-millisecond on any reasonable CI machine.
+    /// AC4 complexity guard, independent of machine speed: ten times the
+    /// candidates must cost roughly ten times as much. Linear resolution plus
+    /// an n log n sort lands near 13x; a quadratic regression lands near 100x.
+    #[test]
+    fn ac4_find_file_cost_grows_linearly_with_candidate_count() {
+        let (small_ws, small_idx) = numbered_workspace(1_000);
+        let (large_ws, large_idx) = numbered_workspace(10_000);
+
+        let small = fastest_find_file(&small_idx, &small_ws, "file_42");
+        let large = fastest_find_file(&large_idx, &large_ws, "file_42");
+
+        let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-9);
         assert!(
-            elapsed.as_millis() < 100,
-            "find_file over 10k files took {}ms (expected < 100ms)",
-            elapsed.as_millis()
+            ratio < 40.0,
+            "find_file over 10x the files took {ratio:.1}x as long ({small:?} -> {large:?})"
+        );
+    }
+
+    /// AC4 absolute bound: find_file over 10k files stays under 100 ms.
+    ///
+    /// Wall-clock bounds are meaningless in a debug build on a loaded machine,
+    /// so this runs on demand against an optimized build:
+    /// `cargo test --release -p core_engine --lib -- --ignored ac4_`
+    #[test]
+    #[ignore = "wall-clock bound: run with --release -- --ignored"]
+    fn ac4_ten_thousand_files_find_file_under_100ms_in_release() {
+        let (ws, idx) = numbered_workspace(10_000);
+
+        let elapsed = fastest_find_file(&idx, &ws, "file_42");
+
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "find_file over 10k files took {elapsed:?} (expected < 100ms)"
         );
     }
 
