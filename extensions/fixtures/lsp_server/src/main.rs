@@ -1026,6 +1026,7 @@ mod tests {
     use std::path::PathBuf;
     use std::process::{Child, ChildStdin, Command, ExitStatus, Output, Stdio};
     use std::sync::mpsc::{self, Receiver};
+    use std::sync::{Mutex, PoisonError};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
@@ -1042,6 +1043,22 @@ mod tests {
     };
 
     const PROCESS_EVENT_TIMEOUT: Duration = Duration::from_secs(2);
+
+    static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Spawn a fixture while no other test in this binary is spawning.
+    ///
+    /// A child forked by a concurrent test inherits every descriptor the test
+    /// process holds at that instant, including the read end of a pipe that
+    /// another `spawn` has created but not yet closed in the parent. Until that
+    /// sibling reaches `exec`, the pipe still has a reader, so a fixture that
+    /// disconnects its stdin is not observed as closed. `Command::spawn` returns
+    /// only after the child has exec'd, so serializing spawns guarantees that
+    /// the fixture is the only holder of its stdin read end once `spawn` returns.
+    fn spawn_exclusively(command: &mut Command) -> io::Result<Child> {
+        let _guard = SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        command.spawn()
+    }
 
     struct InitializationLifecycleFixture {
         child: Option<Child>,
@@ -1067,9 +1084,8 @@ mod tests {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            let mut child = command
-                .spawn()
-                .expect("spawn initialization lifecycle fixture");
+            let mut child =
+                spawn_exclusively(&mut command).expect("spawn initialization lifecycle fixture");
             let stdin = child.stdin.take().expect("fixture stdin");
             let stdout = child.stdout.take().expect("fixture stdout");
             let (response_tx, responses) = mpsc::channel();
@@ -1243,7 +1259,8 @@ mod tests {
             if restrict_executable_path {
                 command.env("PATH", "");
             }
-            let mut child = command.spawn().expect("spawn process observation fixture");
+            let mut child =
+                spawn_exclusively(&mut command).expect("spawn process observation fixture");
             let stdin = child.stdin.take().expect("fixture stdin");
             let stdout = child.stdout.take().expect("fixture stdout");
             let (response_tx, responses) = mpsc::channel();
@@ -1488,10 +1505,15 @@ mod tests {
             error.to_string(),
             format!("unsupported process observation mode: {mode}")
         );
-        let output = Command::new(fixture_lsp_server::binary_path())
-            .arg(mode)
-            .output()
-            .expect("run unsupported observation mode");
+        let output = spawn_exclusively(
+            Command::new(fixture_lsp_server::binary_path())
+                .arg(mode)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .and_then(Child::wait_with_output)
+        .expect("run unsupported observation mode");
         assert_eq!(output.status.code(), Some(1));
         assert_eq!(
             String::from_utf8(output.stderr).expect("fixture stderr is UTF-8"),
