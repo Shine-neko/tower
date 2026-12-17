@@ -186,7 +186,9 @@ its argument using that client's syntax.
 
 The `mcp` subcommand connects to the workspace daemon, spawning it if needed. The daemon owns the
 index, watcher, storage, and loaded extensions, then exits after its configured idle timeout when no
-clients remain.
+clients remain. The idle countdown starts only once workspace preparation and extension catch-up have
+settled (ready or failed), so a daemon spawned by a short-lived client finishes its catch-up and keeps
+the result for the next client. A catch-up holds the countdown for at most one hour.
 
 On a cold start, MCP initialization can complete while workspace preparation and extension catch-up
 continue. Use `tower status` to inspect workspace, AST, and LSP readiness. Workspace-dependent
