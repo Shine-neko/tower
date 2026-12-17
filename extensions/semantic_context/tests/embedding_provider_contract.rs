@@ -224,6 +224,10 @@ impl EmbeddingProviderPort for ObservedProvider {
         self.inner.identity()
     }
 
+    fn endpoint(&self) -> String {
+        self.inner.endpoint()
+    }
+
     fn embed<'a>(
         &'a self,
         request: &'a EmbeddingRequest,

@@ -694,3 +694,27 @@ fn provider_errors_and_logs_do_not_expose_confidential_inputs() {
             .all(|(name, _)| !name.eq_ignore_ascii_case("authorization"))
     );
 }
+
+#[test]
+fn provider_endpoint_identity_is_normalized_and_carries_no_secret() {
+    let endpoint = |base_url: &str, api_key_env: Option<&str>| {
+        let mut config = config(base_url.to_owned());
+        config.api_key_env = api_key_env.map(str::to_owned);
+        OpenAiCompatibleEmbeddingProvider::new(config)
+            .expect("valid loopback endpoint")
+            .endpoint()
+    };
+    let plain = endpoint("http://127.0.0.1:11434/v1", None);
+    assert_eq!(plain, "http://127.0.0.1:11434/v1/embeddings");
+    assert_eq!(endpoint("http://127.0.0.1:11434/v1/", None), plain);
+    assert_ne!(endpoint("http://127.0.0.1:11435/v1", None), plain);
+    assert_ne!(endpoint("http://localhost:11434/v1", None), plain);
+
+    let secret = std::env::var("PATH").expect("PATH is set for the test process");
+    let authenticated = endpoint("http://127.0.0.1:11434/v1", Some("PATH"));
+    assert_eq!(
+        authenticated, plain,
+        "the API key does not change the endpoint"
+    );
+    assert!(!authenticated.contains(&secret));
+}

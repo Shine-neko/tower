@@ -136,6 +136,7 @@ fn semantic_index_durability_on_real_disk() {
                         .expect("valid fixed durability embedding"),
                     })
                     .collect(),
+                embedded_by: None,
             }),
             Ok(RevisionOutcome::Applied)
         );

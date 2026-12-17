@@ -4,13 +4,15 @@ use std::sync::{
 };
 
 use semantic_context_extension::{
-    ChunkingFingerprint, EmbeddingSpaceIdentity, EmbeddingVector, GenerationId, IndexCompatibility,
-    IndexCompatibilityMismatch, IndexCompatibilityStatus, IndexedChunk, PathReplacement,
-    PathRevision, RebuiltGeneration, RevisionOutcome, SemanticChunk, SemanticChunkInput,
-    SemanticIndexError, SemanticIndexPort, WorkspacePath,
+    ChunkingFingerprint, EmbeddingOrigin, EmbeddingSpaceIdentity, EmbeddingVector, GenerationId,
+    IndexCompatibility, IndexCompatibilityMismatch, IndexCompatibilityStatus, IndexedChunk,
+    IndexedPath, PathReplacement, PathRevision, RebuiltGeneration, RevisionOutcome, SemanticChunk,
+    SemanticChunkInput, SemanticIndexError, SemanticIndexPort, WorkspacePath,
     adapters::{index::InMemorySemanticIndex, sqlite::SqliteSemanticIndex},
 };
 use tempfile::TempDir;
+
+const CONTRACT_ENDPOINT: &str = "http://127.0.0.1:11434/v1/embeddings";
 
 fn path(value: &str) -> WorkspacePath {
     WorkspacePath::new(value.to_owned()).expect("valid contract path")
@@ -73,6 +75,10 @@ fn replacement(
                 .expect("valid contract embedding"),
             })
             .collect(),
+        embedded_by: Some(EmbeddingOrigin {
+            space: compatibility().embedding_space,
+            endpoint: CONTRACT_ENDPOINT.to_owned(),
+        }),
     }
 }
 
@@ -368,6 +374,90 @@ fn verify_atomic_path_contract(index: Arc<dyn SemanticIndexPort>) {
     );
 }
 
+fn verify_indexed_path_contract(index: &dyn SemanticIndexPort) {
+    let target = path("src/lookup.rs");
+    assert_eq!(index.indexed_path(&target), Ok(None), "unknown path");
+
+    let stored = replacement("src/lookup.rs", 10, "alpha beta gamma", &[(0, 6), (6, 16)]);
+    index.replace_path(stored.clone()).unwrap();
+    index
+        .replace_path(replacement("src/other.rs", 10, "other", &[(0, 5)]))
+        .unwrap();
+    assert_eq!(
+        index.indexed_path(&target),
+        Ok(Some(IndexedPath {
+            embedding_space: compatibility().embedding_space,
+            embedding_endpoint: Some(CONTRACT_ENDPOINT.to_owned()),
+            indexed_chunks: stored.indexed_chunks,
+        })),
+        "returns only the requested path, with the space that embedded it"
+    );
+
+    let empty = path("src/empty.rs");
+    index
+        .replace_path(PathReplacement {
+            path: empty.clone(),
+            revision: PathRevision(10),
+            indexed_chunks: Vec::new(),
+            embedded_by: None,
+        })
+        .unwrap();
+    assert_eq!(
+        index.indexed_path(&empty),
+        Ok(Some(IndexedPath {
+            embedding_space: compatibility().embedding_space,
+            embedding_endpoint: None,
+            indexed_chunks: Vec::new(),
+        })),
+        "an indexed empty file is known, not missing, and an unknown endpoint stays unknown"
+    );
+
+    // Model round trip: vectors from another model are refused rather than
+    // stored under this index's identity, so switching back never reuses them.
+    let original = index.indexed_path(&target).unwrap();
+    for (other, mismatch) in [
+        (
+            EmbeddingSpaceIdentity {
+                model: "other-model".to_owned(),
+                ..compatibility().embedding_space
+            },
+            IndexCompatibilityMismatch::EmbeddingSpace,
+        ),
+        (
+            EmbeddingSpaceIdentity {
+                dimensions: Some(4),
+                ..compatibility().embedding_space
+            },
+            IndexCompatibilityMismatch::Dimensions,
+        ),
+    ] {
+        let mut foreign = replacement("src/lookup.rs", 20, "foreign text", &[(0, 7)]);
+        foreign.embedded_by = Some(EmbeddingOrigin {
+            space: other,
+            endpoint: CONTRACT_ENDPOINT.to_owned(),
+        });
+        assert_eq!(
+            index.replace_path(foreign),
+            Err(SemanticIndexError::Incompatible(mismatch))
+        );
+        assert_eq!(
+            index.indexed_path(&target).unwrap(),
+            original,
+            "a refused write leaves the stored vectors and their label alone"
+        );
+    }
+    let back = replacement("src/lookup.rs", 21, "back again", &[(0, 4)]);
+    index.replace_path(back.clone()).unwrap();
+    assert_eq!(
+        index.indexed_path(&target).unwrap().unwrap().indexed_chunks,
+        back.indexed_chunks,
+        "the original model writes again normally"
+    );
+
+    index.delete_path(&target, PathRevision(22)).unwrap();
+    assert_eq!(index.indexed_path(&target), Ok(None), "deleted path");
+}
+
 #[test]
 fn in_memory_index_replaces_and_deletes_paths_atomically() {
     verify_atomic_path_contract(Arc::new(InMemorySemanticIndex::new()));
@@ -378,6 +468,7 @@ fn in_memory_index_satisfies_shared_contract() {
     let index = InMemorySemanticIndex::new();
     verify_revision_and_compatibility_contract(&index);
     verify_persistence_failure_preserves_committed_state(&index);
+    verify_indexed_path_contract(&InMemorySemanticIndex::new());
 }
 
 fn sqlite_index() -> (TempDir, SqliteSemanticIndex) {
@@ -397,6 +488,8 @@ fn sqlite_index_replaces_and_deletes_paths_atomically() {
 fn sqlite_index_satisfies_shared_contract() {
     let (_directory, index) = sqlite_index();
     verify_revision_and_compatibility_contract(&index);
+    let (_lookup_directory, lookup) = sqlite_index();
+    verify_indexed_path_contract(&lookup);
 
     assert_eq!(
         index.replace_path(replacement("src/stable.rs", 1, "stable", &[(0, 6)])),
@@ -674,6 +767,19 @@ fn aborted_sqlite_generation_preserves_snapshot_and_live_mutation_target() {
     index
         .replace_path(replacement("src/shadow.rs", 1, "shadow", &[(0, 6)]))
         .unwrap();
+    assert_eq!(
+        index.indexed_path(&path("src/shadow.rs")),
+        Ok(None),
+        "an unpublished generation is never offered for reuse"
+    );
+    assert_eq!(
+        index
+            .indexed_path(&path("src/current.rs"))
+            .unwrap()
+            .map(|stored| stored.indexed_chunks.len()),
+        Some(1),
+        "lookups keep reading the published generation"
+    );
     index.fail_next_persistence();
     assert_eq!(
         index.publish_generation(RebuiltGeneration {
@@ -722,5 +828,82 @@ fn failed_generation_abort_remains_recoverable_before_live_mutation() {
     assert_eq!(
         index.snapshot().unwrap().chunks[0].chunk.snippet.as_str(),
         "new"
+    );
+}
+
+#[test]
+fn sqlite_index_without_recorded_endpoints_reports_them_as_unknown() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite3");
+    {
+        let index = SqliteSemanticIndex::open(&database, compatibility()).unwrap();
+        index
+            .replace_path(replacement("src/old.rs", 1, "old", &[(0, 3)]))
+            .unwrap();
+    }
+    // Recreate the layout written before endpoints were recorded.
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute_batch("ALTER TABLE paths DROP COLUMN embedding_endpoint;")
+        .unwrap();
+
+    let index = SqliteSemanticIndex::open(&database, compatibility()).unwrap();
+    let stored = index.indexed_path(&path("src/old.rs")).unwrap().unwrap();
+    assert_eq!(
+        stored.embedding_endpoint, None,
+        "old vectors are not reusable"
+    );
+    assert_eq!(
+        stored.indexed_chunks.len(),
+        1,
+        "but the data is still served"
+    );
+
+    index
+        .replace_path(replacement("src/old.rs", 2, "new", &[(0, 3)]))
+        .unwrap();
+    assert_eq!(
+        index
+            .indexed_path(&path("src/old.rs"))
+            .unwrap()
+            .unwrap()
+            .embedding_endpoint
+            .as_deref(),
+        Some(CONTRACT_ENDPOINT)
+    );
+    drop(index);
+    let reopened = SqliteSemanticIndex::open(&database, compatibility()).unwrap();
+    assert_eq!(
+        reopened
+            .indexed_path(&path("src/old.rs"))
+            .unwrap()
+            .unwrap()
+            .embedding_endpoint
+            .as_deref(),
+        Some(CONTRACT_ENDPOINT),
+        "the endpoint survives a reopen"
+    );
+}
+
+#[test]
+fn sqlite_endpoints_follow_generation_publication() {
+    let (_directory, index) = sqlite_index();
+    index
+        .replace_path(replacement("src/kept.rs", 1, "kept", &[(0, 4)]))
+        .unwrap();
+    // Publishing without a working generation copies the active one.
+    index
+        .publish_generation(RebuiltGeneration {
+            id: GenerationId(5),
+        })
+        .unwrap();
+    assert_eq!(
+        index
+            .indexed_path(&path("src/kept.rs"))
+            .unwrap()
+            .unwrap()
+            .embedding_endpoint
+            .as_deref(),
+        Some(CONTRACT_ENDPOINT)
     );
 }

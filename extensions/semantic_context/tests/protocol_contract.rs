@@ -639,3 +639,115 @@ fn host_frames_are_preserved_while_awaiting_provider_host_calls() {
     }
     assert!(child.frames.recv_timeout(NEGATIVE_WINDOW).is_err());
 }
+
+#[test]
+fn restart_catch_up_reuses_unchanged_paths_and_batches_the_rest() {
+    let mut child = SemanticChild::spawn();
+    let mut config = enabled_config(&child);
+    config["embedding"]["batch_size"] = json!(2);
+    for (path, source) in [
+        ("src/a.rs", "fn alpha_a() {}"),
+        ("src/b.rs", "fn alpha_b() {}"),
+        ("src/c.rs", "fn alpha_c() {}"),
+    ] {
+        child.files.insert(path.into(), source.into());
+    }
+    let catch_up = |child: &mut SemanticChild, epoch: u64| {
+        child.initialize(config.clone());
+        for (id, path) in ["src/a.rs", "src/b.rs", "src/c.rs"].iter().enumerate() {
+            child.deliver(json!({"type":"FileIndexed","file_id":id + 1,"path":path}));
+        }
+        result_data(&child.invoke(
+            "_tower_catch_up_fence",
+            json!({"epoch":epoch,"delivered_events":3}),
+        ))
+        .clone()
+    };
+
+    let first = catch_up(&mut child, 1);
+    assert_eq!(first["ready"], true, "{first}");
+    assert_eq!(
+        child.provider.requests().len(),
+        2,
+        "three single-chunk files embed in ceil(3 / 2) requests"
+    );
+
+    let second = catch_up(&mut child, 2);
+    assert_eq!(second["ready"], true, "{second}");
+    assert_eq!(second["generation"], 2);
+    assert_eq!(
+        child.provider.requests().len(),
+        2,
+        "an unchanged restart never calls the provider"
+    );
+
+    child
+        .files
+        .insert("src/b.rs".into(), "fn alpha_b_changed() {}".into());
+    let third = catch_up(&mut child, 3);
+    assert_eq!(third["ready"], true, "{third}");
+    let requests = child.provider.requests();
+    assert_eq!(requests.len(), 3, "only the changed path is embedded");
+    assert!(requests[2].contains("alpha_b_changed"), "{}", requests[2]);
+    assert!(!requests[2].contains("alpha_a"));
+
+    let result = child.invoke("semantic_search", json!({"query":"alpha","limit":10}));
+    let paths: Vec<_> = result_data(&result)["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["path"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(paths.len(), 3, "{result}");
+}
+
+#[test]
+fn catch_up_events_send_only_complete_batches_until_the_fence() {
+    let mut child = SemanticChild::spawn();
+    let mut config = enabled_config(&child);
+    config["embedding"]["batch_size"] = json!(4);
+    // Each 40-byte line is one 64-byte-target chunk: 4 files x 5 chunks.
+    let files: Vec<(String, String)> = (0..4)
+        .map(|file| {
+            let source: String = (0..5)
+                .map(|line| format!("fn chunk_{file}_{line}() {{ /* {:>14} */ }}\n", "padding"))
+                .collect();
+            (format!("src/f{file}.rs"), source)
+        })
+        .collect();
+    for (path, source) in &files {
+        assert_eq!(source.lines().next().unwrap().len() + 1, 40);
+        child.files.insert(path.clone(), source.clone());
+    }
+    child.initialize(config);
+    for (id, (path, _)) in files.iter().enumerate() {
+        child.deliver(json!({"type":"FileIndexed","file_id":id + 1,"path":path}));
+    }
+    let inputs = |child: &SemanticChild| -> Vec<usize> {
+        child
+            .provider
+            .requests()
+            .iter()
+            .map(|request| {
+                let body = &request[request.find('{').expect("JSON request body")..];
+                serde_json::from_str::<Value>(body).expect("embedding request JSON")["input"]
+                    .as_array()
+                    .expect("input array")
+                    .len()
+            })
+            .collect()
+    };
+    assert_eq!(
+        inputs(&child),
+        vec![4, 4, 4, 4, 4],
+        "20 chunks need exactly 5 full requests, none partial before the fence"
+    );
+    let fence = child.invoke(
+        "_tower_catch_up_fence",
+        json!({"epoch":1,"delivered_events":4}),
+    );
+    assert_eq!(result_data(&fence)["ready"], true, "{fence}");
+    assert_eq!(inputs(&child).len(), 5, "nothing was left for the fence");
+    let result = child.invoke("semantic_search", json!({"query":"chunk","limit":100}));
+    assert_eq!(result_data(&result)["hits"].as_array().unwrap().len(), 20);
+}

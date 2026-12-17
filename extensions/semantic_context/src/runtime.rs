@@ -10,8 +10,9 @@ use semantic_context_extension::{
         workspace::{HostCallWorkspaceReadAdapter, WorkspaceHostCallTransport},
     },
     application::{
-        PublicSemanticOutcome, SemanticApplication, SemanticApplicationError, SemanticCancellation,
-        SemanticClock, SemanticTimeouts, map_public_outcome,
+        PendingPath, PreparedPath, PublicSemanticOutcome, SemanticApplication,
+        SemanticApplicationError, SemanticCancellation, SemanticClock, SemanticTimeouts,
+        StagedPath, map_public_outcome,
     },
     *,
 };
@@ -104,7 +105,10 @@ pub struct Runtime {
     revision: u64,
     reconciled: bool,
     pending_error: Option<Value>,
-    staged: BTreeMap<WorkspacePath, PathReplacement>,
+    staged: BTreeMap<WorkspacePath, StagedPath>,
+    /// Catch-up paths awaiting embeddings, flushed in provider batches.
+    pending: BTreeMap<WorkspacePath, PendingPath>,
+    batch_size: usize,
     epoch: Option<OperationDeadline>,
     catch_up_retry_required: bool,
     index_fault: bool,
@@ -117,6 +121,7 @@ struct RuntimeComponents {
     index: Option<SqliteSemanticIndex>,
     chunking: ChunkingConfig,
     timeouts: SemanticTimeouts,
+    batch_size: usize,
 }
 
 fn configure_runtime(
@@ -142,12 +147,14 @@ fn configure_runtime(
         rebuild: config.timeouts.reindex_ms.map(Duration::from_millis),
         provider: Duration::from_millis(config.embedding.timeout_ms),
     };
+    let batch_size = config.embedding.batch_size;
     if !config.enabled {
         return Ok(RuntimeComponents {
             provider: None,
             index: None,
             chunking,
             timeouts,
+            batch_size,
         });
     }
 
@@ -205,6 +212,7 @@ fn configure_runtime(
         index: Some(index),
         chunking,
         timeouts,
+        batch_size,
     })
 }
 
@@ -226,6 +234,8 @@ impl Runtime {
             reconciled: false,
             pending_error: None,
             staged: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            batch_size: components.batch_size,
             epoch: None,
             catch_up_retry_required: false,
             index_fault: false,
@@ -255,6 +265,7 @@ impl Runtime {
             &Cancellation,
             self.timeouts,
         )
+        .with_embedding_batch_size(self.batch_size)
     }
     fn recover_index_fault(&mut self) -> Result<(), SemanticApplicationError> {
         if !self.index_fault {
@@ -310,15 +321,34 @@ impl Runtime {
                 .clone();
             if event["type"] == "FileDeleted" {
                 self.staged.remove(&path);
+                self.pending.remove(&path);
                 return;
             }
             match self
                 .app()
-                .prepare_path(&path, PathRevision(self.revision), &self.chunking, &epoch)
+                .plan_path(&path, PathRevision(self.revision), &self.chunking, &epoch)
                 .await
             {
-                Ok(replacement) => {
-                    self.staged.insert(path, replacement);
+                Ok(PreparedPath::Ready(replacement)) => {
+                    self.pending.remove(&path);
+                    self.staged.insert(
+                        path,
+                        StagedPath {
+                            replacement,
+                            reused: true,
+                        },
+                    );
+                }
+                Ok(PreparedPath::NeedsEmbedding(pending)) => {
+                    self.staged.remove(&path);
+                    self.pending.insert(path, pending);
+                    let outstanding: usize =
+                        self.pending.values().map(PendingPath::outstanding).sum();
+                    if outstanding >= self.batch_size
+                        && let Err(error) = self.flush_full_batches(&epoch).await
+                    {
+                        self.pending_error = Some(public_error(error));
+                    }
                 }
                 Err(SemanticApplicationError::Workspace(
                     WorkspaceReadError::NotFound
@@ -329,6 +359,7 @@ impl Runtime {
                     ..
                 })) => {
                     self.staged.remove(&path);
+                    self.pending.remove(&path);
                 }
                 Err(error) => {
                     self.pending_error = Some(public_error(error));
@@ -354,6 +385,58 @@ impl Runtime {
         if let Err(error) = result {
             self.pending_error = Some(public_error(error));
         }
+    }
+    /// Send the complete batches available among pending paths, stage the
+    /// paths they finish and keep the remainder for later events or the fence.
+    async fn flush_full_batches(
+        &mut self,
+        epoch: &OperationDeadline,
+    ) -> Result<(), SemanticApplicationError> {
+        let pending: Vec<_> = std::mem::take(&mut self.pending).into_values().collect();
+        let (ready, remainder) = self.app().embed_full_batches(pending, epoch).await?;
+        for replacement in ready {
+            self.staged.insert(
+                replacement.path.clone(),
+                StagedPath {
+                    replacement,
+                    reused: false,
+                },
+            );
+        }
+        for path in remainder {
+            self.pending.insert(path.path().clone(), path);
+        }
+        Ok(())
+    }
+    /// Embed what is still pending, then align vector widths across reused
+    /// and fresh paths before the epoch is published.
+    async fn finish_epoch(
+        &mut self,
+        epoch: &OperationDeadline,
+    ) -> Result<Vec<PathReplacement>, SemanticApplicationError> {
+        self.flush_pending(epoch).await?;
+        let staged = std::mem::take(&mut self.staged).into_values().collect();
+        self.app().reconcile_widths(staged, epoch).await
+    }
+    /// Embed every pending catch-up path and stage its replacement.
+    async fn flush_pending(
+        &mut self,
+        epoch: &OperationDeadline,
+    ) -> Result<(), SemanticApplicationError> {
+        let pending: Vec<_> = std::mem::take(&mut self.pending).into_values().collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        for replacement in self.app().embed_pending(pending, epoch).await? {
+            self.staged.insert(
+                replacement.path.clone(),
+                StagedPath {
+                    replacement,
+                    reused: false,
+                },
+            );
+        }
+        Ok(())
     }
     async fn rebuild(
         &mut self,
@@ -606,6 +689,7 @@ impl Runtime {
                 let budget_ms = epoch.budget_ms();
                 self.epoch = None;
                 self.staged.clear();
+                self.pending.clear();
                 self.pending_error = None;
                 self.catch_up_retry_required = true;
                 let error = SemanticApplicationError::Operation(SemanticOperationError::TimedOut {
@@ -621,13 +705,27 @@ impl Runtime {
                 }
                 self.catch_up_retry_required = false;
             } else {
-                let replacements = self.staged.values().cloned().collect();
+                let prepared = match self.epoch.clone() {
+                    Some(epoch) => self.finish_epoch(&epoch).await,
+                    None => Ok(Vec::new()),
+                };
+                let replacements = match prepared {
+                    Ok(replacements) => replacements,
+                    Err(error) => {
+                        self.epoch = None;
+                        self.staged.clear();
+                        self.pending.clear();
+                        self.catch_up_retry_required = true;
+                        return Ok(self.catch_up_failure(error));
+                    }
+                };
                 if let Err(error) = self.publish(replacements) {
                     return Ok(self.catch_up_failure(error));
                 }
             }
             self.epoch = None;
             self.staged.clear();
+            self.pending.clear();
         }
         if let Some(error) = self.pending_error.take() {
             return Ok(error);
@@ -655,6 +753,7 @@ impl Runtime {
         let mut result = self.pending_error.take()?;
         self.epoch = None;
         self.staged.clear();
+        self.pending.clear();
         self.catch_up_retry_required = true;
         result["ready"] = json!(false);
         result["generation"] = json!(self.generation());

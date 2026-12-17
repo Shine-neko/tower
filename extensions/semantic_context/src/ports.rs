@@ -2,7 +2,7 @@ use std::{future::Future, pin::Pin};
 
 use crate::domain::{
     EmbeddingProviderError, EmbeddingRequest, EmbeddingSpaceIdentity, GenerationId,
-    IndexCompatibility, IndexCompatibilityStatus, IndexedEmbedding, OperationDeadline,
+    IndexCompatibility, IndexCompatibilityStatus, IndexedEmbedding, IndexedPath, OperationDeadline,
     PathReplacement, PathRevision, RebuiltGeneration, RevisionOutcome, SemanticIndexError,
     SemanticSnapshot, SymbolSpan, WorkspaceDocument, WorkspacePath, WorkspaceReadError,
 };
@@ -11,6 +11,10 @@ pub type PortFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub trait EmbeddingProviderPort: Send + Sync {
     fn identity(&self) -> EmbeddingSpaceIdentity;
+
+    /// Stable identity of the service that computes the vectors (for example
+    /// a normalized endpoint URL). Never includes credentials.
+    fn endpoint(&self) -> String;
 
     fn embed<'a>(
         &'a self,
@@ -26,6 +30,11 @@ pub trait SemanticIndexPort: Send + Sync {
     ) -> Result<IndexCompatibilityStatus, SemanticIndexError>;
 
     fn snapshot(&self) -> Result<SemanticSnapshot, SemanticIndexError>;
+
+    /// The chunks the published generation holds for `path`, or `None` when
+    /// the path is unknown or deleted. Unpublished rebuild work is never read.
+    fn indexed_path(&self, path: &WorkspacePath)
+    -> Result<Option<IndexedPath>, SemanticIndexError>;
 
     fn replace_path(
         &self,
