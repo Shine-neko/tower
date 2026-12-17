@@ -6720,3 +6720,277 @@ async fn stop_lsp_daemon(
     let status = daemon.wait_and_disarm();
     assert!(status.success(), "daemon exited with {status}");
 }
+
+/// Start a production daemon whose `slow_start` catch-up stays blocked until
+/// released, with a one-second idle timeout and no connected client.
+async fn spawn_idle_daemon_with_blocked_catch_up(
+    workspace: &Path,
+    extensions_section: &str,
+) -> ProductionDaemonGuard {
+    fs::write(workspace.join("replayed.rs"), "pub fn replayed() {}\n").expect("seed replay event");
+    install_slow_start_extension(workspace);
+    fs::write(
+        workspace.join(".tower/config.toml"),
+        format!(
+            "[daemon]\nidle_timeout_secs = 1\n\
+             {extensions_section}\
+             [extensions.readiness]\nslow_start = \"ast\"\n\
+             [extensions.readiness_controls]\nslow_start = [\"probe_catch_up\"]\n\
+             [extensions.initialize.slow_start]\nmode = \"block\"\n"
+        ),
+    )
+    .expect("configure blocked catch-up fixture");
+    let binary = selected_production_binary();
+    let daemon = Command::new(&binary)
+        .arg("daemon")
+        .arg("--workspace-dir")
+        .arg(workspace)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", workspace)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn daemon with blocked catch-up");
+    let guard = ProductionDaemonGuard::new(daemon, &binary, workspace);
+    wait_for_socket(&socket_path(workspace), Duration::from_secs(5))
+        .await
+        .expect("daemon binds its socket");
+    guard
+}
+
+async fn ast_readiness(workspace: &Path) -> core_engine::adapters::daemon::CapabilityReadiness {
+    let opts = GlobalOpts {
+        workspace_dir: Some(workspace.to_path_buf()),
+        extensions_dir: None,
+    };
+    match core_engine::adapters::daemon::client::send_control_async(&opts, ControlRequest::Status)
+        .await
+        .expect("read daemon status")
+    {
+        ControlResponse::Status(snapshot) => snapshot.ast,
+        other => panic!("unexpected status response: {other:?}"),
+    }
+}
+
+/// Open an initialized MCP session used to drive the `slow_start` fixture.
+async fn slow_start_probe_client(workspace: &Path) -> UnixStream {
+    let mut connection = wait_for_socket(&socket_path(workspace), Duration::from_secs(5))
+        .await
+        .expect("connect MCP client");
+    connection
+        .write_all(Handshake::new(ClientRole::Mcp).to_line().as_bytes())
+        .await
+        .expect("send MCP handshake");
+    write_line(
+        &mut connection,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"idle-catch-up","version":"1"}}}"#,
+    )
+    .await
+    .expect("send MCP initialize");
+    read_line_capped(&mut connection, 1 << 20)
+        .await
+        .expect("read MCP initialize")
+        .expect("MCP initialize response");
+    write_line(
+        &mut connection,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+    )
+    .await
+    .expect("send initialized notification");
+    connection
+}
+
+/// Call `probe_catch_up` and return the fixture's observation, or `None`
+/// while the host still answers with a non-JSON readiness message.
+async fn probe_slow_start(connection: &mut UnixStream, id: u64, release: bool) -> Option<Value> {
+    write_line(
+        connection,
+        &json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "tower_slow_start_probe_catch_up", "arguments": {"release": release}}
+        })
+        .to_string(),
+    )
+    .await
+    .expect("send catch-up probe");
+    // Skip server notifications (tool list changes) interleaved with the reply.
+    let response = loop {
+        let message: Value = serde_json::from_str(
+            &read_line_capped(connection, 1 << 20)
+                .await
+                .expect("read catch-up probe")
+                .expect("catch-up probe response"),
+        )
+        .expect("parse catch-up probe");
+        if message["id"] == json!(id) {
+            break message;
+        }
+    };
+    let text = response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("catch-up probe failed: {response}"));
+    serde_json::from_str(text).ok()
+}
+
+/// Wait until the host is actually blocked on the fixture's catch-up fence,
+/// then disconnect so no client keeps the daemon alive.
+async fn wait_for_blocked_catch_up(workspace: &Path) {
+    let mut connection = slow_start_probe_client(workspace).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut id = 2;
+    loop {
+        let observed = probe_slow_start(&mut connection, id, false).await;
+        if let Some(observed) = &observed
+            && observed["pending_fences"].as_u64().unwrap_or(0) >= 1
+        {
+            assert_eq!(observed["released"], false, "{observed}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "catch-up never reached its blocked fence: {observed:?}"
+        );
+        id += 1;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(connection);
+    assert!(matches!(
+        ast_readiness(workspace).await,
+        core_engine::adapters::daemon::CapabilityReadiness::Preparing { .. }
+    ));
+}
+
+fn assert_still_running(daemon: &mut ProductionDaemonGuard, context: &str) {
+    let status = daemon
+        .child
+        .as_mut()
+        .expect("daemon guard is armed")
+        .try_wait()
+        .expect("poll daemon");
+    assert!(status.is_none(), "daemon exited {context}: {status:?}");
+}
+
+/// Release the blocked catch-up through a short-lived MCP client.
+async fn release_blocked_catch_up(workspace: &Path) {
+    let mut connection = slow_start_probe_client(workspace).await;
+    let observed = probe_slow_start(&mut connection, 2, true)
+        .await
+        .expect("release probe returns the fixture observation");
+    assert_eq!(observed["released"], true, "{observed}");
+}
+
+#[tokio::test]
+async fn idle_timeout_waits_for_extension_catch_up_to_settle() {
+    let _slow_start_guard = slow_start_process_lock().lock().await;
+    let workspace = tempdir().expect("create workspace");
+    fs::create_dir_all(workspace.path().join(".tower")).unwrap();
+    let mut daemon = spawn_idle_daemon_with_blocked_catch_up(workspace.path(), "").await;
+    wait_for_blocked_catch_up(workspace.path()).await;
+
+    // Several idle timeouts elapse with no client while catch-up is pending.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_still_running(&mut daemon, "while extension catch-up was pending");
+    assert!(matches!(
+        ast_readiness(workspace.path()).await,
+        core_engine::adapters::daemon::CapabilityReadiness::Preparing { .. }
+    ));
+
+    release_blocked_catch_up(workspace.path()).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let ready = matches!(
+            ast_readiness(workspace.path()).await,
+            core_engine::adapters::daemon::CapabilityReadiness::Ready
+        );
+        if ready {
+            break;
+        }
+        assert!(Instant::now() < deadline, "catch-up never became ready");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Once settled and with no client, the ordinary idle timeout applies.
+    let status = daemon.wait_and_disarm_with_timeout(Duration::from_secs(10));
+    assert!(status.success(), "daemon exited with {status}");
+}
+
+#[tokio::test]
+async fn idle_timeout_still_expires_when_nothing_is_pending() {
+    let workspace = tempdir().expect("create workspace");
+    fs::create_dir_all(workspace.path().join(".tower")).unwrap();
+    fs::write(
+        workspace.path().join(".tower/config.toml"),
+        "[daemon]\nidle_timeout_secs = 1\n",
+    )
+    .unwrap();
+    fs::write(workspace.path().join("lib.rs"), "pub fn lib() {}\n").unwrap();
+    let binary = selected_production_binary();
+    let started = Instant::now();
+    let daemon = Command::new(&binary)
+        .arg("daemon")
+        .arg("--workspace-dir")
+        .arg(workspace.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", workspace.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn idle daemon");
+    let mut daemon = ProductionDaemonGuard::new(daemon, &binary, workspace.path());
+    let status = daemon.wait_and_disarm_with_timeout(Duration::from_secs(10));
+    assert!(status.success(), "daemon exited with {status}");
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "daemon exited before its idle timeout"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_during_extension_catch_up_stops_immediately() {
+    let _slow_start_guard = slow_start_process_lock().lock().await;
+    let workspace = tempdir().expect("create workspace");
+    fs::create_dir_all(workspace.path().join(".tower")).unwrap();
+    let mut daemon = spawn_idle_daemon_with_blocked_catch_up(workspace.path(), "").await;
+    wait_for_blocked_catch_up(workspace.path()).await;
+
+    let opts = GlobalOpts {
+        workspace_dir: Some(workspace.path().to_path_buf()),
+        extensions_dir: None,
+    };
+    let requested = Instant::now();
+    core_engine::adapters::daemon::client::send_control_async(&opts, ControlRequest::Shutdown)
+        .await
+        .expect("request shutdown during catch-up");
+    let status = daemon.wait_and_disarm_with_timeout(Duration::from_secs(5));
+    assert!(status.success(), "daemon exited with {status}");
+    assert!(
+        requested.elapsed() < Duration::from_secs(5),
+        "shutdown waited for the pending catch-up"
+    );
+}
+
+#[tokio::test]
+async fn stuck_extension_catch_up_is_bounded_by_its_deadline() {
+    let _slow_start_guard = slow_start_process_lock().lock().await;
+    let workspace = tempdir().expect("create workspace");
+    fs::create_dir_all(workspace.path().join(".tower")).unwrap();
+    let mut daemon = spawn_idle_daemon_with_blocked_catch_up(
+        workspace.path(),
+        "[extensions]\nrequest_timeout_secs = 5\n",
+    )
+    .await;
+    wait_for_blocked_catch_up(workspace.path()).await;
+
+    // Past the idle timeout but before the catch-up deadline.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_still_running(&mut daemon, "before the catch-up deadline");
+
+    // The fence deadline fails the never-settling catch-up, which settles it,
+    // and the idle timeout then stops the daemon without any client.
+    let status = daemon.wait_and_disarm_with_timeout(Duration::from_secs(15));
+    assert!(status.success(), "daemon exited with {status}");
+}

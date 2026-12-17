@@ -113,6 +113,31 @@ pub struct ReadinessSnapshot {
     pub extensions: Vec<ExtensionReadiness>,
 }
 
+impl ReadinessSnapshot {
+    /// Whether workspace preparation and every extension catch-up have
+    /// settled (ready, degraded, failed, unavailable or stopping). Families
+    /// stay `Preparing` until discovery closes, so this also covers discovery.
+    /// A failed workspace counts as settled: the failure path owns shutdown.
+    #[must_use]
+    pub fn preparation_settled(&self) -> bool {
+        let preparing = |readiness: &CapabilityReadiness| {
+            matches!(readiness, CapabilityReadiness::Preparing { .. })
+        };
+        if matches!(self.workspace, CapabilityReadiness::Failed { .. }) {
+            return true;
+        }
+        ![
+            &self.workspace,
+            &self.ast,
+            &self.lsp,
+            &self.semantic_context,
+        ]
+        .into_iter()
+        .chain(self.extensions.iter().map(|extension| &extension.readiness))
+        .any(preparing)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LifecycleTransitionError {
     NonMonotonicPhase,
@@ -865,6 +890,54 @@ mod tests {
             .transition_extension(&ExtensionId::new("lsp"), CapabilityReadiness::Ready)
             .unwrap();
         controller
+    }
+
+    #[test]
+    fn preparation_settles_only_once_every_catch_up_leaves_preparing() {
+        let controller = ReadinessController::new(3);
+        assert!(!controller.snapshot().preparation_settled());
+        transition_workspace_to_ready(&controller);
+        assert!(
+            !controller.snapshot().preparation_settled(),
+            "families stay pending until discovery closes"
+        );
+        controller
+            .register_extension(
+                ExtensionId::new("semantic_context"),
+                CapabilityDependency::SemanticContext,
+            )
+            .unwrap();
+        controller.close_discovery().unwrap();
+        assert!(
+            !controller.snapshot().preparation_settled(),
+            "a registered extension still catching up keeps preparation pending"
+        );
+        controller
+            .transition_extension(
+                &ExtensionId::new("semantic_context"),
+                CapabilityReadiness::Failed {
+                    failure_class: StartupFailureClass::ExtensionTimeout,
+                },
+            )
+            .unwrap();
+        assert!(controller.snapshot().preparation_settled());
+
+        assert!(
+            controller_with_ready_families()
+                .snapshot()
+                .preparation_settled()
+        );
+
+        let failed = ReadinessController::new(4);
+        failed
+            .transition_capability(
+                CapabilityDependency::Workspace,
+                CapabilityReadiness::Failed {
+                    failure_class: StartupFailureClass::Storage,
+                },
+            )
+            .unwrap();
+        assert!(failed.snapshot().preparation_settled());
     }
 
     #[test]

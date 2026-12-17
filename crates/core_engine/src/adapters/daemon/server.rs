@@ -220,12 +220,72 @@ async fn serve_connection(stream: UnixStream, ctx: Arc<DaemonCtx>) {
     }
 }
 
-/// Idle monitor: when keep-alive count is 0 for `idle`, trigger shutdown.
+/// Upper bound on how long pending preparation or extension catch-up holds
+/// the idle countdown. A catch-up normally settles earlier, either on its own
+/// or when its supervision deadline (`[extensions] request_timeout_secs`,
+/// widened to the semantic reindex budget for `semantic_context`) fails it;
+/// this bound covers catch-ups that run without any deadline.
+pub const PREPARATION_IDLE_HOLD_LIMIT: Duration = Duration::from_secs(60 * 60);
+
+/// What holds the idle countdown back: workspace preparation and extension
+/// catch-up that have not settled yet.
+struct IdleHold {
+    settled: Box<dyn Fn() -> bool + Send>,
+    changes: tokio::sync::watch::Receiver<()>,
+    limit: Duration,
+}
+
+impl IdleHold {
+    fn from_readiness(
+        readiness: Arc<crate::adapters::daemon::lifecycle::ReadinessController>,
+        limit: Duration,
+    ) -> Self {
+        let changes = readiness.subscribe_changes();
+        Self {
+            settled: Box::new(move || readiness.snapshot().preparation_settled()),
+            changes,
+            limit,
+        }
+    }
+
+    /// Resolve once preparation has settled or the hold limit has elapsed.
+    /// Settling is monotonic: no capability returns to `Preparing`.
+    async fn released(mut self) {
+        let limit = tokio::time::sleep(self.limit);
+        tokio::pin!(limit);
+        loop {
+            if (self.settled)() {
+                return;
+            }
+            tokio::select! {
+                () = &mut limit => {
+                    eprintln!(
+                        "tower: catch-up still running after {}s; starting the idle countdown anyway",
+                        self.limit.as_secs()
+                    );
+                    return;
+                }
+                changed = self.changes.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Idle monitor: once preparation and extension catch-up have settled (or
+/// the hold limit elapsed), trigger shutdown when the keep-alive count stays
+/// 0 for `idle`. The countdown starts only after the hold is released, so a
+/// daemon spawned by a short-lived client keeps its catch-up result.
 async fn idle_monitor(
     registry: Arc<SessionRegistry>,
     shutdown: Arc<ShutdownSignal>,
     idle: std::time::Duration,
+    hold: IdleHold,
 ) {
+    hold.released().await;
     loop {
         if registry.keep_alive_count() == 0 {
             tokio::select! {
@@ -368,6 +428,7 @@ pub fn run_daemon(opts: &GlobalOpts, config: TowerConfig, detach: bool) -> Resul
             Arc::clone(&registry),
             Arc::clone(&shutdown),
             idle,
+            IdleHold::from_readiness(early.readiness(), PREPARATION_IDLE_HOLD_LIMIT),
         ));
         eprintln!("tower: daemon listening on {}", sock.display());
         let failure_shutdown = async {
@@ -638,5 +699,111 @@ mod shutdown_signal_tests {
         while let Some(result) = tasks.join_next().await {
             result.unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod idle_monitor_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    const IDLE: Duration = Duration::from_secs(1);
+
+    struct Fixture {
+        settled: Arc<AtomicBool>,
+        changes: tokio::sync::watch::Sender<()>,
+        shutdown: Arc<ShutdownSignal>,
+        monitor: tokio::task::JoinHandle<()>,
+    }
+
+    impl Fixture {
+        fn start(settled: bool, limit: Duration) -> Self {
+            let settled = Arc::new(AtomicBool::new(settled));
+            let (changes, receiver) = tokio::sync::watch::channel(());
+            let shutdown = Arc::new(ShutdownSignal::default());
+            let observed = Arc::clone(&settled);
+            let hold = IdleHold {
+                settled: Box::new(move || observed.load(Ordering::Acquire)),
+                changes: receiver,
+                limit,
+            };
+            let monitor = tokio::spawn(idle_monitor(
+                SessionRegistry::new(),
+                Arc::clone(&shutdown),
+                IDLE,
+                hold,
+            ));
+            Self {
+                settled,
+                changes,
+                shutdown,
+                monitor,
+            }
+        }
+
+        fn settle(&self) {
+            self.settled.store(true, Ordering::Release);
+            self.changes.send_replace(());
+        }
+
+        fn shutdown_requested(&self) -> bool {
+            self.shutdown.requested.load(Ordering::Acquire)
+        }
+    }
+
+    async fn advance(by: Duration) {
+        tokio::time::sleep(by).await;
+        tokio::task::yield_now().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_pending_exits_after_the_idle_timeout() {
+        let fixture = Fixture::start(true, Duration::from_secs(60));
+        advance(Duration::from_millis(900)).await;
+        assert!(!fixture.shutdown_requested());
+        advance(Duration::from_millis(200)).await;
+        assert!(fixture.shutdown_requested());
+        fixture.monitor.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_catch_up_holds_the_countdown_until_it_settles() {
+        let fixture = Fixture::start(false, Duration::from_secs(60));
+        advance(Duration::from_secs(10)).await;
+        assert!(
+            !fixture.shutdown_requested(),
+            "idle timeout expired while catch-up was pending"
+        );
+        fixture.settle();
+        advance(Duration::from_millis(900)).await;
+        assert!(
+            !fixture.shutdown_requested(),
+            "the countdown must restart when catch-up settles"
+        );
+        advance(Duration::from_millis(200)).await;
+        assert!(fixture.shutdown_requested());
+        fixture.monitor.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_catch_up_that_never_settles_is_bounded_by_the_hold_limit() {
+        let fixture = Fixture::start(false, Duration::from_secs(5));
+        advance(Duration::from_millis(5_900)).await;
+        assert!(!fixture.shutdown_requested());
+        advance(Duration::from_millis(200)).await;
+        assert!(fixture.shutdown_requested());
+        fixture.monitor.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unrelated_readiness_changes_do_not_release_the_hold() {
+        let fixture = Fixture::start(false, Duration::from_secs(60));
+        for _ in 0..5 {
+            fixture.changes.send_replace(());
+            advance(Duration::from_secs(2)).await;
+        }
+        assert!(!fixture.shutdown_requested());
+        fixture.monitor.abort();
     }
 }

@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - An extension that cannot get agent memory storage is no longer started only to fail with a generic `ProtocolError` and then `Quarantined`. This happens when the `agent_memory` manifest does not declare `agent_memory_storage`, when another extension declares it, or when the workspace root cannot be resolved. The daemon logs one warning naming the extension and the reason, and its tool calls return a tool error naming the extension and the reason, with structured content `extension`, `capability` and `reason` (`not_declared`, `not_permitted` or `workspace_identity_unavailable`).
+- The daemon no longer exits on its idle timeout while workspace preparation or an extension catch-up (such as the semantic index build) is still running. The idle countdown starts once they settle, ready or failed, so a daemon spawned by a short-lived client finishes its catch-up and keeps the result for the next client instead of starting over. A catch-up still fails at its own deadline when one is configured, and holds the countdown for at most one hour otherwise. `tower shutdown` still stops the daemon immediately.
+
 ### Changed
 
 - The semantic catch-up no longer re-embeds files that did not change: it reuses the stored embeddings of a path when its content hash, chunking fingerprint, embedding model, dimensions and normalized provider endpoint all match, so restarting the daemon over an unchanged workspace makes no provider request. Paths that still need embeddings are sent in requests of up to `[semantic_context.embedding] batch_size` inputs instead of one request per chunk. An explicit `semantic_reindex` still recomputes everything.
