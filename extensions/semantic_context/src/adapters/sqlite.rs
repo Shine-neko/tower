@@ -7,9 +7,9 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 
 use crate::{
     BoundedSnippet, ChunkingFingerprint, EmbeddingVector, GenerationId, IndexCompatibility,
-    IndexCompatibilityMismatch, IndexCompatibilityStatus, IndexedChunk, PathReplacement,
-    PathRevision, RebuiltGeneration, RevisionOutcome, SemanticChunk, SemanticIndexError,
-    SemanticIndexPort, SemanticSnapshot, SymbolSpan, WorkspacePath,
+    IndexCompatibilityMismatch, IndexCompatibilityStatus, IndexedChunk, IndexedPath,
+    PathReplacement, PathRevision, RebuiltGeneration, RevisionOutcome, SemanticChunk,
+    SemanticIndexError, SemanticIndexPort, SemanticSnapshot, SymbolSpan, WorkspacePath,
 };
 
 const STORAGE_SCHEMA_VERSION: i64 = 1;
@@ -60,6 +60,7 @@ impl SqliteSemanticIndex {
         if !existed {
             initialize(&mut connection, &compatibility)?;
         }
+        record_embedding_endpoints(&connection)?;
         let (stored, open_status) = if let Some(validated) = validated {
             validated
         } else {
@@ -191,6 +192,31 @@ impl SemanticIndexPort for SqliteSemanticIndex {
         read_snapshot(&connection)
     }
 
+    fn indexed_path(
+        &self,
+        path: &WorkspacePath,
+    ) -> Result<Option<IndexedPath>, SemanticIndexError> {
+        self.ensure_compatible()?;
+        let connection = self.connection()?;
+        let generation = active_generation(&connection)?;
+        let endpoint: Option<Option<String>> = connection
+            .query_row(
+                "SELECT embedding_endpoint FROM paths WHERE generation=?1 AND path=?2 AND deleted=0",
+                params![generation.to_string(), path.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(read_error)?;
+        let Some(embedding_endpoint) = endpoint else {
+            return Ok(None);
+        };
+        Ok(Some(IndexedPath {
+            embedding_space: self.stored.embedding_space.clone(),
+            embedding_endpoint,
+            indexed_chunks: read_chunks(&connection, generation, Some(path))?,
+        }))
+    }
+
     fn replace_path(
         &self,
         replacement: PathReplacement,
@@ -202,6 +228,13 @@ impl SemanticIndexPort for SqliteSemanticIndex {
             .any(|indexed| indexed.chunk.path != replacement.path)
         {
             return Err(SemanticIndexError::Corrupt);
+        }
+        if let Some(mismatch) = replacement
+            .embedded_by
+            .as_ref()
+            .and_then(|origin| origin.mismatch_with(&self.stored.embedding_space))
+        {
+            return Err(SemanticIndexError::Incompatible(mismatch));
         }
         let prepared = prepare_chunks(&replacement.indexed_chunks, self.stored.dimensions)?;
         let mut connection = self.connection()?;
@@ -228,7 +261,7 @@ impl SemanticIndexPort for SqliteSemanticIndex {
                 };
             }
         }
-        transaction.execute("INSERT INTO paths(generation,path,revision,deleted) VALUES (?1,?2,?3,0) ON CONFLICT(generation,path) DO UPDATE SET revision=excluded.revision, deleted=0", params![generation.to_string(), replacement.path.as_str(), replacement.revision.0.to_string()]).map_err(|_| SemanticIndexError::Storage)?;
+        transaction.execute("INSERT INTO paths(generation,path,revision,deleted,embedding_endpoint) VALUES (?1,?2,?3,0,?4) ON CONFLICT(generation,path) DO UPDATE SET revision=excluded.revision, deleted=0, embedding_endpoint=excluded.embedding_endpoint", params![generation.to_string(), replacement.path.as_str(), replacement.revision.0.to_string(), replacement.embedded_by.as_ref().map(|origin| origin.endpoint.as_str())]).map_err(|_| SemanticIndexError::Storage)?;
         transaction
             .execute(
                 "DELETE FROM chunks WHERE generation=?1 AND path=?2",
@@ -264,7 +297,7 @@ impl SemanticIndexPort for SqliteSemanticIndex {
                 return Ok(RevisionOutcome::Unchanged);
             }
         }
-        transaction.execute("INSERT INTO paths(generation,path,revision,deleted) VALUES (?1,?2,?3,1) ON CONFLICT(generation,path) DO UPDATE SET revision=excluded.revision, deleted=1", params![generation.to_string(), path.as_str(), revision.0.to_string()]).map_err(|_| SemanticIndexError::Storage)?;
+        transaction.execute("INSERT INTO paths(generation,path,revision,deleted,embedding_endpoint) VALUES (?1,?2,?3,1,NULL) ON CONFLICT(generation,path) DO UPDATE SET revision=excluded.revision, deleted=1, embedding_endpoint=NULL", params![generation.to_string(), path.as_str(), revision.0.to_string()]).map_err(|_| SemanticIndexError::Storage)?;
         transaction
             .execute(
                 "DELETE FROM chunks WHERE generation=?1 AND path=?2",
@@ -293,7 +326,7 @@ impl SemanticIndexPort for SqliteSemanticIndex {
             )
             .map_err(|_| SemanticIndexError::Storage)?;
         if working.is_none() && active != generation.id.0 {
-            transaction.execute("INSERT INTO paths(generation,path,revision,deleted) SELECT ?1,path,revision,deleted FROM paths WHERE generation=?2", params![generation.id.0.to_string(), active.to_string()]).map_err(|_| SemanticIndexError::Storage)?;
+            transaction.execute("INSERT INTO paths(generation,path,revision,deleted,embedding_endpoint) SELECT ?1,path,revision,deleted,embedding_endpoint FROM paths WHERE generation=?2", params![generation.id.0.to_string(), active.to_string()]).map_err(|_| SemanticIndexError::Storage)?;
             transaction.execute("INSERT INTO chunks SELECT ?1,path,position,content_hash,start_byte,end_byte,language,snippet,symbol_start,symbol_end,algorithm_version,target_bytes,overlap_bytes,max_file_bytes,chunk_hash,embedding FROM chunks WHERE generation=?2", params![generation.id.0.to_string(), active.to_string()]).map_err(|_| SemanticIndexError::Storage)?;
         } else if working.as_deref() != Some(&generation.id.0.to_string()) {
             return Err(SemanticIndexError::Corrupt);
@@ -360,7 +393,7 @@ fn initialize(
     let transaction = connection
         .transaction()
         .map_err(|_| SemanticIndexError::Storage)?;
-    transaction.execute_batch("CREATE TABLE metadata (singleton INTEGER PRIMARY KEY CHECK(singleton=1), schema_version INTEGER NOT NULL, algorithm_version TEXT NOT NULL, target_bytes TEXT NOT NULL, overlap_bytes TEXT NOT NULL, max_file_bytes TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, embedding_dimensions TEXT, dimensions TEXT); CREATE TABLE state (singleton INTEGER PRIMARY KEY CHECK(singleton=1), active_generation TEXT NOT NULL, working_generation TEXT); CREATE TABLE paths (generation TEXT NOT NULL, path TEXT NOT NULL, revision TEXT NOT NULL, deleted INTEGER NOT NULL CHECK(deleted IN (0,1)), PRIMARY KEY(generation,path)); CREATE TABLE chunks (generation TEXT NOT NULL, path TEXT NOT NULL, position INTEGER NOT NULL, content_hash BLOB NOT NULL, start_byte TEXT NOT NULL, end_byte TEXT NOT NULL, language TEXT NOT NULL, snippet TEXT NOT NULL, symbol_start TEXT, symbol_end TEXT, algorithm_version TEXT NOT NULL, target_bytes TEXT NOT NULL, overlap_bytes TEXT NOT NULL, max_file_bytes TEXT NOT NULL, chunk_hash BLOB NOT NULL, embedding BLOB NOT NULL, PRIMARY KEY(generation,path,position), FOREIGN KEY(generation,path) REFERENCES paths(generation,path) ON DELETE CASCADE);").map_err(|_| SemanticIndexError::Storage)?;
+    transaction.execute_batch("CREATE TABLE metadata (singleton INTEGER PRIMARY KEY CHECK(singleton=1), schema_version INTEGER NOT NULL, algorithm_version TEXT NOT NULL, target_bytes TEXT NOT NULL, overlap_bytes TEXT NOT NULL, max_file_bytes TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, embedding_dimensions TEXT, dimensions TEXT); CREATE TABLE state (singleton INTEGER PRIMARY KEY CHECK(singleton=1), active_generation TEXT NOT NULL, working_generation TEXT); CREATE TABLE paths (generation TEXT NOT NULL, path TEXT NOT NULL, revision TEXT NOT NULL, deleted INTEGER NOT NULL CHECK(deleted IN (0,1)), embedding_endpoint TEXT, PRIMARY KEY(generation,path)); CREATE TABLE chunks (generation TEXT NOT NULL, path TEXT NOT NULL, position INTEGER NOT NULL, content_hash BLOB NOT NULL, start_byte TEXT NOT NULL, end_byte TEXT NOT NULL, language TEXT NOT NULL, snippet TEXT NOT NULL, symbol_start TEXT, symbol_end TEXT, algorithm_version TEXT NOT NULL, target_bytes TEXT NOT NULL, overlap_bytes TEXT NOT NULL, max_file_bytes TEXT NOT NULL, chunk_hash BLOB NOT NULL, embedding BLOB NOT NULL, PRIMARY KEY(generation,path,position), FOREIGN KEY(generation,path) REFERENCES paths(generation,path) ON DELETE CASCADE);").map_err(|_| SemanticIndexError::Storage)?;
     transaction
         .execute(
             "INSERT INTO metadata VALUES (1,?1,?2,?3,?4,?5,?6,?7,?8,?9)",
@@ -392,6 +425,24 @@ fn initialize(
     transaction
         .commit()
         .map_err(|_| SemanticIndexError::Storage)
+}
+
+/// Indexes written before endpoints were recorded lack the column; their
+/// paths read back with no endpoint, so their vectors are never reused.
+fn record_embedding_endpoints(connection: &Connection) -> Result<(), SemanticIndexError> {
+    let present: bool = connection
+        .query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('paths') WHERE name='embedding_endpoint'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(read_error)?;
+    if !present {
+        connection
+            .execute_batch("ALTER TABLE paths ADD COLUMN embedding_endpoint TEXT")
+            .map_err(|_| SemanticIndexError::Storage)?;
+    }
+    Ok(())
 }
 
 fn read_compatibility(connection: &Connection) -> rusqlite::Result<IndexCompatibility> {
@@ -578,7 +629,16 @@ fn read_chunks(
     generation: u64,
     path: Option<&WorkspacePath>,
 ) -> Result<Vec<IndexedChunk>, SemanticIndexError> {
-    let sql = "SELECT c.path,c.content_hash,c.start_byte,c.end_byte,c.language,c.snippet,c.symbol_start,c.symbol_end,c.algorithm_version,c.target_bytes,c.overlap_bytes,c.max_file_bytes,c.chunk_hash,c.embedding FROM chunks c JOIN paths p ON p.generation=c.generation AND p.path=c.path WHERE c.generation=?1 AND p.deleted=0 AND (?2 IS NULL OR c.path=?2) ORDER BY c.path,c.start_byte+0,c.end_byte+0,c.chunk_hash";
+    // A single-path read filters on the (generation, path) key prefix so a
+    // catch-up lookup does not scan the whole generation.
+    let sql = match path {
+        Some(_) => {
+            "SELECT c.path,c.content_hash,c.start_byte,c.end_byte,c.language,c.snippet,c.symbol_start,c.symbol_end,c.algorithm_version,c.target_bytes,c.overlap_bytes,c.max_file_bytes,c.chunk_hash,c.embedding FROM chunks c JOIN paths p ON p.generation=c.generation AND p.path=c.path WHERE c.generation=?1 AND p.deleted=0 AND c.path=?2 ORDER BY c.path,c.start_byte+0,c.end_byte+0,c.chunk_hash"
+        }
+        None => {
+            "SELECT c.path,c.content_hash,c.start_byte,c.end_byte,c.language,c.snippet,c.symbol_start,c.symbol_end,c.algorithm_version,c.target_bytes,c.overlap_bytes,c.max_file_bytes,c.chunk_hash,c.embedding FROM chunks c JOIN paths p ON p.generation=c.generation AND p.path=c.path WHERE c.generation=?1 AND p.deleted=0 AND ?2 IS NULL ORDER BY c.path,c.start_byte+0,c.end_byte+0,c.chunk_hash"
+        }
+    };
     let mut statement = connection.prepare(sql).map_err(read_error)?;
     let mut rows = statement
         .query(params![

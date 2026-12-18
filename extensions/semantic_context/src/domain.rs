@@ -342,6 +342,34 @@ pub struct PathReplacement {
     pub path: WorkspacePath,
     pub revision: PathRevision,
     pub indexed_chunks: Vec<IndexedChunk>,
+    /// The embedding space and endpoint that computed the vectors, when
+    /// known. An index rejects vectors from another space and stores the
+    /// endpoint so a later catch-up only reuses vectors from the same service.
+    pub embedded_by: Option<EmbeddingOrigin>,
+}
+
+/// Where a replacement's vectors come from.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct EmbeddingOrigin {
+    pub space: EmbeddingSpaceIdentity,
+    pub endpoint: String,
+}
+
+impl EmbeddingOrigin {
+    /// The incompatibility of writing these vectors into an index whose
+    /// vectors belong to `indexed`, if any.
+    pub fn mismatch_with(
+        &self,
+        indexed: &EmbeddingSpaceIdentity,
+    ) -> Option<IndexCompatibilityMismatch> {
+        if self.space.provider != indexed.provider || self.space.model != indexed.model {
+            Some(IndexCompatibilityMismatch::EmbeddingSpace)
+        } else if self.space.dimensions != indexed.dimensions {
+            Some(IndexCompatibilityMismatch::Dimensions)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -416,6 +444,59 @@ pub struct SemanticSearchRequest {
 pub struct IndexedChunk {
     pub chunk: SemanticChunk,
     pub embedding: EmbeddingVector,
+}
+
+/// The chunks the published index holds for one path, with the embedding
+/// space and endpoint that produced their vectors.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexedPath {
+    pub embedding_space: EmbeddingSpaceIdentity,
+    /// `None` for paths written before endpoints were recorded: such vectors
+    /// are never reused.
+    pub embedding_endpoint: Option<String>,
+    pub indexed_chunks: Vec<IndexedChunk>,
+}
+
+impl IndexedPath {
+    /// Returns the stored embeddings for freshly chunked content when every
+    /// chunk matches a stored one (same path, content hash, span and chunking
+    /// fingerprint) and the vectors come from the same provider, endpoint,
+    /// model and dimensions. Any difference means the path must be embedded
+    /// again.
+    pub fn reusable_for(
+        &self,
+        fresh: &[SemanticChunk],
+        embedding_space: &EmbeddingSpaceIdentity,
+        embedding_endpoint: &str,
+    ) -> Option<Vec<IndexedChunk>> {
+        if self.embedding_space != *embedding_space
+            || self.embedding_endpoint.as_deref() != Some(embedding_endpoint)
+            || self.indexed_chunks.len() != fresh.len()
+        {
+            return None;
+        }
+        let dimensions = embedding_space.dimensions.or_else(|| {
+            self.indexed_chunks
+                .first()
+                .map(|indexed| indexed.embedding.values.len())
+        });
+        let mut stored: std::collections::HashMap<[u8; 32], &IndexedChunk> = self
+            .indexed_chunks
+            .iter()
+            .map(|indexed| (indexed.chunk.chunk_hash, indexed))
+            .collect();
+        fresh
+            .iter()
+            .map(|chunk| {
+                let indexed = stored.remove(&chunk.chunk_hash)?;
+                (indexed.chunk == *chunk && Some(indexed.embedding.values.len()) == dimensions)
+                    .then(|| IndexedChunk {
+                        chunk: chunk.clone(),
+                        embedding: indexed.embedding.clone(),
+                    })
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

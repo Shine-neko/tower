@@ -320,3 +320,107 @@ fn port_errors_preserve_stable_classification() {
     ];
     assert_eq!(workspace_errors.len(), 5);
 }
+
+#[test]
+fn indexed_path_reuses_only_identical_chunks_from_the_same_embedding_space() {
+    let path = WorkspacePath::new("src/reuse.rs".to_owned()).unwrap();
+    let chunk_of = |source: &str, fingerprint: ChunkingFingerprint| {
+        SemanticChunk::new(SemanticChunkInput {
+            path: path.clone(),
+            source,
+            start_byte: 0,
+            end_byte: source.len(),
+            language: "rust".to_owned(),
+            symbol: None,
+            chunking_fingerprint: fingerprint,
+            expected_chunk_hash: None,
+        })
+        .unwrap()
+    };
+    let space = crate::EmbeddingSpaceIdentity {
+        provider: "provider".to_owned(),
+        model: "model".to_owned(),
+        dimensions: Some(2),
+    };
+    let stored_chunk = chunk_of("fn stored() {}", fingerprint());
+    let endpoint = "http://127.0.0.1:11434/v1/embeddings";
+    let stored = crate::IndexedPath {
+        embedding_space: space.clone(),
+        embedding_endpoint: Some(endpoint.to_owned()),
+        indexed_chunks: vec![crate::IndexedChunk {
+            chunk: stored_chunk.clone(),
+            embedding: EmbeddingVector {
+                values: vec![0.5, 1.0],
+            },
+        }],
+    };
+
+    assert_eq!(
+        stored.reusable_for(std::slice::from_ref(&stored_chunk), &space, endpoint),
+        Some(stored.indexed_chunks.clone())
+    );
+    assert_eq!(
+        stored.reusable_for(&[], &space, endpoint),
+        None,
+        "chunk count changed"
+    );
+    assert_eq!(
+        stored.reusable_for(
+            &[chunk_of("fn edited() {}", fingerprint())],
+            &space,
+            endpoint
+        ),
+        None,
+        "content changed"
+    );
+    let mut rechunked = fingerprint();
+    rechunked.target_bytes += 1;
+    assert_eq!(
+        stored.reusable_for(&[chunk_of("fn stored() {}", rechunked)], &space, endpoint),
+        None,
+        "chunking changed"
+    );
+    for other in [
+        crate::EmbeddingSpaceIdentity {
+            provider: "other".to_owned(),
+            ..space.clone()
+        },
+        crate::EmbeddingSpaceIdentity {
+            model: "other".to_owned(),
+            ..space.clone()
+        },
+        crate::EmbeddingSpaceIdentity {
+            dimensions: Some(3),
+            ..space.clone()
+        },
+    ] {
+        assert_eq!(
+            stored.reusable_for(std::slice::from_ref(&stored_chunk), &other, endpoint),
+            None,
+            "{other:?}"
+        );
+    }
+    assert_eq!(
+        stored.reusable_for(
+            std::slice::from_ref(&stored_chunk),
+            &space,
+            "http://127.0.0.1:11435/v1/embeddings"
+        ),
+        None,
+        "another endpoint serving the same model name is another embedding space"
+    );
+    let mut unrecorded = stored.clone();
+    unrecorded.embedding_endpoint = None;
+    assert_eq!(
+        unrecorded.reusable_for(std::slice::from_ref(&stored_chunk), &space, endpoint),
+        None,
+        "paths indexed before endpoints were recorded are never reused"
+    );
+    let mut wrong_width = stored.clone();
+    wrong_width.indexed_chunks[0].embedding.values.push(1.5);
+    assert_eq!(
+        wrong_width.reusable_for(std::slice::from_ref(&stored_chunk), &space, endpoint),
+        None,
+        "stored vectors must have the expected dimensions"
+    );
+}

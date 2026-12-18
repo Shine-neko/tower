@@ -246,6 +246,10 @@ impl EmbeddingProviderPort for DeterministicEmbeddingProvider {
         self.config.identity.clone()
     }
 
+    fn endpoint(&self) -> String {
+        "deterministic".to_owned()
+    }
+
     fn embed<'a>(
         &'a self,
         request: &'a EmbeddingRequest,
@@ -433,6 +437,12 @@ impl EmbeddingProviderPort for OpenAiCompatibleEmbeddingProvider {
             model: self.model.clone(),
             dimensions: self.dimensions,
         }
+    }
+
+    /// The normalized embeddings URL. Construction rejects URL credentials,
+    /// queries and fragments, and the API key never enters this value.
+    fn endpoint(&self) -> String {
+        self.endpoint.to_string()
     }
 
     fn embed<'a>(

@@ -5,9 +5,9 @@ use std::{
 
 use crate::{
     ChunkingFingerprint, EmbeddingSpaceIdentity, GenerationId, IndexCompatibility,
-    IndexCompatibilityMismatch, IndexCompatibilityStatus, IndexedChunk, PathReplacement,
-    PathRevision, RebuiltGeneration, RevisionOutcome, SemanticIndexError, SemanticIndexPort,
-    SemanticSnapshot, WorkspacePath,
+    IndexCompatibilityMismatch, IndexCompatibilityStatus, IndexedChunk, IndexedPath,
+    PathReplacement, PathRevision, RebuiltGeneration, RevisionOutcome, SemanticIndexError,
+    SemanticIndexPort, SemanticSnapshot, WorkspacePath,
 };
 
 #[derive(Clone)]
@@ -15,6 +15,7 @@ enum PathState {
     Present {
         revision: PathRevision,
         indexed_chunks: Vec<IndexedChunk>,
+        embedding_endpoint: Option<String>,
     },
     Deleted {
         revision: PathRevision,
@@ -174,10 +175,36 @@ impl SemanticIndexPort for InMemorySemanticIndex {
         })
     }
 
+    fn indexed_path(
+        &self,
+        path: &WorkspacePath,
+    ) -> Result<Option<IndexedPath>, SemanticIndexError> {
+        let active = Arc::clone(&self.lock_state()?.active);
+        Ok(match active.paths.get(path) {
+            Some(PathState::Present {
+                indexed_chunks,
+                embedding_endpoint,
+                ..
+            }) => Some(IndexedPath {
+                embedding_space: self.compatibility.embedding_space.clone(),
+                embedding_endpoint: embedding_endpoint.clone(),
+                indexed_chunks: indexed_chunks.clone(),
+            }),
+            Some(PathState::Deleted { .. }) | None => None,
+        })
+    }
+
     fn replace_path(
         &self,
         replacement: PathReplacement,
     ) -> Result<RevisionOutcome, SemanticIndexError> {
+        if let Some(mismatch) = replacement
+            .embedded_by
+            .as_ref()
+            .and_then(|origin| origin.mismatch_with(&self.compatibility.embedding_space))
+        {
+            return Err(SemanticIndexError::Incompatible(mismatch));
+        }
         let mut inner = self.lock_state()?;
         if let Some(current) = inner.active.paths.get(&replacement.path) {
             let current_revision = current.revision();
@@ -208,6 +235,7 @@ impl SemanticIndexPort for InMemorySemanticIndex {
             PathState::Present {
                 revision: replacement.revision,
                 indexed_chunks: replacement.indexed_chunks,
+                embedding_endpoint: replacement.embedded_by.map(|origin| origin.endpoint),
             },
         );
         Self::commit(&mut inner, next)?;
@@ -277,6 +305,7 @@ mod tests {
             path: WorkspacePath::new("src/lib.rs".to_owned()).expect("valid path"),
             revision: PathRevision(1),
             indexed_chunks: Vec::new(),
+            embedded_by: None,
         };
         let path = replacement.path.clone();
 
