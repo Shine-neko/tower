@@ -32,16 +32,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::local::{
+    CodeIntelError, CodeIntelligencePort, Diagnostic, DocumentSyncPort, LspCommandError, LspConfig,
+    LspServerConfig, NavigationPort, Position, PrepareRenameResult, RelativePath,
+    RenameNavigationError, resolve_lsp_command,
+};
 use crate::lsp_adapter::{DiagnosticsSender, LspSessionError, RawWorkspaceEdit, SharedState};
-use core_engine::adapters::config::lsp::{
-    LspCommandError, LspConfig, LspServerConfig, resolve_lsp_command,
-};
-use core_engine::domain::RelativePath;
-use core_engine::domain::code_intel::{Diagnostic, Position};
-use core_engine::ports::{
-    CodeIntelError, CodeIntelligencePort, DocumentSyncPort, NavigationPort, PrepareRenameResult,
-    RenameNavigationError,
-};
 use extension_protocol::messages::{
     PathRenameError, PathRenamePlanningRequest, SafeDeleteSemanticOutcome,
     SafeDeleteSemanticRequest,
@@ -60,6 +56,7 @@ use extension_protocol::{TypeHierarchyQuery, TypeHierarchyResult};
 ///
 /// Object-safe: confirmed — 14c already uses `Arc<dyn CodeIntelligencePort>` in
 /// `main.rs`, so adding three non-generic methods keeps the vtable valid.
+#[allow(dead_code)]
 pub trait PooledSession:
     CodeIntelligencePort + NavigationPort + DocumentSyncPort + Send + Sync
 {
@@ -121,7 +118,7 @@ pub trait PooledSession:
         path: &RelativePath,
         text: &str,
         position: Position,
-    ) -> Result<Vec<core_engine::domain::code_intel::Location>, LspSessionError> {
+    ) -> Result<Vec<crate::local::Location>, LspSessionError> {
         self.definition(path, text, position)
             .map_err(code_intel_to_lsp_session_error)
     }
@@ -131,7 +128,7 @@ pub trait PooledSession:
         path: &RelativePath,
         text: &str,
         position: Position,
-    ) -> Result<Vec<core_engine::domain::code_intel::Location>, LspSessionError> {
+    ) -> Result<Vec<crate::local::Location>, LspSessionError> {
         self.references(path, text, position)
             .map_err(code_intel_to_lsp_session_error)
     }
@@ -141,7 +138,7 @@ pub trait PooledSession:
         path: &RelativePath,
         text: &str,
         position: Position,
-    ) -> Result<Vec<core_engine::domain::code_intel::Location>, LspSessionError> {
+    ) -> Result<Vec<crate::local::Location>, LspSessionError> {
         self.implementations(path, text, position)
             .map_err(code_intel_to_lsp_session_error)
     }
@@ -151,7 +148,7 @@ pub trait PooledSession:
         path: &RelativePath,
         text: &str,
         position: Position,
-    ) -> Result<Option<core_engine::domain::code_intel::Hover>, LspSessionError> {
+    ) -> Result<Option<crate::local::Hover>, LspSessionError> {
         self.hover(path, text, position)
             .map_err(code_intel_to_lsp_session_error)
     }
@@ -322,6 +319,14 @@ pub struct SessionPool {
 }
 
 impl SessionPool {
+    pub(crate) fn shutdown_all(&mut self) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.push_tx.take();
+    }
+
     /// One manifest can interest multiple language sessions, including sessions
     /// that do not serve the manifest's extension. Never spawn a server for a watch.
     pub(crate) fn watched_file_changed(&self, rel_path: &str, kind: lsp_types::FileChangeType) {
@@ -711,8 +716,8 @@ impl NavigationPort for SessionPool {
         &self,
         path: &RelativePath,
         text: &str,
-        position: core_engine::domain::code_intel::Position,
-    ) -> Result<Vec<core_engine::domain::code_intel::Location>, CodeIntelError> {
+        position: Position,
+    ) -> Result<Vec<crate::local::Location>, CodeIntelError> {
         self.definition_lsp(path, text, position)
             .map_err(lsp_session_to_code_intel_error)
     }
@@ -721,8 +726,8 @@ impl NavigationPort for SessionPool {
         &self,
         path: &RelativePath,
         text: &str,
-        position: core_engine::domain::code_intel::Position,
-    ) -> Result<Vec<core_engine::domain::code_intel::Location>, CodeIntelError> {
+        position: Position,
+    ) -> Result<Vec<crate::local::Location>, CodeIntelError> {
         self.implementations_lsp(path, text, position)
             .map_err(lsp_session_to_code_intel_error)
     }
@@ -731,8 +736,8 @@ impl NavigationPort for SessionPool {
         &self,
         path: &RelativePath,
         text: &str,
-        position: core_engine::domain::code_intel::Position,
-    ) -> Result<Vec<core_engine::domain::code_intel::Location>, CodeIntelError> {
+        position: Position,
+    ) -> Result<Vec<crate::local::Location>, CodeIntelError> {
         self.references_lsp(path, text, position)
             .map_err(lsp_session_to_code_intel_error)
     }
@@ -741,8 +746,8 @@ impl NavigationPort for SessionPool {
         &self,
         path: &RelativePath,
         text: &str,
-        position: core_engine::domain::code_intel::Position,
-    ) -> Result<Option<core_engine::domain::code_intel::Hover>, CodeIntelError> {
+        position: Position,
+    ) -> Result<Option<crate::local::Hover>, CodeIntelError> {
         self.hover_lsp(path, text, position)
             .map_err(lsp_session_to_code_intel_error)
     }
@@ -751,7 +756,7 @@ impl NavigationPort for SessionPool {
         &self,
         path: &RelativePath,
         text: &str,
-    ) -> Result<Vec<core_engine::domain::code_intel::Symbol>, CodeIntelError> {
+    ) -> Result<Vec<crate::local::Symbol>, CodeIntelError> {
         let lang = self
             .lang_for_path(path)
             .ok_or(CodeIntelError::Unsupported)?
@@ -766,7 +771,7 @@ impl NavigationPort for SessionPool {
         &self,
         path: &RelativePath,
         text: &str,
-        position: core_engine::domain::code_intel::Position,
+        position: Position,
     ) -> Result<PrepareRenameResult, RenameNavigationError> {
         self.prepare_rename_lsp(path, text, position)
             .map_err(lsp_session_to_rename_error)
@@ -797,7 +802,7 @@ impl SessionPool {
         path: &RelativePath,
         text: &str,
         position: Position,
-    ) -> Result<Vec<core_engine::domain::code_intel::Location>, LspSessionError> {
+    ) -> Result<Vec<crate::local::Location>, LspSessionError> {
         self.session_for_lsp(path)?
             .definition_lsp(path, text, position)
     }
@@ -807,7 +812,7 @@ impl SessionPool {
         path: &RelativePath,
         text: &str,
         position: Position,
-    ) -> Result<Vec<core_engine::domain::code_intel::Location>, LspSessionError> {
+    ) -> Result<Vec<crate::local::Location>, LspSessionError> {
         self.session_for_lsp(path)?
             .references_lsp(path, text, position)
     }
@@ -817,7 +822,7 @@ impl SessionPool {
         path: &RelativePath,
         text: &str,
         position: Position,
-    ) -> Result<Vec<core_engine::domain::code_intel::Location>, LspSessionError> {
+    ) -> Result<Vec<crate::local::Location>, LspSessionError> {
         self.session_for_lsp(path)?
             .implementations_lsp(path, text, position)
     }
@@ -827,10 +832,11 @@ impl SessionPool {
         path: &RelativePath,
         text: &str,
         position: Position,
-    ) -> Result<Option<core_engine::domain::code_intel::Hover>, LspSessionError> {
+    ) -> Result<Option<crate::local::Hover>, LspSessionError> {
         self.session_for_lsp(path)?.hover_lsp(path, text, position)
     }
 
+    #[allow(dead_code)]
     pub fn prepare_rename_lsp(
         &self,
         path: &RelativePath,
@@ -961,11 +967,9 @@ impl DocumentSyncPort for SessionPool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::local::{CodeIntelError, LspConfig, LspServerConfig, RelativePath};
     use crate::lsp_adapter::LspClientAdapter;
     use crate::lsp_adapter::decode::{WorkspaceEditDecodeError, decode_workspace_edit};
-    use core_engine::adapters::config::lsp::{LspConfig, LspServerConfig};
-    use core_engine::domain::RelativePath;
-    use core_engine::ports::CodeIntelError;
     use extension_protocol::messages::{
         PathMove, PathMoveKind, PathRenameErrorCode, PathRenameSemanticPolicy,
     };
@@ -1277,11 +1281,11 @@ pub(crate) mod tests {
         );
         assert_eq!(
             spans[0].base_hash.as_deref(),
-            Some(core_engine::domain::mutation::compute_content_version(b"bravo").as_str())
+            Some(crate::local::compute_content_version(b"bravo").as_str())
         );
         assert_eq!(
             spans[1].base_hash.as_deref(),
-            Some(core_engine::domain::mutation::compute_content_version(b"alpha").as_str())
+            Some(crate::local::compute_content_version(b"alpha").as_str())
         );
 
         let external: RawWorkspaceEdit = serde_json::from_value(serde_json::json!({
@@ -1317,7 +1321,7 @@ pub(crate) mod tests {
         prepare_rename_calls: AtomicUsize,
         rename_calls: AtomicUsize,
         canned_diags: Vec<Diagnostic>,
-        canned_implementations: Mutex<Vec<core_engine::domain::code_intel::Location>>,
+        canned_implementations: Mutex<Vec<crate::local::Location>>,
         canned_prepare_rename: Mutex<Result<PrepareRenameResult, RenameNavigationError>>,
         canned_rename: Mutex<Result<RawWorkspaceEdit, RenameNavigationError>>,
         opened_documents: Mutex<std::collections::HashSet<String>>,
@@ -1340,23 +1344,21 @@ pub(crate) mod tests {
                 prepare_rename_calls: AtomicUsize::new(0),
                 rename_calls: AtomicUsize::new(0),
                 canned_diags: vec![],
-                canned_implementations: Mutex::new(vec![
-                    core_engine::domain::code_intel::Location {
-                        path: RelativePath::new("src/impl.rs"),
-                        range: core_engine::domain::code_intel::Range {
-                            start: Position {
-                                line: 3,
-                                character: 1,
-                            },
-                            end: Position {
-                                line: 3,
-                                character: 5,
-                            },
+                canned_implementations: Mutex::new(vec![crate::local::Location {
+                    path: RelativePath::new("src/impl.rs"),
+                    range: crate::local::Range {
+                        start: Position {
+                            line: 3,
+                            character: 1,
+                        },
+                        end: Position {
+                            line: 3,
+                            character: 5,
                         },
                     },
-                ]),
+                }]),
                 canned_prepare_rename: Mutex::new(Ok(PrepareRenameResult {
-                    range: Some(core_engine::domain::code_intel::Range {
+                    range: Some(crate::local::Range {
                         start: Position {
                             line: 0,
                             character: 4,
@@ -1565,8 +1567,8 @@ pub(crate) mod tests {
             &self,
             _: &RelativePath,
             _: &str,
-            _: core_engine::domain::code_intel::Position,
-        ) -> Result<Vec<core_engine::domain::code_intel::Location>, CodeIntelError> {
+            _: crate::local::Position,
+        ) -> Result<Vec<crate::local::Location>, CodeIntelError> {
             Err(CodeIntelError::Unsupported)
         }
 
@@ -1574,8 +1576,8 @@ pub(crate) mod tests {
             &self,
             _: &RelativePath,
             _: &str,
-            _: core_engine::domain::code_intel::Position,
-        ) -> Result<Vec<core_engine::domain::code_intel::Location>, CodeIntelError> {
+            _: crate::local::Position,
+        ) -> Result<Vec<crate::local::Location>, CodeIntelError> {
             self.implementation_calls.fetch_add(1, Ordering::Relaxed);
             Ok(self.canned_implementations.lock().unwrap().clone())
         }
@@ -1584,8 +1586,8 @@ pub(crate) mod tests {
             &self,
             _: &RelativePath,
             _: &str,
-            _: core_engine::domain::code_intel::Position,
-        ) -> Result<Vec<core_engine::domain::code_intel::Location>, CodeIntelError> {
+            _: crate::local::Position,
+        ) -> Result<Vec<crate::local::Location>, CodeIntelError> {
             Err(CodeIntelError::Unsupported)
         }
 
@@ -1593,8 +1595,8 @@ pub(crate) mod tests {
             &self,
             _: &RelativePath,
             _: &str,
-            _: core_engine::domain::code_intel::Position,
-        ) -> Result<Option<core_engine::domain::code_intel::Hover>, CodeIntelError> {
+            _: crate::local::Position,
+        ) -> Result<Option<crate::local::Hover>, CodeIntelError> {
             Err(CodeIntelError::Unsupported)
         }
 
@@ -1602,7 +1604,7 @@ pub(crate) mod tests {
             &self,
             _: &RelativePath,
             _: &str,
-        ) -> Result<Vec<core_engine::domain::code_intel::Symbol>, CodeIntelError> {
+        ) -> Result<Vec<crate::local::Symbol>, CodeIntelError> {
             Err(CodeIntelError::Unsupported)
         }
 
@@ -1610,7 +1612,7 @@ pub(crate) mod tests {
             &self,
             _: &RelativePath,
             _: &str,
-            _: core_engine::domain::code_intel::Position,
+            _: crate::local::Position,
         ) -> Result<PrepareRenameResult, RenameNavigationError> {
             self.prepare_rename_calls.fetch_add(1, Ordering::Relaxed);
             self.canned_prepare_rename.lock().unwrap().clone()

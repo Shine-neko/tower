@@ -1286,22 +1286,24 @@ mod tests {
     #[test]
     fn rr_main_wiring_constructs_trace_store_runtime_and_passes_it_to_tool_dispatch() {
         let main_src = include_str!("main.rs");
+        let plugin_src = include_str!("lib.rs");
 
         assert!(
-            main_src.contains("let mut rr_runtime: Option<RrRuntime> = None;"),
-            "main.rs must keep rr runtime state beside debug sessions"
+            main_src.contains("extension_sdk::run(plugin)")
+                && main_src.contains("DebugPlugin::with_adapter_factory_builder"),
+            "main.rs must delegate lifecycle and framing to the SDK plugin runtime"
         );
         assert!(
-            main_src.contains(".map(TracePolicy::from_record_config)")
-                && main_src.contains("TraceStore::open(policy)")
-                && main_src.contains("*rr_runtime = parsed_traces.map(|store|")
-                && main_src.contains("RrRuntime::new_fixture(store)")
-                && main_src.contains("RrRuntime::new(store)"),
-            "initialize must build TracePolicy -> TraceStore -> RrRuntime from debug.record config"
+            plugin_src.contains("rr_runtime: Option<RrRuntime>")
+                && plugin_src.contains(".map(TracePolicy::from_record_config)")
+                && plugin_src.contains(".map(TraceStore::open)")
+                && plugin_src.contains("RrRuntime::new_fixture(store)")
+                && plugin_src.contains("RrRuntime::new(store)"),
+            "the plugin must build TracePolicy -> TraceStore -> RrRuntime from debug.record config"
         );
         assert!(
-            main_src.contains("rr_runtime.as_mut()"),
-            "invokeTool dispatch must receive mutable rr runtime state"
+            plugin_src.contains("self.rr_runtime.as_mut()"),
+            "plugin dispatch must receive mutable rr runtime state"
         );
     }
 

@@ -8,7 +8,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "extension_protocol",
- "extension_sidecar_harness",
+ "extension_sdk",
  "jiff",
  "regex",
  "reqwest",
@@ -83,6 +83,7 @@ name = "ast_extension"
 version = "0.1.0"
 dependencies = [
  "extension_protocol",
+ "extension_sdk",
  "postcard",
  "serde",
  "serde_json",
@@ -523,7 +524,7 @@ name = "debug_extension"
 version = "0.1.0"
 dependencies = [
  "extension_protocol",
- "extension_sidecar_harness",
+ "extension_sdk",
  "serde",
  "serde_json",
  "tempfile",
@@ -622,6 +623,7 @@ dependencies = [
 name = "extension_protocol"
 version = "0.1.0"
 dependencies = [
+ "extension_sdk",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -750,7 +752,7 @@ name = "fmt_extension"
 version = "0.1.0"
 dependencies = [
  "extension_protocol",
- "serde",
+ "extension_sdk",
  "serde_json",
 ]
 
@@ -1439,13 +1441,14 @@ dependencies = [
 name = "lint_extension"
 version = "0.1.0"
 dependencies = [
- "core_engine",
  "extension_protocol",
- "extension_sidecar_harness",
+ "extension_sdk",
  "regex",
  "rustix",
  "serde",
  "serde_json",
+ "sha2",
+ "toml",
 ]
 
 [[package]]
@@ -1498,15 +1501,16 @@ dependencies = [
 name = "lsp_extension"
 version = "0.1.0"
 dependencies = [
- "core_engine",
  "extension_protocol",
- "extension_sidecar_harness",
+ "extension_sdk",
  "fixture_lsp_server",
  "globset",
+ "ignore",
  "lsp-types",
  "rustix",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "toml",
  "url",
@@ -2252,9 +2256,8 @@ dependencies = [
 name = "semantic_context_extension"
 version = "0.1.0"
 dependencies = [
- "core_engine",
  "extension_protocol",
- "extension_sidecar_harness",
+ "extension_sdk",
  "reqwest",
  "rusqlite",
  "serde",

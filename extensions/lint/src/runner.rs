@@ -10,11 +10,10 @@ use std::time::{Duration, Instant};
 #[cfg(not(unix))]
 compile_error!("lint command process-tree supervision requires a Unix host");
 
-use core_engine::adapters::config::lint::{ParserFormat, TargetMode};
 use extension_protocol::TimeoutDetail;
 use rustix::process::{Pid, Signal, kill_process_group};
 
-use crate::config::RunnerLintConfig;
+use crate::config::{ParserFormat, RunnerLintConfig, TargetMode};
 use crate::diagnostics::LintDiagnostic;
 use crate::fixes::LintFix;
 use crate::parsers::{ParserError, extract_linter_fixes, parse_linter_output};
@@ -45,13 +44,37 @@ pub struct RunFixOutcome {
     pub fixes: Vec<LintFix>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum LintToolError {
     MissingBinary { command: String },
     UnparseableOutput,
     NonzeroExit { code: Option<i32> },
     Timeout { detail: TimeoutDetail },
     InvalidConfig(String),
+}
+
+impl std::fmt::Debug for LintToolError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingBinary { .. } => formatter
+                .debug_struct("MissingBinary")
+                .field("command", &"<redacted>")
+                .finish(),
+            Self::UnparseableOutput => formatter.write_str("UnparseableOutput"),
+            Self::NonzeroExit { code } => formatter
+                .debug_struct("NonzeroExit")
+                .field("code", code)
+                .finish(),
+            Self::Timeout { detail } => formatter
+                .debug_struct("Timeout")
+                .field("detail", detail)
+                .finish(),
+            Self::InvalidConfig(message) => formatter
+                .debug_tuple("InvalidConfig")
+                .field(message)
+                .finish(),
+        }
+    }
 }
 
 impl LintToolError {
@@ -545,8 +568,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-    use core_engine::adapters::config::lint::{LintCommandConfig, ParserFormat, TargetMode};
-    use core_engine::domain::code_intel::Severity;
+    use crate::config::{LintCommandConfig, ParserFormat, TargetMode};
+    use crate::diagnostics::Severity;
     use extension_protocol::TimeoutDetail;
 
     static NEXT_TEMP_ID: AtomicUsize = AtomicUsize::new(0);
@@ -689,7 +712,7 @@ mod tests {
             source: Some("cargo-check".to_owned()),
         };
 
-        let runner_config = RunnerLintConfig::from(&host_config);
+        let runner_config = host_config.clone();
 
         assert_eq!(runner_config.command, host_config.command);
         assert_eq!(runner_config.timeout_secs, host_config.timeout_secs);
@@ -714,7 +737,7 @@ mod tests {
             source: None,
         };
 
-        assert_eq!(RunnerLintConfig::from(&host_config).timeout_secs, None);
+        assert_eq!(host_config.timeout_secs, None);
     }
 
     #[test]
@@ -904,6 +927,9 @@ mod tests {
             }
         );
         assert_eq!(error.code(), "lint_missing_binary");
+        let debug = format!("{error:?}");
+        assert_eq!(debug, "MissingBinary { command: \"<redacted>\" }");
+        assert!(!debug.contains(&config.command));
     }
 
     #[test]

@@ -12,7 +12,7 @@
 
 #![forbid(unsafe_code)]
 
-use core_engine::domain::code_intel::Position;
+use crate::local::Position;
 
 use crate::lsp_adapter::decode::WorkspaceEditDecodeError;
 

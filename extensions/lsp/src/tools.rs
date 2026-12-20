@@ -7,30 +7,29 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fmt;
-use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use core_engine::domain::RelativePath;
-use core_engine::domain::code_intel::{Diagnostic, Hover, Location, Position, Severity};
+use crate::local::{Diagnostic, Hover, Location, Position, RelativePath, Severity};
 use extension_protocol::messages::{
     PathRenameError, PathRenameErrorCode, PathRenamePlan, PathRenamePlanningRequest,
     PathRenamePlanningResult, SafeDeleteSemanticOutcome, SafeDeleteSemanticRequest,
 };
 use extension_protocol::{
-    HostCall, LspImplementationRequest, LspImplementationResult, LspOperation, LspOutcome,
-    LspOutcomeCode, LspOutcomePhase, LspOutcomeStatus, RenameError, RenameErrorCode, RenamePreview,
-    RenameRequest, RenameResult, TypeHierarchyQuery, TypeHierarchyResult,
-    WorkspaceApplyEditsRequest, WorkspaceApplyEditsResult,
+    LspImplementationRequest, LspImplementationResult, LspOperation, LspOutcome, LspOutcomeCode,
+    LspOutcomePhase, LspOutcomeStatus, RenameError, RenameErrorCode, RenamePreview, RenameRequest,
+    RenameResult, TypeHierarchyQuery, TypeHierarchyResult, WorkspaceApplyEditsRequest,
+    WorkspaceApplyEditsResult, WorkspaceReadFailure, WorkspaceReadResult,
 };
+use extension_sdk::HostContext;
 use serde_json::{Value, json};
 
+#[cfg(test)]
+use crate::legacy_dispatch::{dispatch, read_file};
 use crate::lsp_adapter::LspSessionError;
 use crate::lsp_adapter::decode::WorkspaceEditDecodeError;
-use crate::protocol::{self, HostCallIdAllocator, QueuedFrame};
 use crate::session::LspSessionPool;
 
 #[derive(Debug)]
@@ -146,60 +145,82 @@ fn timeout_detail(operation: LspOperation, budget: Duration) -> extension_protoc
     }
 }
 
-/// Dispatch an `invokeTool` call to the appropriate LSP tool.
-#[allow(clippy::too_many_arguments)]
-pub fn dispatch<W, R>(
+pub(crate) trait ToolHost {
+    fn read_file(&mut self, path: &str) -> Result<String, String>;
+    fn request_apply_edits(
+        &mut self,
+        request: WorkspaceApplyEditsRequest,
+    ) -> Result<WorkspaceApplyEditsResult, String>;
+    fn log(&mut self, level: &str, message: &str);
+}
+
+#[allow(dead_code)]
+struct HostContextFacade<'a>(&'a mut dyn HostContext);
+
+impl ToolHost for HostContextFacade<'_> {
+    fn read_file(&mut self, path: &str) -> Result<String, String> {
+        match self.0.read_file(path) {
+            Ok(WorkspaceReadResult::Ok { content }) => Ok(content),
+            Ok(WorkspaceReadResult::Error {
+                kind: WorkspaceReadFailure::InvalidPath,
+            }) => Err("workspace path resolves outside the workspace".to_owned()),
+            Ok(WorkspaceReadResult::Error { .. }) | Err(_) => Err("host read failed".to_owned()),
+        }
+    }
+
+    fn request_apply_edits(
+        &mut self,
+        request: WorkspaceApplyEditsRequest,
+    ) -> Result<WorkspaceApplyEditsResult, String> {
+        self.0
+            .request_apply_edits(request)
+            .map_err(|_| "host edit request failed".to_owned())
+    }
+
+    fn log(&mut self, level: &str, message: &str) {
+        let _ = self.0.log(level, message);
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn dispatch_with_host(
     name: &str,
     params: Value,
     pool: &mut LspSessionPool,
     workspace_root: &PathBuf,
-    out: &Arc<Mutex<W>>,
-    lines: &mut R,
-    next_id: &mut HostCallIdAllocator,
-    deferred: &mut VecDeque<QueuedFrame>,
-) -> Result<Value, ToolDispatchError>
-where
-    W: Write,
-    R: Iterator<Item = Result<String, std::io::Error>>,
-{
+    host: &mut dyn HostContext,
+) -> Result<Value, ToolDispatchError> {
+    let mut host = HostContextFacade(host);
+    dispatch_with_facade(name, params, pool, workspace_root, &mut host)
+}
+
+pub(crate) fn dispatch_with_facade(
+    name: &str,
+    params: Value,
+    pool: &mut LspSessionPool,
+    workspace_root: &PathBuf,
+    host: &mut dyn ToolHost,
+) -> Result<Value, ToolDispatchError> {
     match name {
-        "diagnostics" => diagnostics(params, pool, workspace_root, out, lines, next_id, deferred),
-        "definition" => definition(params, pool, workspace_root, out, lines, next_id, deferred),
-        "references" => references(params, pool, workspace_root, out, lines, next_id, deferred),
-        "hover" => hover(params, pool, workspace_root, out, lines, next_id, deferred),
-        "implementations" => {
-            implementations(params, pool, workspace_root, out, lines, next_id, deferred)
-        }
-        "type_hierarchy" => {
-            type_hierarchy(params, pool, workspace_root, out, lines, next_id, deferred)
-        }
-        "rename" => {
-            rename(params, pool, workspace_root, out, lines, next_id, deferred).map_err(Into::into)
-        }
-        "plan_path_rename" => {
-            plan_path_rename(params, pool, workspace_root, out, lines, next_id, deferred)
-        }
-        "plan_safe_delete" => {
-            plan_safe_delete(params, pool, workspace_root, out, lines, next_id, deferred)
-        }
+        "diagnostics" => diagnostics(params, pool, workspace_root, host),
+        "definition" => definition(params, pool, workspace_root, host),
+        "references" => references(params, pool, workspace_root, host),
+        "hover" => hover(params, pool, workspace_root, host),
+        "implementations" => implementations(params, pool, workspace_root, host),
+        "type_hierarchy" => type_hierarchy(params, pool, workspace_root, host),
+        "rename" => rename(params, pool, workspace_root, host).map_err(Into::into),
+        "plan_path_rename" => plan_path_rename(params, pool, workspace_root, host),
+        "plan_safe_delete" => plan_safe_delete(params, pool, workspace_root, host),
         other => Err(format!("unknown LSP tool: {other}").into()),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn plan_safe_delete<W, R>(
+fn plan_safe_delete(
     params: Value,
     pool: &mut LspSessionPool,
     _workspace_root: &std::path::Path,
-    out: &Arc<Mutex<W>>,
-    lines: &mut R,
-    next_id: &mut HostCallIdAllocator,
-    deferred: &mut VecDeque<QueuedFrame>,
-) -> Result<Value, ToolDispatchError>
-where
-    W: Write,
-    R: Iterator<Item = Result<String, std::io::Error>>,
-{
+    host: &mut dyn ToolHost,
+) -> Result<Value, ToolDispatchError> {
     let request: SafeDeleteSemanticRequest = serde_json::from_value(params).map_err(|_| {
         ToolDispatchError::InvalidParams(
             "invalid_params: plan_safe_delete params must match SafeDeleteSemanticRequest"
@@ -212,14 +233,13 @@ where
         if let Some(content) = content_cache.get(&normalized_path) {
             return Ok(content.clone());
         }
-        let content =
-            read_file(&normalized_path, out, lines, next_id, deferred).map_err(|error| {
-                if error == "workspace path resolves outside the workspace" {
-                    LspSessionError::WorkspaceExternal
-                } else {
-                    LspSessionError::Backend(LspOutcomeCode::ServerError)
-                }
-            })?;
+        let content = host.read_file(&normalized_path).map_err(|error| {
+            if error == "workspace path resolves outside the workspace" {
+                LspSessionError::WorkspaceExternal
+            } else {
+                LspSessionError::Backend(LspOutcomeCode::ServerError)
+            }
+        })?;
         content_cache.insert(normalized_path, content.clone());
         Ok(content)
     };
@@ -280,20 +300,12 @@ fn normalize_safe_delete_pool_error(error: LspSessionError) -> SafeDeleteSemanti
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn plan_path_rename<W, R>(
+fn plan_path_rename(
     params: Value,
     pool: &mut LspSessionPool,
     _workspace_root: &PathBuf,
-    out: &Arc<Mutex<W>>,
-    lines: &mut R,
-    next_id: &mut HostCallIdAllocator,
-    deferred: &mut VecDeque<QueuedFrame>,
-) -> Result<Value, ToolDispatchError>
-where
-    W: Write,
-    R: Iterator<Item = Result<String, std::io::Error>>,
-{
+    host: &mut dyn ToolHost,
+) -> Result<Value, ToolDispatchError> {
     let request: PathRenamePlanningRequest = serde_json::from_value(params).map_err(|_| {
         ToolDispatchError::InvalidParams(
             "invalid_params: plan_path_rename params must match PathRenamePlanningRequest"
@@ -308,12 +320,12 @@ where
                 if let Some(text) = resolved.get(path) {
                     return Ok(text.clone());
                 }
-                let text = read_file(path, out, lines, next_id, deferred).map_err(|_| {
-                    WorkspaceEditDecodeError::UnreadableFile {
-                        path: path.to_owned(),
-                        message: "workspace file could not be read".to_owned(),
-                    }
-                })?;
+                let text =
+                    host.read_file(path)
+                        .map_err(|_| WorkspaceEditDecodeError::UnreadableFile {
+                            path: path.to_owned(),
+                            message: "workspace file could not be read".to_owned(),
+                        })?;
                 resolved.insert(path.to_owned(), text.clone());
                 Ok(text)
             }) {
@@ -338,7 +350,7 @@ where
     };
 
     if result.error.is_some() {
-        protocol::send_log(out, next_id, "warn", "LSP path-rename planning failed");
+        host.log("warn", "LSP path-rename planning failed");
     }
     serde_json::to_value(result).map_err(|error| error.to_string().into())
 }
@@ -359,31 +371,6 @@ fn path_rename_decode_error(error: WorkspaceEditDecodeError) -> PathRenameError 
             "Semantic planning failed"
         }
         .to_owned(),
-    }
-}
-
-/// Read file content via the `workspace/readFile` HostCall.
-fn read_file<W, R>(
-    path: &str,
-    out: &Arc<Mutex<W>>,
-    lines: &mut R,
-    next_id: &mut HostCallIdAllocator,
-    deferred: &mut VecDeque<QueuedFrame>,
-) -> Result<String, String>
-where
-    W: Write,
-    R: Iterator<Item = Result<String, std::io::Error>>,
-{
-    let call = HostCall::ReadFile {
-        path: path.to_owned(),
-        strict: None,
-    };
-    let raw = protocol::host_call(out, lines, next_id, "workspace/readFile", &call, deferred)?;
-    match raw {
-        Value::String(s) => Ok(s),
-        other => Err(format!(
-            "workspace/readFile returned unexpected value: {other}"
-        )),
     }
 }
 
@@ -429,20 +416,12 @@ fn hover_to_json(h: &Hover) -> Value {
 }
 
 /// `diagnostics` tool: check a file and return diagnostics.
-#[allow(clippy::too_many_arguments)]
-fn diagnostics<W, R>(
+fn diagnostics(
     params: Value,
     pool: &mut LspSessionPool,
     _workspace_root: &PathBuf,
-    out: &Arc<Mutex<W>>,
-    lines: &mut R,
-    next_id: &mut HostCallIdAllocator,
-    deferred: &mut VecDeque<QueuedFrame>,
-) -> Result<Value, ToolDispatchError>
-where
-    W: Write,
-    R: Iterator<Item = Result<String, std::io::Error>>,
-{
+    host: &mut dyn ToolHost,
+) -> Result<Value, ToolDispatchError> {
     let path = params
         .get("path")
         .and_then(Value::as_str)
@@ -458,7 +437,7 @@ where
         return Ok(json!({ "supported": false, "diagnostics": [], "outcome": outcome }));
     }
 
-    let text = read_file(path, out, lines, next_id, deferred)?;
+    let text = host.read_file(path)?;
 
     match pool.check(&rel, &text) {
         Ok(diags) => {
@@ -492,32 +471,30 @@ where
 }
 
 /// `definition` tool: go to definition at a given position.
-#[allow(clippy::too_many_arguments)]
-fn definition<W, R>(
+fn definition(
     params: Value,
     pool: &mut LspSessionPool,
     _workspace_root: &PathBuf,
-    out: &Arc<Mutex<W>>,
-    lines: &mut R,
-    next_id: &mut HostCallIdAllocator,
-    deferred: &mut VecDeque<QueuedFrame>,
-) -> Result<Value, ToolDispatchError>
-where
-    W: Write,
-    R: Iterator<Item = Result<String, std::io::Error>>,
-{
+    host: &mut dyn ToolHost,
+) -> Result<Value, ToolDispatchError> {
     let path = params
         .get("path")
         .and_then(Value::as_str)
         .ok_or_else(|| "missing 'path' parameter".to_owned())?;
-    let line = params
-        .get("line")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| "missing 'line' parameter".to_owned())? as u32;
-    let character = params
-        .get("character")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| "missing 'character' parameter".to_owned())? as u32;
+    let line = u32::try_from(
+        params
+            .get("line")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "missing 'line' parameter".to_owned())?,
+    )
+    .map_err(|_| ToolDispatchError::InvalidParams("invalid 'line' parameter".to_owned()))?;
+    let character = u32::try_from(
+        params
+            .get("character")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "missing 'character' parameter".to_owned())?,
+    )
+    .map_err(|_| ToolDispatchError::InvalidParams("invalid 'character' parameter".to_owned()))?;
 
     let rel = RelativePath::new(path);
     if !pool.serves(&rel) {
@@ -529,7 +506,7 @@ where
         return Ok(json!({ "supported": false, "locations": [], "outcome": outcome }));
     }
 
-    let text = read_file(path, out, lines, next_id, deferred)?;
+    let text = host.read_file(path)?;
     let pos = Position { line, character };
 
     match pool.definition(&rel, &text, pos) {
@@ -554,32 +531,30 @@ where
 }
 
 /// `references` tool: find references at a given position.
-#[allow(clippy::too_many_arguments)]
-fn references<W, R>(
+fn references(
     params: Value,
     pool: &mut LspSessionPool,
     _workspace_root: &PathBuf,
-    out: &Arc<Mutex<W>>,
-    lines: &mut R,
-    next_id: &mut HostCallIdAllocator,
-    deferred: &mut VecDeque<QueuedFrame>,
-) -> Result<Value, ToolDispatchError>
-where
-    W: Write,
-    R: Iterator<Item = Result<String, std::io::Error>>,
-{
+    host: &mut dyn ToolHost,
+) -> Result<Value, ToolDispatchError> {
     let path = params
         .get("path")
         .and_then(Value::as_str)
         .ok_or_else(|| "missing 'path' parameter".to_owned())?;
-    let line = params
-        .get("line")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| "missing 'line' parameter".to_owned())? as u32;
-    let character = params
-        .get("character")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| "missing 'character' parameter".to_owned())? as u32;
+    let line = u32::try_from(
+        params
+            .get("line")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "missing 'line' parameter".to_owned())?,
+    )
+    .map_err(|_| ToolDispatchError::InvalidParams("invalid 'line' parameter".to_owned()))?;
+    let character = u32::try_from(
+        params
+            .get("character")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "missing 'character' parameter".to_owned())?,
+    )
+    .map_err(|_| ToolDispatchError::InvalidParams("invalid 'character' parameter".to_owned()))?;
 
     let rel = RelativePath::new(path);
     if !pool.serves(&rel) {
@@ -591,7 +566,7 @@ where
         return Ok(json!({ "supported": false, "locations": [], "outcome": outcome }));
     }
 
-    let text = read_file(path, out, lines, next_id, deferred)?;
+    let text = host.read_file(path)?;
     let pos = Position { line, character };
 
     match pool.references(&rel, &text, pos) {
@@ -616,32 +591,30 @@ where
 }
 
 /// `hover` tool: return hover information at a given position.
-#[allow(clippy::too_many_arguments)]
-fn hover<W, R>(
+fn hover(
     params: Value,
     pool: &mut LspSessionPool,
     _workspace_root: &PathBuf,
-    out: &Arc<Mutex<W>>,
-    lines: &mut R,
-    next_id: &mut HostCallIdAllocator,
-    deferred: &mut VecDeque<QueuedFrame>,
-) -> Result<Value, ToolDispatchError>
-where
-    W: Write,
-    R: Iterator<Item = Result<String, std::io::Error>>,
-{
+    host: &mut dyn ToolHost,
+) -> Result<Value, ToolDispatchError> {
     let path = params
         .get("path")
         .and_then(Value::as_str)
         .ok_or_else(|| "missing 'path' parameter".to_owned())?;
-    let line = params
-        .get("line")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| "missing 'line' parameter".to_owned())? as u32;
-    let character = params
-        .get("character")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| "missing 'character' parameter".to_owned())? as u32;
+    let line = u32::try_from(
+        params
+            .get("line")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "missing 'line' parameter".to_owned())?,
+    )
+    .map_err(|_| ToolDispatchError::InvalidParams("invalid 'line' parameter".to_owned()))?;
+    let character = u32::try_from(
+        params
+            .get("character")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "missing 'character' parameter".to_owned())?,
+    )
+    .map_err(|_| ToolDispatchError::InvalidParams("invalid 'character' parameter".to_owned()))?;
 
     let rel = RelativePath::new(path);
     if !pool.serves(&rel) {
@@ -653,7 +626,7 @@ where
         return Ok(json!({ "supported": false, "hover": null, "outcome": outcome }));
     }
 
-    let text = read_file(path, out, lines, next_id, deferred)?;
+    let text = host.read_file(path)?;
     let pos = Position { line, character };
 
     match pool.hover(&rel, &text, pos) {
@@ -675,20 +648,12 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn implementations<W, R>(
+fn implementations(
     params: Value,
     pool: &mut LspSessionPool,
     _workspace_root: &PathBuf,
-    out: &Arc<Mutex<W>>,
-    lines: &mut R,
-    next_id: &mut HostCallIdAllocator,
-    deferred: &mut VecDeque<QueuedFrame>,
-) -> Result<Value, ToolDispatchError>
-where
-    W: Write,
-    R: Iterator<Item = Result<String, std::io::Error>>,
-{
+    host: &mut dyn ToolHost,
+) -> Result<Value, ToolDispatchError> {
     let request: LspImplementationRequest =
         serde_json::from_value(params).map_err(|e| format!("bad LspImplementationRequest: {e}"))?;
     let rel = RelativePath::new(&request.path);
@@ -705,7 +670,7 @@ where
         .map_err(|error| error.to_string().into());
     }
 
-    let text = read_file(&request.path, out, lines, next_id, deferred)?;
+    let text = host.read_file(&request.path)?;
     let position = Position {
         line: request.line,
         character: request.character,
@@ -753,20 +718,12 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn type_hierarchy<W, R>(
+fn type_hierarchy(
     params: Value,
     pool: &mut LspSessionPool,
     _workspace_root: &PathBuf,
-    out: &Arc<Mutex<W>>,
-    lines: &mut R,
-    next_id: &mut HostCallIdAllocator,
-    deferred: &mut VecDeque<QueuedFrame>,
-) -> Result<Value, ToolDispatchError>
-where
-    W: Write,
-    R: Iterator<Item = Result<String, std::io::Error>>,
-{
+    host: &mut dyn ToolHost,
+) -> Result<Value, ToolDispatchError> {
     let query: TypeHierarchyQuery = serde_json::from_value(params)
         .map_err(|error| format!("bad TypeHierarchyQuery: {error}"))?;
     let rel = RelativePath::new(&query.path);
@@ -778,7 +735,7 @@ where
         ));
     }
 
-    let text = read_file(&query.path, out, lines, next_id, deferred)?;
+    let text = host.read_file(&query.path)?;
     match pool.type_hierarchy(&query, &text) {
         Ok(result) => serde_json::to_value(result).map_err(|error| error.to_string().into()),
         Err(LspSessionError::Unconfigured) => {
@@ -810,20 +767,12 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn rename<W, R>(
+fn rename(
     params: Value,
     pool: &mut LspSessionPool,
     _workspace_root: &PathBuf,
-    out: &Arc<Mutex<W>>,
-    lines: &mut R,
-    next_id: &mut HostCallIdAllocator,
-    deferred: &mut VecDeque<QueuedFrame>,
-) -> Result<Value, String>
-where
-    W: Write,
-    R: Iterator<Item = Result<String, std::io::Error>>,
-{
+    host: &mut dyn ToolHost,
+) -> Result<Value, String> {
     let request: RenameRequest =
         serde_json::from_value(params).map_err(|e| format!("bad RenameRequest: {e}"))?;
     let rel = RelativePath::new(&request.path);
@@ -835,7 +784,7 @@ where
         );
     }
 
-    let text = read_file(&request.path, out, lines, next_id, deferred)?;
+    let text = host.read_file(&request.path)?;
     let position = Position {
         line: request.line,
         character: request.character,
@@ -853,12 +802,12 @@ where
         if let Some(text) = text_cache.get(path) {
             return Ok(text.clone());
         }
-        let text = read_file(path, out, lines, next_id, deferred).map_err(|message| {
-            WorkspaceEditDecodeError::UnreadableFile {
-                path: path.to_owned(),
-                message,
-            }
-        })?;
+        let text =
+            host.read_file(path)
+                .map_err(|message| WorkspaceEditDecodeError::UnreadableFile {
+                    path: path.to_owned(),
+                    message,
+                })?;
         text_cache.insert(path.to_owned(), text.clone());
         Ok(text)
     }) {
@@ -871,17 +820,7 @@ where
         edits: spans.clone(),
         dry_run: Some(dry_run),
     };
-    let value = protocol::host_call_value(
-        out,
-        lines,
-        next_id,
-        "workspace/applyEdits",
-        serde_json::to_value(apply_request)
-            .map_err(|e| format!("serialize WorkspaceApplyEditsRequest failed: {e}"))?,
-        deferred,
-    )?;
-    let apply_result = serde_json::from_value::<WorkspaceApplyEditsResult>(value)
-        .map_err(|e| format!("malformed workspace/applyEdits response: {e}"))?;
+    let apply_result = host.request_apply_edits(apply_request)?;
 
     if dry_run {
         serde_json::to_value(RenamePreview {
@@ -1061,19 +1000,22 @@ fn optional_combined_preview(result: &WorkspaceApplyEditsResult) -> Option<Strin
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
-    use std::io::BufRead;
+    use std::io::{BufRead, Write};
     use std::process::{Command, Stdio};
     use std::sync::{Arc, Mutex};
 
     use std::collections::BTreeMap;
     use std::path::Path;
 
-    use core_engine::adapters::config::lsp::{LspConfig, LspServerConfig};
-    use core_engine::domain::code_intel::Range;
-    use core_engine::ports::{
+    use crate::local::{
         CodeIntelError, CodeIntelligencePort, DocumentSyncPort, NavigationPort,
         PrepareRenameResult, RenameNavigationError,
     };
+    use crate::local::{LspConfig, LspServerConfig, Range};
+    use extension_sdk::Plugin as _;
+
+    use crate::legacy_dispatch::{self as legacy_transport, HostCallIdAllocator, QueuedFrame};
+    use crate::protocol;
 
     use super::*;
 
@@ -1114,7 +1056,7 @@ mod tests {
             ))
         }
 
-        fn diagnostics_for(&self, _: &str) -> Vec<core_engine::domain::code_intel::Diagnostic> {
+        fn diagnostics_for(&self, _: &str) -> Vec<Diagnostic> {
             Vec::new()
         }
 
@@ -1183,7 +1125,7 @@ mod tests {
             &self,
             _: &RelativePath,
             _: &str,
-        ) -> Result<Vec<core_engine::domain::code_intel::Symbol>, CodeIntelError> {
+        ) -> Result<Vec<crate::local::Symbol>, CodeIntelError> {
             Err(CodeIntelError::Unsupported)
         }
         fn prepare_rename(
@@ -1313,8 +1255,10 @@ mod tests {
             json!(["none", "best_effort", "required"])
         );
         assert!(
-            include_str!("main.rs").contains("name: \"plan_path_rename\".to_owned()"),
-            "initialize must advertise the same internal planning tool"
+            crate::LspPlugin::default()
+                .tool_bindings()
+                .contains(&"plan_path_rename"),
+            "the public plugin must bind the same internal planning tool"
         );
     }
 
@@ -1635,8 +1579,14 @@ mod tests {
             read_file("src/a.rs", &out, &mut lines, &mut ids, &mut deferred).unwrap(),
             "contents"
         );
-        assert_eq!(deferred.pop_front(), protocol::frame_from_envelope(first));
-        assert_eq!(deferred.pop_front(), protocol::frame_from_envelope(second));
+        assert_eq!(
+            deferred.pop_front(),
+            legacy_transport::frame_from_envelope(first)
+        );
+        assert_eq!(
+            deferred.pop_front(),
+            legacy_transport::frame_from_envelope(second)
+        );
         assert!(deferred.is_empty());
     }
 
@@ -2230,22 +2180,13 @@ mod tests {
             LspOutcomeCode::CapabilityUnavailable,
             "src/main.rs".to_owned(),
         );
-        let out = Arc::new(Mutex::new(Vec::<u8>::new()));
-
-        protocol::send_read_only_outcome_error(&out, &Some(json!(41)), outcome.clone(), Vec::new());
-
-        let bytes = out.lock().expect("output lock").clone();
-        let envelope: Value = serde_json::from_slice(&bytes).expect("JSON-RPC error envelope");
+        let error = protocol::read_only_outcome_error(outcome.clone(), Vec::new());
         assert_eq!(
-            envelope,
+            serde_json::to_value(error).expect("protocol error must serialize"),
             json!({
-                "jsonrpc": "2.0",
-                "id": 41,
-                "error": {
-                    "code": -32000,
-                    "message": outcome.message,
-                    "data": { "outcome": outcome }
-                }
+                "code": -32000,
+                "message": outcome.message,
+                "data": { "outcome": outcome }
             })
         );
     }
@@ -2253,7 +2194,7 @@ mod tests {
     #[test]
     fn f008_error_envelope_success_and_legacy_controls_are_unchanged() {
         let success_out = Arc::new(Mutex::new(Vec::<u8>::new()));
-        protocol::send_response(
+        legacy_transport::send_response(
             &success_out,
             &Some(json!(7)),
             &extension_protocol::Response::ToolResult(json!({ "supported": true })),
@@ -2264,7 +2205,7 @@ mod tests {
         assert_eq!(success["result"]["type"], "ToolResult");
 
         let legacy_out = Arc::new(Mutex::new(Vec::<u8>::new()));
-        protocol::send_error(&legacy_out, &Some(json!(8)), -32000, "legacy failure");
+        legacy_transport::send_error(&legacy_out, &Some(json!(8)), -32000, "legacy failure");
         let legacy: Value =
             serde_json::from_slice(&legacy_out.lock().expect("legacy output lock").clone())
                 .expect("legacy envelope");

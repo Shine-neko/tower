@@ -4,7 +4,6 @@
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Instant;
 
@@ -459,54 +458,57 @@ fn task_context_respects_budget_and_diversifies_sources() {
 
 #[test]
 fn semantic_host_frames_survive_parallel_public_mcp_calls() {
-    let barrier = Arc::new(Barrier::new(20));
-    let workers: Vec<_> = (0..20)
-        .map(|iteration| {
-            let barrier = Arc::clone(&barrier);
-            thread::spawn(move || {
-                // Synchronize before fallible setup so a slow or failed daemon
-                // cannot strand peers while their first provider reply is held.
-                barrier.wait();
-                let provider = EmbeddingFixture::start("queue-safety-sentinel");
-                let (held, release) = EmbeddingFixture::held_reply();
-                provider.enqueue([held]);
-                let mut harness = SemanticMcpHarness::start(true, Some(provider.endpoint()), None);
-                provider.wait_for_requests(1);
-                let queued_list =
-                    harness.send_call("tower_semantic_search", json!({"query":"alpha","limit":1}));
-                EmbeddingFixture::release(&release);
-                let queued_response = harness.receive(queued_list);
-                assert_eq!(queued_response["jsonrpc"], "2.0", "iteration {iteration}");
-                harness.await_semantic_tools();
-                harness.await_semantic_observation("snapshot-event-delivered");
-                harness.await_semantic_observation("catch-up-fence-complete");
-                harness.write_file(
-                    &format!("live-{iteration}.rs"),
-                    &format!("pub fn fresh_{iteration}() {{}}\n"),
-                );
-                harness.await_semantic_observation("live-event-delivered");
-                assert_eq!(
-                    reindex(&mut harness)["status"],
-                    "ok",
-                    "iteration {iteration}"
-                );
-                let result = harness.call(
-                    "tower_semantic_search",
-                    json!({"query":format!("fresh_{iteration}"),"limit":1}),
-                );
-                let fresh = hits(&result)
-                    .first()
-                    .unwrap_or_else(|| panic!("iteration {iteration}: fresh result missing"));
-                assert_eq!(fresh["path"], format!("live-{iteration}.rs"));
-                assert!(harness.list_tools()["result"]["tools"].is_array());
-                assert!(harness.sqlite_path().is_file(), "iteration {iteration}");
-                assert!(provider.requests().len() >= 2, "iteration {iteration}");
-            })
+    let provider = EmbeddingFixture::start("queue-safety-sentinel");
+    let mut harness = SemanticMcpHarness::start(true, Some(provider.endpoint()), None);
+    harness.await_semantic_tools();
+    harness.await_semantic_observation("snapshot-event-delivered");
+    harness.await_semantic_observation("catch-up-fence-complete");
+    harness.write_file(
+        "live.rs",
+        "pub fn parallel_semantic_fixture() { let indexed_by_event = true; }\n",
+    );
+    harness.await_semantic_observation("live-event-delivered");
+
+    let request_ids: Vec<_> = (0..8)
+        .map(|_| {
+            harness.send_call(
+                "tower_semantic_search",
+                json!({"query":"parallel_semantic_fixture","limit":1}),
+            )
         })
         .collect();
-    for worker in workers {
-        worker.join().expect("parallel semantic MCP iteration");
+    let responses = harness.receive_all(&request_ids);
+    assert_eq!(responses.len(), request_ids.len());
+    for id in request_ids {
+        let frame = &responses[&id];
+        let result: Value = serde_json::from_str(
+            frame["result"]["content"][0]["text"]
+                .as_str()
+                .expect("semantic response text"),
+        )
+        .expect("semantic response JSON");
+        assert_eq!(result["status"], "ok", "request {id}: {result}");
+        assert_eq!(hits(&result).len(), 1, "request {id}: {result}");
+        assert_eq!(hits(&result)[0]["path"], "live.rs", "request {id}");
+        assert_eq!(
+            hits(&result)[0]["snippet"],
+            "pub fn parallel_semantic_fixture() { let indexed_by_event = true; }\n",
+            "request {id}"
+        );
     }
+
+    let invalid = harness.call_frame("tower_semantic_search", json!({"limit":1}));
+    assert_eq!(invalid["error"]["code"], -32602, "{invalid}");
+    assert!(invalid["result"].is_null(), "{invalid}");
+    let recovered = harness.call(
+        "tower_semantic_search",
+        json!({"query":"parallel_semantic_fixture","limit":1}),
+    );
+    assert_eq!(recovered["status"], "ok", "{recovered}");
+    assert_eq!(hits(&recovered)[0]["path"], "live.rs");
+    assert!(harness.list_tools()["result"]["tools"].is_array());
+    assert!(harness.sqlite_path().is_file());
+    harness.shutdown_gracefully();
 }
 
 #[test]

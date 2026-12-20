@@ -1,14 +1,62 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
 
 use extension_protocol::{
-    Capability, Event, PerFileEditResult, ProtocolError, WorkspaceApplyEditsError,
-    WorkspaceApplyEditsErrorCode, WorkspaceApplyEditsRequest, WorkspaceApplyEditsResult,
-    WorkspaceReadFailure, WorkspaceReadResult,
+    AgentMemoryGetRequest, AgentMemoryGetResult, AgentMemoryScanRequest, AgentMemoryScanResult,
+    AgentMemoryTransactionOutcome, AgentMemoryTransactionRequest, ApplyEditsHostCallTextEdit,
+    Capability, Event, HostCall, InitParams, PerFileEditResult, ProtocolError,
+    WorkspaceApplyEditsError, WorkspaceApplyEditsErrorCode, WorkspaceApplyEditsRequest,
+    WorkspaceApplyEditsResult, WorkspaceReadFailure, WorkspaceReadResult,
 };
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::{DescriptorError, HostCallError, HostContext, Plugin, PluginDescriptor, PluginError};
+use crate::{
+    DescriptorError, HostCallError, HostContext, NotificationSink, Plugin, PluginDescriptor,
+    PluginError,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum HostOperation {
+    ReadFile,
+    ListFiles,
+    IndexGet,
+    IndexPut,
+    RequestFormat,
+    RequestApplyEdits,
+    Log,
+    NotifyResourceUpdated,
+    AgentMemoryGet,
+    AgentMemoryScan,
+    AgentMemoryTransact,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum InMemoryHostResult {
+    ReadFile(WorkspaceReadResult),
+    ListFiles(Vec<String>),
+    IndexGet(Option<Vec<u8>>),
+    IndexPut,
+    RequestFormat(String),
+    RequestApplyEdits(WorkspaceApplyEditsResult),
+    Log,
+    NotifyResourceUpdated,
+    AgentMemoryGet(extension_protocol::AgentMemoryGetResult),
+    AgentMemoryScan(extension_protocol::AgentMemoryScanResult),
+    AgentMemoryTransact(extension_protocol::AgentMemoryTransactionOutcome),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecordedHostCall {
+    pub call: extension_protocol::HostCall,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum LifecycleObservation {
+    Initialized,
+    EventDelivered(Event),
+    Shutdown,
+}
 
 /// A pure, instance-local host for exercising extension handlers directly.
 ///
@@ -91,8 +139,12 @@ impl<P: Plugin> InMemoryTestHost<P> {
             context: InMemoryContext {
                 capabilities: capabilities.into_iter().collect(),
                 files: seeded_files,
+                index: HashMap::new(),
                 requested_paths: Vec::new(),
                 recorded_edits: Vec::new(),
+                recorded_calls: Vec::new(),
+                lifecycle: Vec::new(),
+                shared: Arc::new(Mutex::new(SharedContextState::default())),
             },
         })
     }
@@ -108,11 +160,61 @@ impl<P: Plugin> InMemoryTestHost<P> {
             });
         }
 
-        self.plugin.invoke_tool(name, params, &mut self.context)
+        let result = self.plugin.invoke_tool(name, params, &mut self.context);
+        self.synchronize_host_calls();
+        result
+    }
+
+    pub fn initialize(&mut self, params: InitParams) -> Result<(), PluginError> {
+        let result = self.plugin.initialize(&params, &mut self.context);
+        self.synchronize_host_calls();
+        result?;
+        self.context
+            .lifecycle
+            .push(LifecycleObservation::Initialized);
+        Ok(())
+    }
+
+    pub fn shutdown(&mut self) -> Result<(), PluginError> {
+        let result = self.plugin.shutdown(&mut self.context);
+        self.synchronize_host_calls();
+        result?;
+        self.context.lifecycle.push(LifecycleObservation::Shutdown);
+        Ok(())
+    }
+
+    pub fn seed_host_result(&mut self, result: InMemoryHostResult) {
+        self.context.shared_state().results.push_back(result);
+    }
+
+    pub fn inject_host_failure(&mut self, operation: HostOperation, error: HostCallError) {
+        self.context
+            .shared_state()
+            .failures
+            .push_back((operation, error));
+    }
+
+    pub fn recorded_host_calls(&self) -> &[RecordedHostCall] {
+        &self.context.recorded_calls
+    }
+
+    /// Moves resource notifications completed before this call into the ordered recorder.
+    pub fn synchronize_host_calls(&mut self) {
+        self.context.flush_pending_calls();
+    }
+
+    pub fn lifecycle_observations(&self) -> &[LifecycleObservation] {
+        &self.context.lifecycle
     }
 
     pub fn deliver_event(&mut self, event: Event) -> Result<(), PluginError> {
-        self.plugin.deliver_event(event, &mut self.context)
+        let result = self.plugin.deliver_event(event.clone(), &mut self.context);
+        self.synchronize_host_calls();
+        result?;
+        self.context
+            .lifecycle
+            .push(LifecycleObservation::EventDelivered(event));
+        Ok(())
     }
 
     pub fn requested_paths(&self) -> &[String] {
@@ -127,43 +229,127 @@ impl<P: Plugin> InMemoryTestHost<P> {
 struct InMemoryContext {
     capabilities: HashSet<Capability>,
     files: BTreeMap<String, String>,
+    index: HashMap<String, Vec<u8>>,
     requested_paths: Vec<String>,
     recorded_edits: Vec<WorkspaceApplyEditsRequest>,
+    recorded_calls: Vec<RecordedHostCall>,
+    lifecycle: Vec<LifecycleObservation>,
+    shared: Arc<Mutex<SharedContextState>>,
+}
+
+#[derive(Default)]
+struct SharedContextState {
+    results: VecDeque<InMemoryHostResult>,
+    failures: VecDeque<(HostOperation, HostCallError)>,
+    pending_calls: Vec<RecordedHostCall>,
+}
+
+impl InMemoryHostResult {
+    fn operation(&self) -> HostOperation {
+        match self {
+            Self::ReadFile(_) => HostOperation::ReadFile,
+            Self::ListFiles(_) => HostOperation::ListFiles,
+            Self::IndexGet(_) => HostOperation::IndexGet,
+            Self::IndexPut => HostOperation::IndexPut,
+            Self::RequestFormat(_) => HostOperation::RequestFormat,
+            Self::RequestApplyEdits(_) => HostOperation::RequestApplyEdits,
+            Self::Log => HostOperation::Log,
+            Self::NotifyResourceUpdated => HostOperation::NotifyResourceUpdated,
+            Self::AgentMemoryGet(_) => HostOperation::AgentMemoryGet,
+            Self::AgentMemoryScan(_) => HostOperation::AgentMemoryScan,
+            Self::AgentMemoryTransact(_) => HostOperation::AgentMemoryTransact,
+        }
+    }
+}
+
+impl InMemoryContext {
+    fn shared_state(&self) -> std::sync::MutexGuard<'_, SharedContextState> {
+        self.shared
+            .lock()
+            .expect("in-memory host state lock poisoned")
+    }
+
+    fn require(&self, capability: Capability) -> Result<(), HostCallError> {
+        if self.capabilities.contains(&capability) {
+            Ok(())
+        } else {
+            Err(HostCallError::CapabilityDenied { capability })
+        }
+    }
+
+    fn take_failure(&self, operation: HostOperation) -> Result<(), HostCallError> {
+        let mut state = self.shared_state();
+        if let Some(position) = state
+            .failures
+            .iter()
+            .position(|(queued, _)| *queued == operation)
+        {
+            let (_, error) = state
+                .failures
+                .remove(position)
+                .expect("located failure remains queued");
+            Err(error)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn take_result(&self, operation: HostOperation) -> Option<InMemoryHostResult> {
+        let mut state = self.shared_state();
+        let position = state
+            .results
+            .iter()
+            .position(|result| result.operation() == operation)?;
+        state.results.remove(position)
+    }
+
+    fn flush_pending_calls(&mut self) {
+        let mut state = self.shared_state();
+        let pending = std::mem::take(&mut state.pending_calls);
+        drop(state);
+        self.recorded_calls.extend(pending);
+    }
+
+    fn record(&mut self, call: HostCall) {
+        self.flush_pending_calls();
+        self.recorded_calls.push(RecordedHostCall { call });
+    }
 }
 
 impl HostContext for InMemoryContext {
     fn read_file(&mut self, path: &str) -> Result<WorkspaceReadResult, HostCallError> {
         self.requested_paths.push(path.to_owned());
-        if !self.capabilities.contains(&Capability::ReadFile) {
-            return Err(HostCallError::CapabilityDenied {
-                capability: Capability::ReadFile,
-            });
-        }
+        self.require(Capability::ReadFile)?;
         if validate_capability_path(path).is_err() {
             return Ok(WorkspaceReadResult::Error {
                 kind: WorkspaceReadFailure::InvalidPath,
             });
         }
+        self.take_failure(HostOperation::ReadFile)?;
 
-        Ok(match self.files.get(path) {
-            Some(content) => WorkspaceReadResult::Ok {
-                content: content.clone(),
+        let result = match self.take_result(HostOperation::ReadFile) {
+            Some(InMemoryHostResult::ReadFile(result)) => result,
+            _ => match self.files.get(path) {
+                Some(content) => WorkspaceReadResult::Ok {
+                    content: content.clone(),
+                },
+                None => WorkspaceReadResult::Error {
+                    kind: WorkspaceReadFailure::NotFound,
+                },
             },
-            None => WorkspaceReadResult::Error {
-                kind: WorkspaceReadFailure::NotFound,
-            },
-        })
+        };
+        self.record(HostCall::ReadFile {
+            path: path.to_owned(),
+            strict: Some(true),
+        });
+        Ok(result)
     }
 
     fn request_apply_edits(
         &mut self,
         request: WorkspaceApplyEditsRequest,
     ) -> Result<WorkspaceApplyEditsResult, HostCallError> {
-        if !self.capabilities.contains(&Capability::RequestApplyEdits) {
-            return Err(HostCallError::CapabilityDenied {
-                capability: Capability::RequestApplyEdits,
-            });
-        }
+        self.require(Capability::RequestApplyEdits)?;
 
         let mut per_file = Vec::<PerFileEditResult>::new();
         let mut path_indexes = HashMap::<String, usize>::new();
@@ -194,14 +380,217 @@ impl HostContext for InMemoryContext {
             });
         }
 
-        if !invalid {
-            self.recorded_edits.push(request);
+        if invalid {
+            return Ok(WorkspaceApplyEditsResult {
+                files_changed: 0,
+                per_file,
+            });
         }
-        Ok(WorkspaceApplyEditsResult {
-            files_changed: 0,
-            per_file,
-        })
+
+        self.take_failure(HostOperation::RequestApplyEdits)?;
+        let calls = apply_edits_host_calls(&request);
+        let result = match self.take_result(HostOperation::RequestApplyEdits) {
+            Some(InMemoryHostResult::RequestApplyEdits(result)) => result,
+            _ => WorkspaceApplyEditsResult {
+                files_changed: 0,
+                per_file,
+            },
+        };
+        self.recorded_edits.push(request);
+        for call in calls {
+            self.record(call);
+        }
+        Ok(result)
     }
+
+    fn list_files(&mut self) -> Result<Vec<String>, HostCallError> {
+        self.require(Capability::ListFiles)?;
+        self.take_failure(HostOperation::ListFiles)?;
+        let result = match self.take_result(HostOperation::ListFiles) {
+            Some(InMemoryHostResult::ListFiles(result)) => result,
+            _ => self.files.keys().cloned().collect(),
+        };
+        self.record(HostCall::ListFiles);
+        Ok(result)
+    }
+
+    fn index_get(&mut self, key: &str) -> Result<Option<Vec<u8>>, HostCallError> {
+        self.require(Capability::IndexGet)?;
+        self.take_failure(HostOperation::IndexGet)?;
+        let result = match self.take_result(HostOperation::IndexGet) {
+            Some(InMemoryHostResult::IndexGet(result)) => result,
+            _ => self.index.get(key).cloned(),
+        };
+        self.record(HostCall::IndexGet {
+            key: key.to_owned(),
+        });
+        Ok(result)
+    }
+
+    fn index_put(&mut self, key: &str, bytes: Vec<u8>) -> Result<(), HostCallError> {
+        self.require(Capability::IndexPut)?;
+        self.take_failure(HostOperation::IndexPut)?;
+        let seeded = matches!(
+            self.take_result(HostOperation::IndexPut),
+            Some(InMemoryHostResult::IndexPut)
+        );
+        if !seeded {
+            self.index.insert(key.to_owned(), bytes.clone());
+        }
+        self.record(HostCall::IndexPut {
+            key: key.to_owned(),
+            bytes,
+        });
+        Ok(())
+    }
+
+    fn request_format(&mut self, path: &str) -> Result<String, HostCallError> {
+        self.require(Capability::RequestFormat)?;
+        if validate_capability_path(path).is_err() {
+            return Err(HostCallError::Rejected);
+        }
+        self.take_failure(HostOperation::RequestFormat)?;
+        let result = match self.take_result(HostOperation::RequestFormat) {
+            Some(InMemoryHostResult::RequestFormat(result)) => result,
+            _ => path.to_owned(),
+        };
+        self.record(HostCall::RequestFormat {
+            path: path.to_owned(),
+        });
+        Ok(result)
+    }
+
+    fn log(&mut self, level: &str, msg: &str) -> Result<(), HostCallError> {
+        self.take_failure(HostOperation::Log)?;
+        let _ = self.take_result(HostOperation::Log);
+        self.record(HostCall::Log {
+            level: level.to_owned(),
+            msg: msg.to_owned(),
+        });
+        Ok(())
+    }
+
+    fn notification_sink(&mut self) -> Result<NotificationSink, HostCallError> {
+        self.require(Capability::Notify)?;
+        let shared = Arc::clone(&self.shared);
+        Ok(NotificationSink::new(Arc::new(move |uri| {
+            let mut state = shared.lock().expect("in-memory host state lock poisoned");
+            if let Some(position) = state
+                .failures
+                .iter()
+                .position(|(operation, _)| *operation == HostOperation::NotifyResourceUpdated)
+            {
+                let (_, error) = state
+                    .failures
+                    .remove(position)
+                    .expect("located failure remains queued");
+                return Err(error);
+            }
+            if let Some(position) = state
+                .results
+                .iter()
+                .position(|result| result.operation() == HostOperation::NotifyResourceUpdated)
+            {
+                state.results.remove(position);
+            }
+            state.pending_calls.push(RecordedHostCall {
+                call: HostCall::NotifyResourceUpdated {
+                    uri: uri.to_owned(),
+                },
+            });
+            Ok(())
+        })))
+    }
+
+    fn agent_memory_get(
+        &mut self,
+        request: AgentMemoryGetRequest,
+    ) -> Result<AgentMemoryGetResult, HostCallError> {
+        self.require(Capability::AgentMemoryStorage)?;
+        self.take_failure(HostOperation::AgentMemoryGet)?;
+        let result = match self.take_result(HostOperation::AgentMemoryGet) {
+            Some(InMemoryHostResult::AgentMemoryGet(result)) => result,
+            _ => AgentMemoryGetResult {
+                value: None,
+                generation: 0,
+            },
+        };
+        self.record(HostCall::AgentMemoryStorageGet { request });
+        Ok(result)
+    }
+
+    fn agent_memory_scan(
+        &mut self,
+        request: AgentMemoryScanRequest,
+    ) -> Result<AgentMemoryScanResult, HostCallError> {
+        self.require(Capability::AgentMemoryStorage)?;
+        self.take_failure(HostOperation::AgentMemoryScan)?;
+        let result = match self.take_result(HostOperation::AgentMemoryScan) {
+            Some(InMemoryHostResult::AgentMemoryScan(result)) => result,
+            _ => AgentMemoryScanResult {
+                entries: Vec::new(),
+                next_cursor: None,
+                generation: 0,
+            },
+        };
+        self.record(HostCall::AgentMemoryStorageScan { request });
+        Ok(result)
+    }
+
+    fn agent_memory_transact(
+        &mut self,
+        request: AgentMemoryTransactionRequest,
+    ) -> Result<AgentMemoryTransactionOutcome, HostCallError> {
+        self.require(Capability::AgentMemoryStorage)?;
+        self.take_failure(HostOperation::AgentMemoryTransact)?;
+        let result = match self.take_result(HostOperation::AgentMemoryTransact) {
+            Some(InMemoryHostResult::AgentMemoryTransact(result)) => result,
+            _ => AgentMemoryTransactionOutcome::Committed {
+                generation: 0,
+                durable: false,
+            },
+        };
+        self.record(HostCall::AgentMemoryStorageTransact { request });
+        Ok(result)
+    }
+}
+
+fn apply_edits_host_calls(request: &WorkspaceApplyEditsRequest) -> Vec<HostCall> {
+    let mut groups = Vec::<(String, String, Vec<ApplyEditsHostCallTextEdit>)>::new();
+    for edit in &request.edits {
+        let expected_version = edit.base_hash.clone().unwrap_or_default();
+        if let Some((_, _, edits)) = groups
+            .iter_mut()
+            .find(|(path, version, _)| path == &edit.path && version == &expected_version)
+        {
+            edits.push(ApplyEditsHostCallTextEdit {
+                start_byte: edit.start_byte,
+                end_byte: edit.end_byte,
+                replacement: edit.replacement.clone(),
+            });
+        } else {
+            groups.push((
+                edit.path.clone(),
+                expected_version,
+                vec![ApplyEditsHostCallTextEdit {
+                    start_byte: edit.start_byte,
+                    end_byte: edit.end_byte,
+                    replacement: edit.replacement.clone(),
+                }],
+            ));
+        }
+    }
+    groups
+        .into_iter()
+        .map(
+            |(path, expected_version, edits)| HostCall::RequestApplyEdits {
+                path,
+                expected_version,
+                edits,
+                dry_run: request.dry_run.unwrap_or(false),
+            },
+        )
+        .collect()
 }
 
 fn validate_capability_path(path: &str) -> Result<(), String> {

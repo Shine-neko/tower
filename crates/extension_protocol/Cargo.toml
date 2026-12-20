@@ -32,6 +32,7 @@ serde_json = "1"
 thiserror = "2"
 
 [dev-dependencies]
+extension_sdk = { path = "../extension_sdk" }
 # Manifest examples and contract tests parse extension.toml.
 toml = "1.1.2"
 # serde_json is already a direct dep but we list it here to make it clear it is

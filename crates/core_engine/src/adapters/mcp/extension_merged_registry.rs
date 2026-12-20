@@ -501,6 +501,12 @@ fn invoke_error_to_tool_error_for_extension(
     tool: &str,
     err: InvokeError,
 ) -> ToolError {
+    if extension == "semantic_context"
+        && let InvokeError::Application(error) = &err
+        && error.code == -32602
+    {
+        return ToolError::InvalidArgs(error.message.clone());
+    }
     if extension == "fmt"
         && tool == "format"
         && let InvokeError::Application(error) = &err
@@ -1976,6 +1982,29 @@ mod tests {
                 } if actual_code == code && message == expected_message
             ));
         }
+    }
+
+    #[test]
+    fn semantic_context_invalid_params_remain_a_protocol_error() {
+        let mut registry = merged_with_application_error(
+            "semantic_context",
+            "semantic_search",
+            -32602,
+            "Invalid params",
+        );
+
+        let error = registry
+            .call(
+                "tower_semantic_search",
+                json!({"limit": 1}),
+                &crate::domain::NeverCancelled,
+            )
+            .expect_err("semantic invalid params must be a protocol error");
+
+        assert!(matches!(
+            error,
+            ToolError::InvalidArgs(ref message) if message == "Invalid params"
+        ));
     }
 
     // ── EV1: extension tool appears in tools/list beside native tools ──────────

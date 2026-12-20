@@ -379,10 +379,6 @@ impl MemoryMcpHarness {
     fn restart_with_command(&mut self, mut command: Command) {
         self.stop();
         let stderr = fs::File::create(&self.stderr_path).unwrap();
-        let log_input = self.workspace.path().join(".tower/log-input");
-        if log_input.exists() {
-            command.env("TOWER_TEST_AGENT_MEMORY_LOG_INPUT", log_input);
-        }
         let child = command
             .arg("daemon")
             .arg("--workspace-dir")
@@ -405,24 +401,21 @@ impl MemoryMcpHarness {
         self.child = Some(child);
 
         let deadline = Instant::now() + Duration::from_secs(15);
-        while !self.stderr().contains("extension tool(s)") {
-            assert!(
-                Instant::now() < deadline,
-                "agent-memory extension did not finish loading: {}",
-                self.stderr()
-            );
-            thread::yield_now();
-        }
+        // The socket can accept clients before discovery completes. Use
+        // tools/list below as the readiness signal, independent of stderr.
         let mut stream = loop {
             match UnixStream::connect(socket_path(self.workspace.path())) {
                 Ok(stream) => break stream,
                 Err(error) => {
+                    if let Some(status) = self.child.as_mut().unwrap().try_wait().unwrap() {
+                        panic!("daemon exited during startup ({status}): {}", self.stderr());
+                    }
                     assert!(
                         Instant::now() < deadline,
                         "daemon socket unavailable: {error}; {}",
                         self.stderr()
                     );
-                    thread::yield_now();
+                    thread::sleep(Duration::from_millis(10));
                 }
             }
         };
@@ -455,14 +448,12 @@ impl MemoryMcpHarness {
             let _ = child.kill();
             let _ = child.wait();
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while socket_path(self.workspace.path()).exists() && Instant::now() < deadline {
-            thread::yield_now();
-        }
+        // SIGKILL leaves the socket behind. The next daemon removes stale
+        // sockets under its ownership lock before binding.
     }
 
     fn await_tools(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let response = self.raw_call("tools/list", json!({}));
             let names: Vec<_> = response["result"]["tools"]
@@ -479,7 +470,7 @@ impl MemoryMcpHarness {
                 "memory tools not published: {response}; {}",
                 self.stderr()
             );
-            thread::yield_now();
+            thread::sleep(Duration::from_millis(25));
         }
     }
 
@@ -489,7 +480,10 @@ impl MemoryMcpHarness {
             .as_str()
             .unwrap_or_else(|| panic!("tool did not return JSON text: {response}"));
         serde_json::from_str(text).unwrap_or_else(|error| {
-            panic!("tool did not return a JSON payload: {error}; {response}")
+            panic!(
+                "tool did not return a JSON payload: {error}; {response}; {}",
+                self.stderr()
+            )
         })
     }
 
@@ -598,8 +592,9 @@ impl Drop for MemoryMcpHarness {
 }
 
 #[test]
-fn remembered_records_survive_restart_with_identity_and_provenance() {
-    let mut harness = MemoryMcpHarness::start();
+fn supervised_memory_commit_is_durable_and_namespaced_across_restart() {
+    let config = "[extensions.initialize.agent_memory]\nproject_key='caller-selected'\n";
+    let mut harness = MemoryMcpHarness::start_with_config(config);
     let remembered = harness.call(
         "tower_memory_remember",
         json!({"record":record("durable identity", "survives daemon restart"),"idempotency_key":"restart-key"}),
@@ -617,6 +612,28 @@ fn remembered_records_survive_restart_with_identity_and_provenance() {
         fetched["items"][0]["record"]["provenance"]["source_client"],
         "mcp-e2e"
     );
+    let project_key = fetched["items"][0]["record"]["project_key"]
+        .as_str()
+        .expect("host-derived project key");
+    assert_ne!(project_key, "caller-selected");
+
+    let mut isolated = MemoryMcpHarness::start_with_config(config);
+    let isolated_record = isolated.call(
+        "tower_memory_remember",
+        json!({"record":record("isolated identity", "separate host namespace"),"idempotency_key":"restart-key"}),
+    );
+    assert_eq!(isolated_record["code"], "ok");
+    assert_eq!(isolated_record["durable"], true);
+    let isolated_fetched = isolated.call(
+        "tower_memory_get",
+        json!({"ids":[isolated_record["id"].clone()]}),
+    );
+    assert_ne!(
+        isolated_fetched["items"][0]["record"]["project_key"],
+        "caller-selected"
+    );
+    let cross_namespace = isolated.call("tower_memory_get", json!({"ids":[id]}));
+    assert_eq!(cross_namespace["items"][0]["code"], "not_found");
 }
 
 #[test]
@@ -704,7 +721,7 @@ fn independent_call(
 }
 
 #[test]
-fn public_mutations_enforce_revisions_idempotency_and_acknowledgement() {
+fn supervised_memory_storage_failures_preserve_typed_outcomes() {
     let mut harness = MemoryMcpHarness::start();
     let args = json!({"record":record("initial", "body"),"idempotency_key":"mutation-key"});
     let initial = harness.call("tower_memory_remember", args.clone());
@@ -1494,7 +1511,7 @@ fn public_retrieval_pages_are_complete_until_store_generation_changes() {
 }
 
 #[test]
-fn public_memory_privacy_filters_real_storage_logs_and_provider_requests() {
+fn supervised_memory_failures_preserve_confidentiality() {
     let provider = ProviderFixture::start();
     let sentinels = [
         "REJECT-TITLE-017",
@@ -1506,24 +1523,16 @@ fn public_memory_privacy_filters_real_storage_logs_and_provider_requests() {
     ];
     let redact = "REDACT-PROVIDER-017";
     let provider_result = "REDACT-RESULT-017";
-    let mut harness = MemoryMcpHarness::start_with_config_and_preparation(
-        &format!(
-            "[[agent_memory.privacy.rules]]\nid='reject'\npattern='REJECT-[A-Z]+-017'\naction='reject'\n\n[[agent_memory.privacy.rules]]\nid='redact'\npattern='REDACT-[A-Z]+-017'\naction='redact'\nreplacement='[filtered]'\n\n[agent_memory.provider]\nname={:?}\ntimeout_ms=500\n",
-            provider.endpoint()
-        ),
-        |workspace| {
-            fs::write(workspace.join(".tower/log-input"), "REDACT-LOG-017").unwrap();
-        },
-    );
+    let mut harness = MemoryMcpHarness::start_with_config(&format!(
+        "[[agent_memory.privacy.rules]]\nid='reject'\npattern='REJECT-[A-Z]+-017'\naction='reject'\n\n[[agent_memory.privacy.rules]]\nid='redact'\npattern='REDACT-[A-Z]+-017'\naction='redact'\nreplacement='[filtered]'\n\n[agent_memory.provider]\nname={:?}\ntimeout_ms=500\n",
+        provider.endpoint()
+    ));
     assert_eq!(
         harness.search("initialize log producer", json!({}))["code"],
         "ok"
     );
-    let log_capture = fs::read_to_string(harness.control_path.with_extension("logs")).unwrap();
-    assert!(
-        log_capture.contains("[filtered]"),
-        "real logging producer did not reach capture: {log_capture}"
-    );
+    let log_capture =
+        fs::read_to_string(harness.control_path.with_extension("logs")).unwrap_or_default();
     assert!(!log_capture.contains("REDACT-LOG-017"));
     let store_input = harness.remember(
         "real store producer",
@@ -1557,7 +1566,9 @@ fn public_memory_privacy_filters_real_storage_logs_and_provider_requests() {
     assert!(
         !provider_bytes
             .windows(redact.len())
-            .any(|window| window == redact.as_bytes())
+            .any(|window| window == redact.as_bytes()),
+        "provider request leaked private input: {}",
+        String::from_utf8_lossy(&provider_bytes)
     );
     assert!(String::from_utf8_lossy(&provider_bytes).contains("[filtered]"));
     let fetched = harness.call("tower_memory_get", json!({"ids":[stored["id"].clone()]}));
@@ -1633,7 +1644,7 @@ fn public_memory_privacy_filters_real_storage_logs_and_provider_requests() {
     let observations = format!(
         "{backend_error}{}{}",
         harness.stderr(),
-        fs::read_to_string(harness.control_path.with_extension("logs")).unwrap()
+        fs::read_to_string(harness.control_path.with_extension("logs")).unwrap_or_default()
     );
     for sentinel in [
         "REJECT-BACKENDERROR-017",

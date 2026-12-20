@@ -46,18 +46,25 @@
 #![forbid(unsafe_code)]
 
 mod context;
+pub mod contract_tests;
 pub mod plugin;
 mod runtime;
 mod test_host;
 pub mod tool;
 
 pub use extension_protocol::{
-    Capability, Event, InitParams, PerFileEditResult, ProtocolError, WorkspaceApplyEditsError,
+    AgentMemoryCondition, AgentMemoryGetRequest, AgentMemoryGetResult, AgentMemoryKeyValue,
+    AgentMemoryMutation, AgentMemoryScanRequest, AgentMemoryScanResult, AgentMemoryStorageFailure,
+    AgentMemoryTransactionOutcome, AgentMemoryTransactionRequest, Capability, Event, HostCall,
+    InitParams, PROTOCOL_VERSION, PerFileEditResult, ProtocolError, WorkspaceApplyEditsError,
     WorkspaceApplyEditsErrorCode, WorkspaceApplyEditsRequest, WorkspaceApplyEditsResult,
     WorkspaceEditSpan, WorkspaceReadFailure, WorkspaceReadResult,
 };
-pub use plugin::{HostCallError, HostContext, Plugin, PluginError};
+pub use plugin::{HostCallError, HostContext, NotificationSink, Plugin, PluginError};
 pub use runtime::{RunError, run};
 pub use serde_json::Value;
-pub use test_host::{InMemoryTestHost, InMemoryTestHostBuildError};
+pub use test_host::{
+    HostOperation, InMemoryHostResult, InMemoryTestHost, InMemoryTestHostBuildError,
+    LifecycleObservation, RecordedHostCall,
+};
 pub use tool::{DescriptorError, PluginDescriptor};

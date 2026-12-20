@@ -1,5 +1,6 @@
 name    = "ast"
 version = "0.1.0"
+protocol_version = 1
 # The command path is resolved relative to the extension directory at runtime.
 # For tests the binary is located via the CARGO_BIN_EXE_ast_extension env var.
 command    = ["ast_extension"]
@@ -13,6 +14,11 @@ subscribe = ["event/fileIndexed", "event/fileChanged", "event/fileDeleted"]
 required = ["read_file", "list_files", "index_get", "index_put", "request_apply_edits", "log"]
 
 # Tools contributed to the MCP registry under the tower_ast_* namespace.
+[[tools]]
+name        = "_tower_catch_up_fence"
+description = "Host-internal catch-up ordering fence."
+schema_json = '{"type":"object","properties":{"epoch":{"type":"integer","minimum":0},"delivered_events":{"type":"integer","minimum":0}},"required":["epoch","delivered_events"],"additionalProperties":false}'
+
 [[tools]]
 name        = "get_outline"
 description = "Return a structural outline (functions, structs, methods, traits, enums, impl blocks) for a workspace-relative source file. Supports Rust (.rs), Go (.go), and PHP (.php). Returns an unsupported-language result for other file types."

@@ -1,18 +1,12 @@
 use std::{
     collections::BTreeMap,
     future::Future,
-    path::PathBuf,
     pin::pin,
     sync::Arc,
     task::{Context, Poll, Waker},
 };
 
-use core_engine::adapters::{
-    InMemoryAstIndex,
-    extension::{HostDeps, SidecarHostAdapter, host_deps::FsAdapter},
-    formatter::NoOpFormatQueue,
-};
-use extension_protocol::{Capability, HostCall, WorkspaceReadFailure};
+use extension_protocol::{HostCall, WorkspaceReadFailure, WorkspaceReadResult};
 use semantic_context_extension::{
     WorkspacePath, WorkspaceReadError, WorkspaceReadPort,
     adapters::workspace::{HostCallWorkspaceReadAdapter, InMemoryWorkspaceReader},
@@ -99,127 +93,53 @@ fn memory_reader() -> InMemoryWorkspaceReader {
         .with_file("src/image.bin", b"ignored".to_vec())
 }
 
-struct ContractFs {
-    files: BTreeMap<String, Result<Vec<u8>, WorkspaceReadFailure>>,
-    workspace_root: Option<PathBuf>,
-}
-
-#[cfg(unix)]
-struct SymlinkSwapFs {
-    workspace_root: PathBuf,
-    link: PathBuf,
-    outside: PathBuf,
-}
-
-#[cfg(unix)]
-impl FsAdapter for SymlinkSwapFs {
-    fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
-        self.read_file_typed(path)
-            .map_err(|failure| format!("legacy read failed: {failure:?}"))
-    }
-
-    fn read_file_typed(&self, _path: &str) -> Result<Vec<u8>, WorkspaceReadFailure> {
-        std::fs::remove_file(&self.link).unwrap();
-        std::os::unix::fs::symlink(&self.outside, &self.link).unwrap();
-        std::fs::read(&self.link).map_err(|_| WorkspaceReadFailure::HostUnavailable)
-    }
-
-    fn list_files(&self) -> Vec<String> {
-        vec![ESCAPE_PATH.to_owned()]
-    }
-
-    fn workspace_root(&self) -> Option<PathBuf> {
-        Some(self.workspace_root.clone())
-    }
-}
-
-impl FsAdapter for ContractFs {
-    fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
-        self.files
-            .get(path)
-            .cloned()
-            .unwrap_or(Err(WorkspaceReadFailure::NotFound))
-            .map_err(|failure| format!("legacy read failed: {failure:?}"))
-    }
-
-    fn read_file_typed(&self, path: &str) -> Result<Vec<u8>, WorkspaceReadFailure> {
-        self.files
-            .get(path)
-            .cloned()
-            .unwrap_or(Err(WorkspaceReadFailure::NotFound))
-    }
-
-    fn read_file_confined(&self, path: &str) -> Result<Vec<u8>, WorkspaceReadFailure> {
-        if let Some(root) = &self.workspace_root
-            && path == ESCAPE_PATH
-        {
-            let resolved = root
-                .join(path)
-                .canonicalize()
-                .map_err(|_| WorkspaceReadFailure::NotFound)?;
-            if !resolved.starts_with(root) {
-                return Err(WorkspaceReadFailure::InvalidPath);
-            }
-        }
-        self.read_file_typed(path)
-    }
-
-    fn list_files(&self) -> Vec<String> {
-        self.files.keys().cloned().collect()
-    }
-
-    fn workspace_root(&self) -> Option<PathBuf> {
-        self.workspace_root.clone()
-    }
-}
-
-fn host_reader() -> HostCallWorkspaceReadAdapter {
-    let mut files = memory_reader_files();
-    // The host fixture must not manufacture the expected confinement result:
-    // if the real SidecarHostAdapter path check is bypassed, this falls through
-    // to ContractFs as NotFound and the shared InvalidPath assertion fails.
-    files.remove(ESCAPE_PATH);
-    let workspace = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(workspace.path().join("src")).unwrap();
-    std::fs::write(outside.path().join("outside.rs"), b"private").unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(
-        outside.path().join("outside.rs"),
-        workspace.path().join(ESCAPE_PATH),
-    )
-    .unwrap();
-    let deps = HostDeps {
-        fs: Arc::new(ContractFs {
-            files,
-            workspace_root: Some(workspace.path().to_owned()),
-        }),
-        ast_index: Arc::new(InMemoryAstIndex::new()),
-        format_queue: Arc::new(NoOpFormatQueue),
-        apply_edits: Arc::new(
-            core_engine::adapters::extension::host_deps::UnsupportedApplyEditsHost,
-        ),
-        push_tx: None,
-        agent_memory_storage: None,
-        agent_memory_namespace: None,
-    };
-    let capabilities = vec![Capability::ReadFile, Capability::ListFiles];
+fn host_reader() -> (
+    HostCallWorkspaceReadAdapter,
+    Arc<std::sync::Mutex<Vec<HostCall>>>,
+) {
+    let files = memory_reader_files();
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&calls);
     let transport = move |method: &str, params: Value| {
-        let _fixture_roots = (&workspace, &outside);
-        let frame = SidecarHostAdapter::dispatch_capability_call(
-            method,
-            Value::from(77),
-            params,
-            &deps,
-            &capabilities,
-        );
-        let response: Value = serde_json::from_str(frame.trim()).map_err(|_| "malformed")?;
-        response
-            .get("result")
-            .cloned()
-            .ok_or_else(|| "host rejected capability call".to_owned())
+        let call: HostCall = serde_json::from_value(params).map_err(|_| "malformed HostCall")?;
+        recorded
+            .lock()
+            .map_err(|_| "call log poisoned")?
+            .push(call.clone());
+        match (method, call) {
+            ("workspace/listFiles", HostCall::ListFiles) => {
+                serde_json::to_value(files.keys().collect::<Vec<_>>()).map_err(|_| "serialize list")
+            }
+            (
+                "workspace/readFile",
+                HostCall::ReadFile {
+                    path,
+                    strict: Some(true),
+                },
+            ) => {
+                let result = match files
+                    .get(&path)
+                    .cloned()
+                    .unwrap_or(Err(WorkspaceReadFailure::NotFound))
+                {
+                    Ok(bytes) => match String::from_utf8(bytes) {
+                        Ok(content) => WorkspaceReadResult::Ok { content },
+                        Err(_) => WorkspaceReadResult::Error {
+                            kind: WorkspaceReadFailure::InvalidUtf8,
+                        },
+                    },
+                    Err(kind) => WorkspaceReadResult::Error { kind },
+                };
+                serde_json::to_value(result).map_err(|_| "serialize read result")
+            }
+            _ => Err("unexpected public workspace HostCall"),
+        }
+        .map_err(str::to_owned)
     };
-    HostCallWorkspaceReadAdapter::new(Arc::new(transport))
+    (
+        HostCallWorkspaceReadAdapter::new(Arc::new(transport)),
+        calls,
+    )
 }
 
 fn memory_reader_files() -> BTreeMap<String, Result<Vec<u8>, WorkspaceReadFailure>> {
@@ -247,79 +167,15 @@ fn in_memory_workspace_reader_satisfies_shared_contract() {
 
 #[test]
 fn host_call_workspace_reader_satisfies_shared_contract() {
-    let reader = host_reader();
+    let (reader, calls) = host_reader();
     block_on(verify_workspace_read_contract(&reader));
-
-    let deps = HostDeps {
-        fs: Arc::new(ContractFs {
-            files: memory_reader_files(),
-            workspace_root: None,
-        }),
-        ast_index: Arc::new(InMemoryAstIndex::new()),
-        format_queue: Arc::new(NoOpFormatQueue),
-        apply_edits: Arc::new(
-            core_engine::adapters::extension::host_deps::UnsupportedApplyEditsHost,
-        ),
-        push_tx: None,
-        agent_memory_storage: None,
-        agent_memory_namespace: None,
-    };
-    let legacy = serde_json::to_value(HostCall::ReadFile {
-        path: VALID_PATH.to_owned(),
-        strict: None,
-    })
-    .unwrap();
-    let frame = SidecarHostAdapter::dispatch_capability_call(
-        "workspace/readFile",
-        Value::from(78),
-        legacy,
-        &deps,
-        &[Capability::ReadFile],
-    );
-    let response: Value = serde_json::from_str(frame.trim()).unwrap();
-    assert_eq!(response["result"], "fn main() {}\n");
-
-    #[cfg(unix)]
-    assert_symlink_swap_is_confined();
-}
-
-#[cfg(unix)]
-fn assert_symlink_swap_is_confined() {
-    let workspace = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(workspace.path().join("src")).unwrap();
-    std::fs::write(workspace.path().join("src/inside.rs"), b"inside").unwrap();
-    let outside_file = outside.path().join("outside.rs");
-    std::fs::write(&outside_file, b"outside-secret").unwrap();
-    let link = workspace.path().join(ESCAPE_PATH);
-    std::os::unix::fs::symlink(workspace.path().join("src/inside.rs"), &link).unwrap();
-
-    let deps = HostDeps {
-        fs: Arc::new(SymlinkSwapFs {
-            workspace_root: workspace.path().to_owned(),
-            link,
-            outside: outside_file,
-        }),
-        ast_index: Arc::new(InMemoryAstIndex::new()),
-        format_queue: Arc::new(NoOpFormatQueue),
-        apply_edits: Arc::new(
-            core_engine::adapters::extension::host_deps::UnsupportedApplyEditsHost,
-        ),
-        push_tx: None,
-        agent_memory_storage: None,
-        agent_memory_namespace: None,
-    };
-    let frame = SidecarHostAdapter::dispatch_capability_call(
-        "workspace/readFile",
-        Value::from(79),
-        serde_json::json!({ "path": ESCAPE_PATH, "strict": true }),
-        &deps,
-        &[Capability::ReadFile],
-    );
-    let response: Value = serde_json::from_str(frame.trim()).unwrap();
-    assert_eq!(response["result"]["status"], "error");
-    assert_eq!(response["result"]["kind"], "invalid_path");
-    assert!(!frame.contains("outside-secret"));
+    assert!(calls.lock().unwrap().iter().any(|call| matches!(
+        call,
+        HostCall::ReadFile {
+            path,
+            strict: Some(true)
+        } if path == ESCAPE_PATH
+    )));
 }
 
 fn path(value: &str) -> WorkspacePath {

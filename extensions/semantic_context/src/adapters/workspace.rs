@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use extension_protocol::{HostCall, WorkspaceReadFailure, WorkspaceReadResult};
+use extension_sdk::{HostCallError, HostContext};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -38,6 +39,68 @@ impl InMemoryWorkspaceReader {
     pub fn with_failure(mut self, path: impl Into<String>, failure: WorkspaceReadFailure) -> Self {
         self.files.insert(path.into(), Err(failure));
         self
+    }
+}
+
+/// A point-in-time workspace view populated exclusively through the public SDK
+/// host operations. Semantic application futures require a `Send + Sync`
+/// workspace port, while `HostContext` is intentionally request-scoped and
+/// mutable; materializing the host view at the plugin boundary keeps both
+/// contracts explicit without retaining a host reference across calls.
+#[derive(Clone, Default)]
+pub struct HostContextWorkspaceReadAdapter {
+    reader: InMemoryWorkspaceReader,
+}
+
+impl HostContextWorkspaceReadAdapter {
+    pub fn inventory(host: &mut dyn HostContext) -> Result<Self, HostCallError> {
+        let paths = host.list_files()?;
+        Self::from_paths(host, paths)
+    }
+
+    pub fn path(host: &mut dyn HostContext, path: &str) -> Result<Self, HostCallError> {
+        Self::from_paths(host, [path.to_owned()])
+    }
+
+    fn from_paths(
+        host: &mut dyn HostContext,
+        paths: impl IntoIterator<Item = String>,
+    ) -> Result<Self, HostCallError> {
+        let mut reader = InMemoryWorkspaceReader::new();
+        for path in paths {
+            if supported_language(&path).is_none() {
+                continue;
+            }
+            let result = host.read_file(&path)?;
+            reader.files.insert(
+                path,
+                match result {
+                    WorkspaceReadResult::Ok { content } => Ok(content.into_bytes()),
+                    WorkspaceReadResult::Error { kind } => Err(kind),
+                },
+            );
+        }
+        Ok(Self { reader })
+    }
+}
+
+impl WorkspaceReadPort for HostContextWorkspaceReadAdapter {
+    fn list_files<'a>(&'a self) -> PortFuture<'a, Result<Vec<WorkspacePath>, WorkspaceReadError>> {
+        self.reader.list_files()
+    }
+
+    fn read_file<'a>(
+        &'a self,
+        path: &'a WorkspacePath,
+    ) -> PortFuture<'a, Result<WorkspaceDocument, WorkspaceReadError>> {
+        self.reader.read_file(path)
+    }
+
+    fn symbol_spans<'a>(
+        &'a self,
+        path: &'a WorkspacePath,
+    ) -> PortFuture<'a, Result<Option<Vec<SymbolSpan>>, WorkspaceReadError>> {
+        self.reader.symbol_spans(path)
     }
 }
 

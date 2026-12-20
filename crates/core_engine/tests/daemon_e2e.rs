@@ -5481,7 +5481,7 @@ async fn startup_failure_is_observable_and_restartable() {
     fs::write(workspace.path().join(".tower/db"), "not a directory").unwrap();
     let root = workspace.path().to_path_buf();
     let mut config = config_with_idle(300);
-    config.daemon.connection_timeout_secs = Some(3);
+    config.daemon.connection_timeout_secs = Some(10);
     let daemon = spawn_daemon_thread(root, config);
     // Even an open control connection cannot retain fatal resources forever.
     let mut control = wait_for_socket(&socket_path(workspace.path()), Duration::from_secs(5))

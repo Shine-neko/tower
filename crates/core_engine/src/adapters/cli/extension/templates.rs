@@ -11,6 +11,7 @@ pub(super) fn render_templates(package_identity: &str) -> Vec<Template> {
 name = "__PACKAGE__"
 version = "0.1.0"
 edition = "2024"
+rust-version = "__RUST_VERSION__"
 publish = false
 
 [[bin]]
@@ -23,6 +24,7 @@ serde_json = "1"
 
 [workspace]
 "#
+            .replace("__RUST_VERSION__", env!("CARGO_PKG_RUST_VERSION"))
             .replace("__PACKAGE__", package_identity),
         },
         Template {

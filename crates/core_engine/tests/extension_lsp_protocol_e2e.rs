@@ -19,17 +19,18 @@ use std::time::Duration;
 use core_engine::adapters::extension::host_deps::UnsupportedApplyEditsHost;
 use core_engine::adapters::extension::{HostDeps, SidecarHostAdapter};
 use core_engine::adapters::formatter::NoOpFormatQueue;
+use core_engine::adapters::mcp::PushEvent;
 use core_engine::adapters::mcp::extension_merged_registry::ExtensionMergedRegistry;
 use core_engine::adapters::mcp::native_tools::EngineState;
 use core_engine::adapters::mcp::registry::ToolRegistry;
-use core_engine::adapters::{InMemoryAstIndex, InMemoryFs, InMemoryStorage};
+use core_engine::adapters::{InMemoryAstIndex, InMemoryFs, InMemoryStorage, RealFs};
 use core_engine::domain::extension_host::{ExtensionCallError, ExtensionId, ExtensionRegistry};
 use core_engine::domain::index::InvertedIndex;
 use core_engine::domain::workspace::ProjectWorkspace;
 use core_engine::domain::{ExtensionInstance, FileId, RelativePath};
 use core_engine::ports::ExtensionHostPort;
 use extension_protocol::manifest::{CapabilitiesSection, EventsSection};
-use extension_protocol::{Capability, Event, ExtensionFault, ExtensionManifest, ToolDecl};
+use extension_protocol::{Event, ExtensionFault, ExtensionManifest, ToolDecl};
 use serde_json::Value;
 
 // ── Fake ExtensionInstance ────────────────────────────────────────────────────
@@ -107,6 +108,185 @@ fn spawn_initialized_lsp(mut manifest: ExtensionManifest) -> Box<dyn ExtensionIn
         })),
     )
     .expect("spawn and initialize shipped lsp_extension")
+}
+
+fn spawn_configured_lsp(
+    workspace: &std::path::Path,
+    mode: &str,
+    push_tx: Option<std::sync::mpsc::Sender<PushEvent>>,
+) -> Box<dyn ExtensionInstance> {
+    let mut manifest: ExtensionManifest =
+        toml::from_str(include_str!("../../../extensions/lsp/extension.toml"))
+            .expect("parse shipped LSP manifest");
+    manifest.command = vec![
+        workspace_root()
+            .join("target/debug/lsp_extension")
+            .to_string_lossy()
+            .into_owned(),
+    ];
+    let deps = HostDeps {
+        fs: Arc::new(Mutex::new(RealFs::new(workspace))),
+        ast_index: Arc::new(InMemoryAstIndex::new()),
+        format_queue: Arc::new(NoOpFormatQueue),
+        apply_edits: Arc::new(UnsupportedApplyEditsHost),
+        push_tx,
+        agent_memory_storage: None,
+        agent_memory_namespace: None,
+    };
+
+    SidecarHostAdapter::spawn(
+        manifest,
+        deps,
+        Duration::from_secs(15),
+        Some(configured_lsp_params(mode)),
+    )
+    .expect("spawn and initialize configured lsp_extension")
+}
+
+fn configured_lsp_params(mode: &str) -> Value {
+    serde_json::json!({
+        "servers": {
+            "rust": {
+                "command": fixture_lsp_server::binary_path(),
+                "extensions": ["rs"],
+                "args": [mode],
+            }
+        },
+        "idle_timeout_secs": null,
+        "diagnostics_timeout_secs": 2,
+    })
+}
+
+struct RawLspProcess {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    frames: std::sync::mpsc::Receiver<Value>,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RawLspProcess {
+    fn spawn(workspace: &std::path::Path) -> Self {
+        let mut child =
+            std::process::Command::new(workspace_root().join("target/debug/lsp_extension"))
+                .env("TOWER_WORKSPACE", workspace)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn raw LSP sidecar");
+        let stdin = child.stdin.take().expect("raw sidecar stdin");
+        let stdout = child.stdout.take().expect("raw sidecar stdout");
+        let (frame_tx, frames) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                let Ok(frame) = serde_json::from_str(&line) else {
+                    continue;
+                };
+                if frame_tx.send(frame).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            stdin,
+            frames,
+            reader: Some(reader),
+        }
+    }
+
+    fn write_frame(&mut self, frame: Value) {
+        use std::io::Write;
+        serde_json::to_writer(&mut self.stdin, &frame).unwrap();
+        self.stdin.write_all(b"\n").unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    fn read_frame(&self, timeout: Duration) -> Result<Value, std::sync::mpsc::RecvTimeoutError> {
+        self.frames.recv_timeout(timeout)
+    }
+}
+
+impl Drop for RawLspProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+fn assert_shutdown_waits_for_notification_acknowledgement() {
+    let workspace = tempfile::tempdir().expect("temporary raw LSP workspace");
+    let mut child = RawLspProcess::spawn(workspace.path());
+    child.write_frame(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocol_version": extension_protocol::PROTOCOL_VERSION,
+            "client_info": "lsp-notification-ordering",
+            "extension_config": configured_lsp_params("diagnostics_by_content"),
+        }
+    }));
+    let initialized = child.read_frame(Duration::from_secs(5)).unwrap();
+    assert_eq!(initialized["id"], 1);
+
+    let path = workspace.path().join("src/lib.rs");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "fn fixture_invalid() {}\n").unwrap();
+    child.write_frame(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "deliverEvent",
+        "params": {"type": "FileChanged", "file_id": 9, "path": "src/lib.rs"}
+    }));
+
+    let mut event_acknowledged = false;
+    let mut notification_id = None;
+    while !event_acknowledged || notification_id.is_none() {
+        let frame = child.read_frame(Duration::from_secs(5)).unwrap();
+        if frame["id"] == 2 {
+            event_acknowledged = true;
+        } else if frame["method"] == "workspace/readFile" {
+            child.write_frame(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": frame["id"],
+                "result": {
+                    "status": "ok",
+                    "content": "fn fixture_invalid() {}\n"
+                }
+            }));
+        } else if frame["method"] == "notify/resourceUpdated" {
+            notification_id = frame.get("id").cloned();
+        }
+    }
+
+    child.write_frame(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "shutdown",
+        "params": null
+    }));
+    assert!(
+        matches!(
+            child.read_frame(Duration::from_millis(250)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ),
+        "shutdown acknowledgement must wait until the forwarder consumes its matching sink acknowledgement"
+    );
+
+    child.write_frame(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": notification_id.unwrap(),
+        "result": true
+    }));
+    let shutdown = child.read_frame(Duration::from_secs(5)).unwrap();
+    assert_eq!(shutdown["id"], 3);
+    assert!(shutdown.get("result").is_some());
 }
 
 fn empty_engine_state() -> Arc<RwLock<EngineState>> {
@@ -237,66 +417,101 @@ fn spec27_file_changed_and_deleted_both_route_correctly() {
 
 // ── TDD step 7: push → host re-emit (sidecar adapter) ───────────────────────
 
-/// Spec 27 O1: notify/resourceUpdated dispatch sends to the
-/// push channel when the `notify` capability is declared.
-///
-/// This test exercises the sidecar adapter's `dispatch_host_call` function
-/// directly (via its public API through `SidecarHostAdapter`-level logic).
-/// The full round-trip (lsp_extension → host → MCP client) is verified in
-/// `lsp_rust_analyzer_e2e.rs` (gated on rust-analyzer).
 #[test]
-fn spec27_notify_resource_updated_reaches_push_channel() {
-    use std::sync::mpsc;
+fn resource_update_notification_reaches_push_channel() {
+    let workspace = tempfile::tempdir().expect("temporary LSP workspace");
+    let (push_tx, push_rx) = std::sync::mpsc::channel();
+    let mut extension =
+        spawn_configured_lsp(workspace.path(), "diagnostics_by_content", Some(push_tx));
+    let relative_path = "src/lib.rs";
+    let absolute_path = workspace.path().join(relative_path);
+    std::fs::create_dir_all(absolute_path.parent().unwrap()).unwrap();
+    std::fs::write(&absolute_path, "fn fixture_invalid() {}\n").unwrap();
 
-    use core_engine::adapters::extension::HostDeps;
-    use core_engine::adapters::extension::host_deps::UnsupportedApplyEditsHost;
-    use core_engine::adapters::formatter::NoOpFormatQueue;
-    use core_engine::adapters::mcp::PushEvent;
-    use core_engine::adapters::{InMemoryAstIndex, InMemoryFs};
-
-    let (tx, rx) = mpsc::channel::<PushEvent>();
-    let deps = HostDeps {
-        fs: Arc::new(Mutex::new(InMemoryFs::new())),
-        ast_index: Arc::new(InMemoryAstIndex::new()),
-        format_queue: Arc::new(NoOpFormatQueue),
-        apply_edits: Arc::new(UnsupportedApplyEditsHost),
-        push_tx: Some(tx),
-        agent_memory_storage: None,
-        agent_memory_namespace: None,
-    };
-
-    // Manually build the JSON-RPC request frame the extension would send.
-    let method = "notify/resourceUpdated";
-    let call_id = serde_json::json!(99u64);
-    let params = serde_json::json!({ "uri": "lsp://rust/diagnostics" });
-    let allowed_caps = vec![Capability::Notify];
-
-    // We need to call dispatch_host_call. Since it's private, we test it
-    // indirectly through the unit tests in sidecar.rs (the `#[cfg(test)]`
-    // block). Here we verify that HostDeps carrying a `push_tx` forwards
-    // the URI correctly by constructing the same scenario at the public API level.
-
-    // Verify HostDeps.push_tx carries the sender correctly.
-    assert!(
-        deps.push_tx.is_some(),
-        "HostDeps.push_tx must be Some when wired"
-    );
-
-    // Send a PushEvent directly to verify channel wiring works end-to-end.
-    deps.push_tx
-        .as_ref()
-        .unwrap()
-        .send(PushEvent {
-            uri: "lsp://rust/diagnostics".to_owned(),
-            generation: 0,
+    extension
+        .deliver_event(Event::FileChanged {
+            file_id: 7,
+            path: relative_path.to_owned(),
         })
-        .expect("send must succeed");
+        .expect("post-initialize watcher event must be acknowledged");
 
-    let event = rx.try_recv().expect("channel must have received the event");
-    assert_eq!(event.uri, "lsp://rust/diagnostics");
+    let push = push_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("diagnostics notification must reach the real host push channel");
+    assert_eq!(push.uri, format!("file://{}", absolute_path.display()));
+    assert_eq!(push.generation, 0);
+    let diagnostics = extension
+        .call_tool(
+            "diagnostics",
+            serde_json::json!({"path": relative_path}),
+            &core_engine::domain::NeverCancelled,
+        )
+        .expect(
+            "resident diagnostics must remain available through the public extension entry point",
+        );
+    assert_eq!(diagnostics["supported"], true);
+    assert_eq!(
+        diagnostics["diagnostics"][0]["message"], "fixture syntax error",
+        "the push must originate from diagnostics retained by the same resident session"
+    );
+    extension.shutdown();
 
-    // Silence unused variable warning for items only used in documentation.
-    let _ = (method, call_id, params, allowed_caps);
+    assert_shutdown_waits_for_notification_acknowledgement();
+}
+
+#[test]
+fn navigation_rejects_out_of_range_coordinates() {
+    let workspace = tempfile::tempdir().unwrap();
+    let mut extension = spawn_configured_lsp(workspace.path(), "diagnostics_by_content", None);
+    for tool in ["definition", "references", "hover"] {
+        for field in ["line", "character"] {
+            let mut params = serde_json::json!({"path":"src/lib.rs","line":0,"character":0});
+            params[field] = Value::from(u64::from(u32::MAX) + 1);
+            let error = extension
+                .call_tool(tool, params, &core_engine::domain::NeverCancelled)
+                .unwrap_err();
+            let ExtensionCallError::Application(error) = error else {
+                panic!("unexpected error for {tool} {field}: {error:?}");
+            };
+            assert_eq!(error.code, -32_602, "{tool} {field}");
+        }
+    }
+    extension.shutdown();
+}
+
+#[test]
+fn reader_exit_wakes_response_and_diagnostics_waiters() {
+    for (tool, params) in [
+        ("diagnostics", serde_json::json!({"path": "src/lib.rs"})),
+        (
+            "definition",
+            serde_json::json!({"path": "src/lib.rs", "line": 0, "character": 3}),
+        ),
+    ] {
+        let workspace = tempfile::tempdir().expect("temporary LSP workspace");
+        std::fs::create_dir_all(workspace.path().join("src")).unwrap();
+        std::fs::write(workspace.path().join("src/lib.rs"), "fn main() {}\n").unwrap();
+        let mut extension =
+            spawn_configured_lsp(workspace.path(), "server_malformed_response", None);
+
+        let error = extension
+            .call_tool(tool, params, &core_engine::domain::NeverCancelled)
+            .expect_err("malformed reader exit must wake the pending operation");
+        let ExtensionCallError::Application(error) = error else {
+            panic!("reader exit must retain the typed application error: {error:?}");
+        };
+        assert_eq!(error.code, -32_000);
+        assert_eq!(
+            error.data.as_ref().and_then(|data| {
+                data.get("outcome")
+                    .and_then(|outcome| outcome.get("code"))
+                    .and_then(Value::as_str)
+            }),
+            Some("server_malformed_response"),
+            "{tool} waiter must observe the published reader exit cause"
+        );
+        extension.shutdown();
+    }
 }
 
 // ── TDD step 3: diagnostics tool parity (protocol shape) ─────────────────────

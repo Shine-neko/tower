@@ -23,13 +23,14 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read as _, Write};
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
+use std::time::{Duration, Instant};
 
 use core_engine::adapters::extension::host_deps::UnsupportedApplyEditsHost;
 use core_engine::adapters::extension::{HostDeps, SidecarHostAdapter};
 use core_engine::adapters::formatter::{EnqueueResult, FormatQueuePort, NoOpFormatQueue};
+use core_engine::adapters::mcp::ToolRegistry;
 use core_engine::adapters::mcp::diagnostics::NoOpDiagnosticsReader;
 use core_engine::adapters::mcp::extension_merged_registry::ExtensionMergedRegistry;
 use core_engine::adapters::mcp::lsp_tools::SubscriptionRegistry;
@@ -37,12 +38,119 @@ use core_engine::adapters::mcp::native_tools::EngineState;
 use core_engine::adapters::mcp::rmcp_server::TowerMcpHandler;
 use core_engine::adapters::{InMemoryAstIndex, InMemoryFs, InMemoryStorage};
 use core_engine::domain::extension_host::ExtensionRegistry;
-use core_engine::ports::FileSystemPort;
+use core_engine::ports::{ExtensionHostPort, FileSystemPort};
 use extension_protocol::manifest::{Activation, CapabilitiesSection, EventsSection};
 use extension_protocol::{Event, ExtensionManifest};
 use rmcp::model::CallToolRequestParams;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// A direct formatter-sidecar driver whose protocol and exit waits are bounded.
+/// Dropping an armed driver always kills and reaps its child, so failed assertions
+/// cannot leave a stress-test sidecar running.
+struct RawFmtChild {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    frames: mpsc::Receiver<Result<String, String>>,
+    exited: bool,
+}
+
+impl RawFmtChild {
+    fn spawn(bin: &str) -> Self {
+        let mut child = Command::new(bin)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn formatter sidecar");
+        let stdin = child.stdin.take().expect("formatter sidecar stdin");
+        let stdout = child.stdout.take().expect("formatter sidecar stdout");
+        let (sender, frames) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) if sender.send(Ok(line)).is_err() => break,
+                    Ok(_) => {}
+                    Err(error) => {
+                        let _ = sender.send(Err(error.to_string()));
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            child,
+            stdin: Some(stdin),
+            frames,
+            exited: false,
+        }
+    }
+
+    fn write_frame(&mut self, frame: serde_json::Value) {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .expect("formatter sidecar stdin remains open");
+        let frame = serde_json::to_string(&frame).expect("serialize formatter frame");
+        stdin
+            .write_all(frame.as_bytes())
+            .expect("write formatter frame");
+        stdin.write_all(b"\n").expect("write formatter newline");
+        stdin.flush().expect("flush formatter frame");
+    }
+
+    fn read_frame_bounded(&self, expected: &str) -> serde_json::Value {
+        let line = match self.frames.recv_timeout(TEST_TIMEOUT) {
+            Ok(Ok(line)) => line,
+            Ok(Err(error)) => panic!("formatter sidecar read failed before {expected}: {error}"),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                panic!("formatter sidecar did not emit {expected} before protocol deadline")
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("formatter sidecar stdout closed before {expected}")
+            }
+        };
+        serde_json::from_str(line.trim()).expect("valid formatter JSON frame")
+    }
+
+    fn wait_for_successful_exit(&mut self, timeout: Duration) -> ExitStatus {
+        self.stdin.take();
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.child.try_wait().expect("poll formatter sidecar exit") {
+                Some(status) => {
+                    self.exited = true;
+                    assert!(
+                        status.success(),
+                        "formatter sidecar shutdown must succeed: {status}"
+                    );
+                    return status;
+                }
+                None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+                None => {
+                    self.child
+                        .kill()
+                        .expect("kill formatter sidecar after shutdown deadline");
+                    let _ = self.child.wait();
+                    panic!("formatter sidecar did not exit before shutdown deadline");
+                }
+            }
+        }
+    }
+}
+
+impl Drop for RawFmtChild {
+    fn drop(&mut self) {
+        self.stdin.take();
+        if !self.exited {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
 
 #[path = "support/mcp_server.rs"]
 mod mcp_server;
@@ -57,7 +165,7 @@ use dependency_search::dependency_search_state_with_storage;
 /// `Accepted`. Used to assert that the `fmt` extension forwards paths correctly.
 #[derive(Clone, Default)]
 struct RecordingFormatQueue {
-    paths: Arc<Mutex<Vec<String>>>,
+    paths: Arc<(Mutex<Vec<String>>, Condvar)>,
 }
 
 impl RecordingFormatQueue {
@@ -66,13 +174,28 @@ impl RecordingFormatQueue {
     }
 
     fn recorded(&self) -> Vec<String> {
-        self.paths.lock().expect("lock").clone()
+        self.paths.0.lock().expect("lock").clone()
+    }
+
+    fn assert_count_unchanged_for(&self, expected: usize, window: Duration) {
+        let (paths, changed) = &*self.paths;
+        let paths = paths.lock().expect("lock");
+        let (paths, wait) = changed
+            .wait_timeout_while(paths, window, |paths| paths.len() == expected)
+            .expect("lock");
+        assert!(
+            wait.timed_out(),
+            "format queue changed during observation window: {paths:?}"
+        );
+        assert_eq!(paths.len(), expected, "unexpected format queue count");
     }
 }
 
 impl FormatQueuePort for RecordingFormatQueue {
     fn enqueue(&self, path: String) -> EnqueueResult {
-        self.paths.lock().expect("lock").push(path);
+        let (paths, changed) = &*self.paths;
+        paths.lock().expect("lock").push(path);
+        changed.notify_all();
         EnqueueResult::Accepted
     }
 }
@@ -511,6 +634,10 @@ fn formatting_rejects_dependency_paths_before_enqueue() {
                 "dependency://library/.tmp_write/..".to_owned(),
                 "invalid dependency locator",
             ),
+            (
+                "dependency://library/%2E%2E/a.rs".to_owned(),
+                "invalid dependency locator",
+            ),
         ] {
             let result = client
                 .peer()
@@ -526,6 +653,7 @@ fn formatting_rejects_dependency_paths_before_enqueue() {
             let error = match result.expect_err("formatter locator must be invalid params") {
                 rmcp::ServiceError::McpError(error) => {
                     assert_eq!(error.code.0, -32602);
+                    assert!(error.data.is_none());
                     error.message.to_string()
                 }
                 other => panic!("expected MCP invalid-params error, got {other:?}"),
@@ -565,45 +693,18 @@ fn fmt_process_concurrent_spawn_stress_20() {
         .map(|i| {
             let bin = bin.clone();
             std::thread::spawn(move || {
-                let mut child = Command::new(&bin)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::inherit())
-                    .spawn()
-                    .unwrap_or_else(|e| panic!("#{i}: spawn failed: {e}"));
-
-                let mut stdin = child.stdin.take().unwrap();
-                let stdout = child.stdout.take().unwrap();
-                let mut reader = BufReader::new(stdout);
-
-                let write_frame = |stdin: &mut std::process::ChildStdin,
-                                   frame: serde_json::Value| {
-                    let s = serde_json::to_string(&frame).unwrap();
-                    stdin.write_all(s.as_bytes()).unwrap();
-                    stdin.write_all(b"\n").unwrap();
-                    stdin.flush().unwrap();
-                };
-
-                let read_frame =
-                    |r: &mut BufReader<std::process::ChildStdout>| -> serde_json::Value {
-                        let mut line = String::new();
-                        r.read_line(&mut line).unwrap();
-                        serde_json::from_str(line.trim()).expect("valid JSON")
-                    };
+                let mut child = RawFmtChild::spawn(&bin);
 
                 // ── initialize ──
-                write_frame(
-                    &mut stdin,
-                    serde_json::json!({
-                        "jsonrpc": "2.0", "id": 0,
-                        "method": "initialize",
-                        "params": {
-                            "protocol_version": PROTOCOL_VERSION,
-                            "client_info": "stress-test/0.1.0"
-                        }
-                    }),
-                );
-                let init = read_frame(&mut reader);
+                child.write_frame(serde_json::json!({
+                    "jsonrpc": "2.0", "id": 0,
+                    "method": "initialize",
+                    "params": {
+                        "protocol_version": PROTOCOL_VERSION,
+                        "client_info": "stress-test/0.1.0"
+                    }
+                }));
+                let init = child.read_frame_bounded("initialize response");
                 assert!(
                     init.get("result").is_some(),
                     "#{i}: initialize must succeed; got: {init}"
@@ -612,33 +713,27 @@ fn fmt_process_concurrent_spawn_stress_20() {
                 // ── invokeTool(format, {path}) ──
                 // The extension will make a workspace/requestFormat host-call.
                 // We respond with "accepted".
-                write_frame(
-                    &mut stdin,
-                    serde_json::json!({
-                        "jsonrpc": "2.0", "id": 1,
-                        "method": "invokeTool",
-                        "params": {
-                            "name": "format",
-                            "params": { "path": format!("src/file_{i}.rs") }
-                        }
-                    }),
-                );
+                child.write_frame(serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1,
+                    "method": "invokeTool",
+                    "params": {
+                        "name": "format",
+                        "params": { "path": format!("src/file_{i}.rs") }
+                    }
+                }));
 
                 // Drain host-calls and collect the invokeTool response.
                 let mut invoke_resp: Option<serde_json::Value> = None;
                 for _ in 0..10 {
-                    let frame = read_frame(&mut reader);
+                    let frame = child.read_frame_bounded("invokeTool response or HostCall");
                     if frame.get("method").is_some() {
                         // Host-call from extension — respond with "accepted".
                         let call_id = frame["id"].clone();
-                        write_frame(
-                            &mut stdin,
-                            serde_json::json!({
-                                "jsonrpc": "2.0",
-                                "id": call_id,
-                                "result": "accepted"
-                            }),
-                        );
+                        child.write_frame(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": call_id,
+                            "result": "accepted"
+                        }));
                     } else {
                         invoke_resp = Some(frame);
                         break;
@@ -651,36 +746,28 @@ fn fmt_process_concurrent_spawn_stress_20() {
                 );
 
                 // ── deliverEvent(fileChanged) ──
-                write_frame(
-                    &mut stdin,
-                    serde_json::json!({
-                        "jsonrpc": "2.0", "id": 2,
-                        "method": "deliverEvent",
-                        "params": {
-                            "type": "DeliverEvent",
-                            "data": {
-                                "type": "FileChanged",
-                                "file_id": i as u64,
-                                "path": format!("src/changed_{i}.rs")
-                            }
-                        }
-                    }),
-                );
+                child.write_frame(serde_json::json!({
+                    "jsonrpc": "2.0", "id": 2,
+                    "method": "deliverEvent",
+                    "params": {
+                        "type": "FileChanged",
+                        "file_id": i as u64,
+                        "path": format!("src/changed_{i}.rs")
+                    }
+                }));
 
                 // Extension will make a requestFormat host-call then send Ack.
                 let mut event_ack: Option<serde_json::Value> = None;
                 for _ in 0..10 {
-                    let frame = read_frame(&mut reader);
+                    let frame =
+                        child.read_frame_bounded("deliverEvent acknowledgement or HostCall");
                     if frame.get("method").is_some() {
                         let call_id = frame["id"].clone();
-                        write_frame(
-                            &mut stdin,
-                            serde_json::json!({
-                                "jsonrpc": "2.0",
-                                "id": call_id,
-                                "result": "accepted"
-                            }),
-                        );
+                        child.write_frame(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": call_id,
+                            "result": "accepted"
+                        }));
                     } else {
                         event_ack = Some(frame);
                         break;
@@ -693,22 +780,100 @@ fn fmt_process_concurrent_spawn_stress_20() {
                 );
 
                 // ── shutdown ──
-                write_frame(
-                    &mut stdin,
-                    serde_json::json!({
-                        "jsonrpc": "2.0", "id": 3,
-                        "method": "shutdown"
-                    }),
-                );
-                let shutdown_ack = read_frame(&mut reader);
+                child.write_frame(serde_json::json!({
+                    "jsonrpc": "2.0", "id": 3,
+                    "method": "shutdown"
+                }));
+                let shutdown_ack = child.read_frame_bounded("shutdown acknowledgement");
                 assert!(
                     shutdown_ack.get("result").is_some(),
                     "#{i}: shutdown must ack; got: {shutdown_ack}"
                 );
 
-                child
-                    .wait()
-                    .unwrap_or_else(|e| panic!("#{i}: wait failed: {e}"));
+                child.wait_for_successful_exit(TEST_TIMEOUT);
+
+                let fixture = tempfile::tempdir().expect("workspace fixture");
+                let single_path = format!("src/single_{i}.rs");
+                let workspace_paths = [format!("README_{i}.md"), format!("src/lib_{i}.rs")];
+                let mut fs = InMemoryFs::new();
+                for path in &workspace_paths {
+                    fs.write(
+                        core_engine::domain::RelativePath::new(path),
+                        b"content".to_vec(),
+                    )
+                    .expect("workspace file write");
+                }
+
+                let recording = RecordingFormatQueue::new();
+                let adapter = SidecarHostAdapter::spawn(
+                    fmt_manifest(&bin),
+                    make_deps_with_fs_and_recording(fs, recording.clone()),
+                    TEST_TIMEOUT,
+                    None,
+                )
+                .unwrap_or_else(|error| panic!("#{i}: host spawn failed: {error}"));
+                let extensions = Arc::new(RwLock::new(ExtensionRegistry::new()));
+                extensions
+                    .write()
+                    .expect("extension registry lock")
+                    .register(adapter)
+                    .unwrap_or_else(|error| panic!("#{i}: registration failed: {error}"));
+                let mut registry = ExtensionMergedRegistry::new(
+                    dependency_search_state(fixture.path()),
+                    Arc::clone(&extensions),
+                );
+
+                let single = registry
+                    .call(
+                        "tower_fmt_format",
+                        serde_json::json!({"path": single_path}),
+                        &core_engine::domain::NeverCancelled,
+                    )
+                    .unwrap_or_else(|error| panic!("#{i}: single-file call failed: {error}"));
+                assert_eq!(
+                    single,
+                    serde_json::json!({"requested": 1, "accepted": 1, "dropped": 0}),
+                    "#{i}: unexpected single-file result"
+                );
+
+                let workspace = registry
+                    .call(
+                        "tower_fmt_format",
+                        serde_json::json!({}),
+                        &core_engine::domain::NeverCancelled,
+                    )
+                    .unwrap_or_else(|error| panic!("#{i}: workspace call failed: {error}"));
+                assert_eq!(
+                    workspace,
+                    serde_json::json!({"requested": 2, "accepted": 2, "dropped": 0}),
+                    "#{i}: unexpected workspace result"
+                );
+
+                let mut recorded = recording.recorded();
+                recorded.sort();
+                let mut expected = vec![single_path.clone()];
+                expected.extend(workspace_paths.iter().cloned());
+                expected.sort();
+                assert_eq!(recorded, expected, "#{i}: unexpected queued paths");
+
+                let temp_path =
+                    core_engine::domain::RelativePath::new(format!("src/generated_{i}.fmt.tmp.rs"));
+                let mut event_workspace = core_engine::domain::workspace::ProjectWorkspace::new();
+                let event_id = event_workspace
+                    .insert(
+                        temp_path.clone(),
+                        core_engine::domain::virtual_file::FileMetadata::default(),
+                    )
+                    .expect("event file id");
+                extensions
+                    .read()
+                    .expect("extension registry lock")
+                    .on_file_changed(event_id, &temp_path);
+                recording.assert_count_unchanged_for(3, Duration::from_millis(100));
+
+                drop(registry);
+                assert_eq!(Arc::strong_count(&extensions), 1);
+                drop(extensions);
             })
         })
         .collect();

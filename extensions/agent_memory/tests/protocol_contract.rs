@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeMap,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
     process::{Command, Stdio},
     sync::{
         Arc, Mutex,
@@ -11,9 +12,10 @@ use std::{
 };
 
 use agent_memory_extension::{
-    AgentMemoryLimitsConfig, Clock, EnrichmentProvider, EnrichmentProviderError, EnrichmentRequest,
-    EnrichmentResult, IdGenerator, MemoryApplication, MemoryId, MemoryRecord, MemoryStore,
-    MemoryType, PersistenceMode, PrivacyAction, PrivacyFilter, PrivacyRule, Provenance, Revision,
+    AgentMemoryLimitsConfig, AgentMemoryPlugin, Clock, EnrichmentProvider, EnrichmentProviderError,
+    EnrichmentRequest, EnrichmentResult, IdGenerator, MemoryApplication, MemoryId, MemoryRecord,
+    MemoryStore, MemoryType, PersistenceMode, PrivacyAction, PrivacyFilter, PrivacyRule,
+    Provenance, Revision,
     protocol::{
         self, ContextForTaskParams, ContextForTaskResult, ForgetParams, ForgetResult, GetParams,
         GetResult, RememberParams, RememberResult, SearchParams, SearchResult, TimelineParams,
@@ -22,6 +24,9 @@ use agent_memory_extension::{
     runtime::RuntimeProvider,
 };
 use extension_protocol::{Capability, messages::*};
+use extension_sdk::{
+    HostCallError, HostOperation, InMemoryHostResult, InMemoryTestHost, PluginError,
+};
 use serde_json::{Value, json};
 
 const FRAME_TIMEOUT: Duration = Duration::from_secs(2);
@@ -911,6 +916,221 @@ fn spawn_protocol_sidecar() -> (
     (child, stdin, rx)
 }
 
+#[test]
+fn memory_privacy_boundary_excludes_private_values_from_results_and_logs() {
+    let record_body = "PRIVATE-RECORD-BODY";
+    let idempotency_key = "PRIVATE-IDEMPOTENCY-KEY";
+    let provider_error = "PRIVATE-PROVIDER-ERROR";
+    let workspace_path = "PRIVATE-WORKSPACE-PATH";
+    let provider = TcpListener::bind("127.0.0.1:0").expect("bind private provider fixture");
+    let provider_address = provider
+        .local_addr()
+        .expect("private provider fixture address");
+    let (provider_seen_tx, provider_seen_rx) = mpsc::sync_channel(1);
+    let provider_thread = std::thread::spawn(move || {
+        let (mut stream, _) = provider.accept().expect("accept provider request");
+        stream
+            .set_read_timeout(Some(FRAME_TIMEOUT))
+            .expect("bound provider read timeout");
+        let mut request = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        loop {
+            let read = stream.read(&mut chunk).expect("read provider request");
+            request.extend_from_slice(&chunk[..read]);
+            let Some(header_end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") else {
+                continue;
+            };
+            let header_end = header_end + 4;
+            let headers = String::from_utf8_lossy(&request[..header_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                })
+                .expect("provider request must declare its body length");
+            if request.len() >= header_end + content_length {
+                break;
+            }
+        }
+        provider_seen_tx
+            .send(request)
+            .expect("publish provider request evidence");
+        let response = format!(
+            "HTTP/1.1 500 Internal Server Error\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{provider_error}",
+            provider_error.len()
+        );
+        stream
+            .write_all(response.as_bytes())
+            .expect("write private provider failure");
+    });
+
+    let (mut child, mut stdin, rx) = spawn_protocol_sidecar();
+    let mut config = durable_init_config(Some(json!({
+        "name":format!("http://{provider_address}/{provider_error}"),
+        "timeout_ms":500
+    })));
+    config["privacy"] = json!({"rules":[
+        {"id":"reject-private-input","pattern":"PRIVATE-(RECORD-BODY|IDEMPOTENCY-KEY)","action":"reject"},
+        {"id":"redact-workspace-path","pattern":"PRIVATE-WORKSPACE-PATH","action":"redact","replacement":"[filtered]"}
+    ]});
+    send_frame(
+        &mut stdin,
+        json!({"jsonrpc":"2.0","id":20,"method":"initialize","params":{
+            "protocol_version":1,"client_info":"privacy-protocol-contract",
+            "extension_config":config
+        }}),
+    );
+
+    let mut storage = MemoryHostFixture::empty();
+    let mut child_frames = Vec::new();
+    let mut log_calls = Vec::new();
+    loop {
+        let frame = rx
+            .recv_timeout(FRAME_TIMEOUT)
+            .expect("privacy runtime must initialize through bounded HostCalls");
+        child_frames.push(frame.clone());
+        if frame.get("method").is_some() {
+            let call: HostCall = serde_json::from_value(frame["params"].clone())
+                .expect("child HostCall must retain the shared wire type");
+            match call {
+                HostCall::Log { level, msg } => {
+                    log_calls.push((level, msg));
+                    send_frame(
+                        &mut stdin,
+                        json!({"jsonrpc":"2.0","id":frame["id"],"result":true}),
+                    );
+                }
+                HostCall::AgentMemoryStorageGet { .. }
+                | HostCall::AgentMemoryStorageScan { .. }
+                | HostCall::AgentMemoryStorageTransact { .. } => {
+                    storage.reply(&mut stdin, &frame);
+                }
+                other => panic!("unexpected initialization HostCall: {other:?}"),
+            }
+        } else if frame.get("id") == Some(&json!(20)) {
+            assert_eq!(frame["result"]["type"], "Initialized");
+            break;
+        }
+    }
+    assert!(
+        log_calls.is_empty(),
+        "the memory sidecar must not log record-derived private values"
+    );
+
+    for (id, body, key) in [
+        (21, record_body, "safe-key"),
+        (22, "safe-body", idempotency_key),
+    ] {
+        send_frame(
+            &mut stdin,
+            json!({"jsonrpc":"2.0","id":id,"method":"invokeTool","params":{
+                "name":"memory_remember","params":{
+                    "record":{"record_type":"observation","title":"private input","body":body,"provenance":{}},
+                    "idempotency_key":key
+                }
+            }}),
+        );
+        let frame = rx
+            .recv_timeout(FRAME_TIMEOUT)
+            .expect("privacy rejection must return a typed payload");
+        child_frames.push(frame.clone());
+        assert_eq!(frame["result"]["data"]["code"], "privacy_rejected");
+        assert_eq!(frame["result"]["data"]["durable"], false);
+    }
+
+    send_frame(
+        &mut stdin,
+        json!({"jsonrpc":"2.0","id":23,"method":"invokeTool","params":{
+            "name":"memory_remember","params":{
+                "record":{
+                    "record_type":"observation","title":"provider candidate","body":workspace_path,
+                    "provenance":{"paths":[workspace_path]}
+                },
+                "idempotency_key":"provider-candidate"
+            }
+        }}),
+    );
+    loop {
+        let frame = rx
+            .recv_timeout(FRAME_TIMEOUT)
+            .expect("redacted record must complete before the provider failure");
+        child_frames.push(frame.clone());
+        if frame.get("method").is_some() {
+            let call: HostCall = serde_json::from_value(frame["params"].clone())
+                .expect("storage HostCall must retain the shared wire type");
+            match call {
+                HostCall::AgentMemoryStorageGet { .. }
+                | HostCall::AgentMemoryStorageScan { .. }
+                | HostCall::AgentMemoryStorageTransact { .. } => {
+                    storage.reply(&mut stdin, &frame);
+                }
+                HostCall::Log { level, msg } => {
+                    log_calls.push((level, msg));
+                    send_frame(
+                        &mut stdin,
+                        json!({"jsonrpc":"2.0","id":frame["id"],"result":true}),
+                    );
+                }
+                other => panic!("unexpected memory HostCall: {other:?}"),
+            }
+        } else if frame.get("id") == Some(&json!(23)) {
+            assert_eq!(frame["result"]["data"]["code"], "ok");
+            break;
+        }
+    }
+
+    let provider_deadline = Instant::now() + Duration::from_millis(150);
+    while Instant::now() < provider_deadline {
+        match rx.recv_timeout(Duration::from_millis(10)) {
+            Ok(frame) => {
+                child_frames.push(frame.clone());
+                if frame.get("method").is_some() {
+                    let call: HostCall = serde_json::from_value(frame["params"].clone())
+                        .expect("post-publication HostCall must remain typed");
+                    match call {
+                        HostCall::AgentMemoryStorageGet { .. }
+                        | HostCall::AgentMemoryStorageScan { .. }
+                        | HostCall::AgentMemoryStorageTransact { .. } => {
+                            storage.reply(&mut stdin, &frame);
+                        }
+                        HostCall::Log { level, msg } => {
+                            log_calls.push((level, msg));
+                            send_frame(
+                                &mut stdin,
+                                json!({"jsonrpc":"2.0","id":frame["id"],"result":true}),
+                            );
+                        }
+                        other => panic!("unexpected provider HostCall: {other:?}"),
+                    }
+                }
+            }
+            Err(_) => std::thread::yield_now(),
+        }
+    }
+    let provider_request = provider_seen_rx
+        .recv_timeout(FRAME_TIMEOUT)
+        .expect("the redacted record must reach the real failing provider");
+    assert!(String::from_utf8_lossy(&provider_request).contains("[filtered]"));
+    provider_thread.join().expect("provider fixture must join");
+
+    let observations = format!(
+        "{:?}{}",
+        log_calls,
+        serde_json::to_string(&child_frames).unwrap()
+    );
+    for secret in [record_body, idempotency_key, provider_error, workspace_path] {
+        assert!(
+            !observations.contains(secret),
+            "private producer value escaped the plugin boundary: {secret}"
+        );
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn send_frame(stdin: &mut std::process::ChildStdin, frame: Value) {
     writeln!(stdin, "{frame}").expect("write protocol frame");
     stdin.flush().expect("flush protocol frame");
@@ -931,6 +1151,155 @@ fn durable_init_config(provider: Option<Value>) -> Value {
         "privacy":{"rules":[]},
         "provider":provider
     })
+}
+
+fn initialized_plugin_host() -> InMemoryTestHost<AgentMemoryPlugin> {
+    let mut host = InMemoryTestHost::new(AgentMemoryPlugin, [Capability::AgentMemoryStorage], [])
+        .expect("agent-memory plugin descriptor must be valid");
+    host.initialize(InitParams {
+        protocol_version: extension_protocol::PROTOCOL_VERSION,
+        client_info: "agent-memory-storage-seam".to_owned(),
+        extension_config: Some(durable_init_config(None)),
+    })
+    .expect("agent-memory plugin must initialize through the storage seam");
+    host
+}
+
+fn assert_server_error(error: PluginError) {
+    assert!(matches!(
+        error,
+        PluginError::Protocol { error } if error.code == -32_000
+    ));
+}
+
+#[test]
+fn plugin_storage_seam_uses_bounded_shared_dtos() {
+    let mut host = initialized_plugin_host();
+    let initialization = host
+        .recorded_host_calls()
+        .iter()
+        .map(|record| &record.call)
+        .collect::<Vec<_>>();
+    assert!(matches!(
+        initialization.as_slice(),
+        [
+            HostCall::AgentMemoryStorageGet { request: AgentMemoryGetRequest { key } },
+            HostCall::AgentMemoryStorageScan { request: AgentMemoryScanRequest { prefix, cursor: None, limit: 100 } },
+            HostCall::AgentMemoryStorageTransact { request: AgentMemoryTransactionRequest { conditions, mutations } },
+        ] if key == b"meta/schema"
+            && prefix.is_empty()
+            && conditions == &[AgentMemoryCondition::KeyAbsent { key: b"meta/schema".to_vec() }]
+            && mutations == &[AgentMemoryMutation::Put {
+                key: b"meta/schema".to_vec(),
+                value: br#"{"version":1}"#.to_vec(),
+            }]
+    ));
+
+    host.seed_host_result(InMemoryHostResult::AgentMemoryTransact(
+        AgentMemoryTransactionOutcome::Committed {
+            generation: 7,
+            durable: true,
+        },
+    ));
+    let durable = host
+        .invoke_tool(
+            "memory_remember",
+            json!({
+                "record":{"record_type":"observation","title":"durable","body":"body","provenance":{}},
+                "idempotency_key":"durable-key"
+            }),
+        )
+        .expect("committed transaction must return a typed payload");
+    assert_eq!(durable["code"], "ok");
+    assert_eq!(durable["durable"], true);
+
+    for (outcome, code) in [
+        (
+            AgentMemoryTransactionOutcome::Conflict,
+            "storage_unavailable",
+        ),
+        (
+            AgentMemoryTransactionOutcome::Failure {
+                failure: AgentMemoryStorageFailure::Unavailable,
+            },
+            "storage_unavailable",
+        ),
+        (
+            AgentMemoryTransactionOutcome::Failure {
+                failure: AgentMemoryStorageFailure::CommitOutcomeUnknown,
+            },
+            "commit_outcome_unknown",
+        ),
+    ] {
+        let mut outcome_host = initialized_plugin_host();
+        outcome_host.seed_host_result(InMemoryHostResult::AgentMemoryTransact(outcome));
+        let payload = outcome_host
+            .invoke_tool(
+                "memory_remember",
+                json!({
+                    "record":{"record_type":"observation","title":"failure","body":"body","provenance":{}},
+                    "idempotency_key":format!("outcome-{code}")
+                }),
+            )
+            .expect("expected storage outcomes must remain typed payloads");
+        assert_eq!(payload["code"], code);
+        assert_eq!(payload["durable"], false);
+    }
+
+    for (operation, name, params) in [
+        (
+            HostOperation::AgentMemoryGet,
+            "memory_get",
+            json!({"ids":["id-1"]}),
+        ),
+        (
+            HostOperation::AgentMemoryScan,
+            "memory_search",
+            json!({"query":"memory","page":{"limit":1,"response_bytes":1024}}),
+        ),
+        (
+            HostOperation::AgentMemoryTransact,
+            "memory_remember",
+            json!({
+                "record":{"record_type":"observation","title":"adapter","body":"body","provenance":{}},
+                "idempotency_key":"adapter-failure"
+            }),
+        ),
+    ] {
+        let mut failed_host = initialized_plugin_host();
+        failed_host.inject_host_failure(operation, HostCallError::InvalidResult);
+        assert_server_error(
+            failed_host
+                .invoke_tool(name, params)
+                .expect_err("malformed host results must be sanitized plugin failures"),
+        );
+    }
+
+    let mut unavailable_host = initialized_plugin_host();
+    unavailable_host
+        .inject_host_failure(HostOperation::AgentMemoryTransact, HostCallError::Rejected);
+    let unavailable = unavailable_host
+        .invoke_tool(
+            "memory_remember",
+            json!({
+                "record":{"record_type":"observation","title":"unavailable","body":"body","provenance":{}},
+                "idempotency_key":"unavailable"
+            }),
+        )
+        .expect("rejected storage calls must remain typed unavailable payloads");
+    assert_eq!(unavailable["code"], "storage_unavailable");
+    assert_eq!(unavailable["durable"], false);
+
+    let calls = host.recorded_host_calls();
+    assert!(calls.iter().any(|record| matches!(
+        record.call,
+        HostCall::AgentMemoryStorageGet { ref request } if !request.key.is_empty()
+    )));
+    assert!(calls.iter().any(|record| matches!(
+        record.call,
+        HostCall::AgentMemoryStorageTransact { ref request }
+            if !request.conditions.is_empty() && !request.mutations.is_empty()
+    )));
 }
 
 /// A host-owned storage fixture.  It deliberately validates both halves of the
@@ -1115,8 +1484,8 @@ fn host_frames_are_preserved_while_memory_host_calls_are_pending() {
     }
 
     assert_eq!(replies[&1]["result"]["type"], "Initialized");
-    assert_eq!(replies[&2]["result"]["type"], "Ack");
-    assert_eq!(replies[&3]["result"]["type"], "Ack");
+    assert!(replies[&2]["result"].is_null());
+    assert!(replies[&3]["result"].is_null());
     assert!(
         migration_frame_was_queued,
         "the schema migration HostCall must be held while a nonmatching frame arrives"
@@ -1166,7 +1535,7 @@ fn host_frames_are_preserved_while_memory_host_calls_are_pending() {
         "durable"
     );
     assert_eq!(ordinary_replies[&4]["result"]["data"]["durable"], true);
-    assert_eq!(ordinary_replies[&5]["result"]["type"], "Ack");
+    assert!(ordinary_replies[&5]["result"].is_null());
     assert!(storage.calls.contains_key("agent_memory/storage/get"));
     assert!(storage.calls.contains_key("agent_memory/storage/scan"));
     assert!(storage.calls.contains_key("agent_memory/storage/transact"));
@@ -1263,13 +1632,23 @@ fn provider_timeout_preserves_baseline_tool_availability() {
 
     // The process assertions independently prove that provider configuration
     // does not make baseline memory tools depend on provider availability.
+    let provider_listener = TcpListener::bind("127.0.0.1:0").expect("bind held provider");
+    provider_listener
+        .set_nonblocking(true)
+        .expect("configure held provider");
+    let provider_endpoint = format!(
+        "http://{}/enrich",
+        provider_listener
+            .local_addr()
+            .expect("held provider address")
+    );
     let (mut child, mut stdin, rx) = spawn_protocol_sidecar();
     send_frame(
         &mut stdin,
         json!({"jsonrpc":"2.0","id":10,"method":"initialize","params":{
             "protocol_version":1,"client_info":"protocol-contract",
             "extension_config":durable_init_config(Some(json!({
-                "name":"held-local-provider","timeout_ms":500
+                "name":provider_endpoint,"timeout_ms":500
             })))
         }}),
     );
@@ -1297,22 +1676,34 @@ fn provider_timeout_preserves_baseline_tool_availability() {
         }}),
     );
 
-    let mut remember_completed = false;
-    let (provider_started, provider_read) = loop {
+    loop {
         let frame = rx
             .recv_timeout(FRAME_TIMEOUT)
-            .expect("configured provider operation must start after baseline publication");
+            .expect("baseline publication must complete with provider configured");
         if frame.get("method").is_some() {
-            if remember_completed {
-                break (Instant::now(), frame);
-            }
             storage.reply(&mut stdin, &frame);
         } else if frame.get("id") == Some(&json!(13)) {
             assert_eq!(frame["result"]["data"]["code"], "ok");
             assert_eq!(frame["result"]["data"]["durable"], true);
-            remember_completed = true;
+            break;
+        }
+    }
+
+    let provider_deadline = Instant::now() + FRAME_TIMEOUT;
+    let held_provider = loop {
+        match provider_listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < provider_deadline,
+                    "configured provider operation must start after baseline publication"
+                );
+                std::thread::yield_now();
+            }
+            Err(error) => panic!("failed to accept held provider request: {error}"),
         }
     };
+    let provider_started = Instant::now();
 
     // Queue baseline requests while the enrichment adapter is inside its
     // configured operation. The pending storage HostCall preserves them, and
@@ -1329,9 +1720,6 @@ fn provider_timeout_preserves_baseline_tool_availability() {
             "name":"memory_search","params":{"query":"baseline memory"}
         }}),
     );
-
-    assert!(provider_read.get("method").is_some());
-    storage.reply(&mut stdin, &provider_read);
 
     let mut results = BTreeMap::<u64, Value>::new();
     while results.len() < 2 {
@@ -1362,6 +1750,7 @@ fn provider_timeout_preserves_baseline_tool_availability() {
         "expired provider work must not emit a late result"
     );
 
+    drop(held_provider);
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -1455,7 +1844,7 @@ fn enrichment_workers_are_optional_bounded_and_joined_on_shutdown() {
             .count();
         assert_eq!(
             task_count,
-            if configured { 2 } else { 1 },
+            if configured { 3 } else { 2 },
             "worker count after 32 remembers"
         );
         // Hold the actual HTTP connection without replying. Shutdown must cancel

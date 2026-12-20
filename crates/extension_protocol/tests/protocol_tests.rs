@@ -1,7 +1,10 @@
 use extension_protocol::{
-    Activation, Capability, Event, ExtensionFault, ExtensionManifest, HostCall, InitParams,
-    InitResult, PROTOCOL_VERSION, ProtocolError, Request, Response, TimeoutDetail, ToolDecl,
+    Activation, AgentMemoryGetRequest, AgentMemoryGetResult, AgentMemoryScanRequest,
+    AgentMemoryScanResult, AgentMemoryTransactionOutcome, AgentMemoryTransactionRequest,
+    Capability, Event, ExtensionFault, ExtensionManifest, HostCall, InitParams, InitResult,
+    PROTOCOL_VERSION, ProtocolError, Request, Response, TimeoutDetail, ToolDecl,
 };
+use extension_sdk as sdk;
 
 fn workspace_root() -> std::path::PathBuf {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
@@ -31,6 +34,113 @@ fn toml_string_array<'a>(value: &'a toml::Value, key: &str) -> Vec<&'a str> {
                 .unwrap_or_else(|| panic!("workspace.{key} entries must be strings"))
         })
         .collect()
+}
+
+#[test]
+fn public_sdk_reexports_canonical_host_call_contracts() {
+    let get = AgentMemoryGetRequest { key: vec![1, 2] };
+    let scan = AgentMemoryScanRequest {
+        prefix: vec![3],
+        cursor: Some(vec![4]),
+        limit: 5,
+    };
+    let transaction = AgentMemoryTransactionRequest {
+        conditions: Vec::new(),
+        mutations: Vec::new(),
+    };
+
+    let _: sdk::AgentMemoryGetRequest = get.clone();
+    let _: sdk::AgentMemoryScanRequest = scan.clone();
+    let _: sdk::AgentMemoryTransactionRequest = transaction.clone();
+    let _: sdk::AgentMemoryGetResult = AgentMemoryGetResult {
+        value: Some(vec![6]),
+        generation: 7,
+    };
+    let _: sdk::AgentMemoryScanResult = AgentMemoryScanResult {
+        entries: Vec::new(),
+        next_cursor: None,
+        generation: 8,
+    };
+    let _: sdk::AgentMemoryTransactionOutcome = AgentMemoryTransactionOutcome::Conflict;
+    let _: sdk::HostCall = HostCall::ListFiles;
+    let _: u32 = sdk::PROTOCOL_VERSION;
+    assert_eq!(sdk::PROTOCOL_VERSION, PROTOCOL_VERSION);
+    assert_eq!(
+        serde_json::to_value(HostCall::AgentMemoryStorageGet {
+            request: get.clone(),
+        })
+        .unwrap(),
+        serde_json::json!({
+            "type": "AgentMemoryStorageGet",
+            "request": { "key": [1, 2] }
+        })
+    );
+    assert_eq!(
+        serde_json::to_value(HostCall::AgentMemoryStorageScan {
+            request: scan.clone(),
+        })
+        .unwrap(),
+        serde_json::json!({
+            "type": "AgentMemoryStorageScan",
+            "request": { "prefix": [3], "cursor": [4], "limit": 5 }
+        })
+    );
+    assert_eq!(
+        serde_json::to_value(HostCall::AgentMemoryStorageTransact {
+            request: transaction.clone(),
+        })
+        .unwrap(),
+        serde_json::json!({
+            "type": "AgentMemoryStorageTransact",
+            "request": { "conditions": [], "mutations": [] }
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<Option<Vec<u8>>>(serde_json::Value::Null).unwrap(),
+        None
+    );
+
+    let _: AgentMemoryGetResult =
+        serde_json::from_value(serde_json::json!({ "value": [6], "generation": 7 })).unwrap();
+    let _: AgentMemoryScanResult = serde_json::from_value(serde_json::json!({
+        "entries": [],
+        "next_cursor": null,
+        "generation": 8
+    }))
+    .unwrap();
+    let _: AgentMemoryTransactionOutcome = serde_json::from_value(serde_json::json!({
+        "type": "Committed",
+        "generation": 9,
+        "durable": true
+    }))
+    .unwrap();
+}
+
+#[test]
+fn typed_host_results_reject_malformed_wire_values() {
+    for malformed in [
+        serde_json::json!({ "value": "private-key", "generation": 1 }),
+        serde_json::json!({ "value": null, "generation": "one" }),
+        serde_json::json!({ "value": null, "generation": 1, "path": "/private" }),
+    ] {
+        assert!(serde_json::from_value::<AgentMemoryGetResult>(malformed).is_err());
+    }
+
+    for malformed in [
+        serde_json::json!({ "entries": {}, "next_cursor": null, "generation": 1 }),
+        serde_json::json!({ "entries": [], "next_cursor": "private-key", "generation": 1 }),
+        serde_json::json!({ "entries": [], "next_cursor": null }),
+    ] {
+        assert!(serde_json::from_value::<AgentMemoryScanResult>(malformed).is_err());
+    }
+
+    for malformed in [
+        serde_json::json!({ "type": "Committed", "generation": 1, "durable": "true" }),
+        serde_json::json!({ "type": "Conflict", "generation": 1 }),
+        serde_json::json!({ "type": "Unknown" }),
+    ] {
+        assert!(serde_json::from_value::<AgentMemoryTransactionOutcome>(malformed).is_err());
+    }
 }
 
 #[test]

@@ -131,6 +131,23 @@ tower extension check .
 that `extension.toml` declares in `command[0]`. Both `check` and `link` require that executable.
 If you see `E_EXT_PACKAGE_EXECUTABLE` immediately after `new`, build the project and retry.
 
+To assemble and validate the same release package layout used by distribution, run:
+
+```bash
+make dist
+```
+
+`make dist` builds the selected bundled extensions, places each manifest beside its executable,
+re-extracts the tarball, and runs the archive's own `tower extension check` against every selected
+package before writing the checksum. For a previously extracted archive, validate it directly with:
+
+```bash
+scripts/verify_release_extensions.sh <extracted-root> ast debug fmt lint lsp semantic_context agent_memory
+```
+
+This check is static: it validates package contents without launching extension sidecars or the
+daemon. The extension list defaults to the `EXTENSIONS` selection in `Makefile`.
+
 For `link`, the first path identifies the package containing `extension.toml`. Always pass
 the target workspace explicitly, for example `tower extension link . --workspace-dir ../editor` from the project directory.
 The global option also works before `extension`.

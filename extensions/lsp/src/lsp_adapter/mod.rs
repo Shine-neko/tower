@@ -76,21 +76,17 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::local::{
+    CodeIntelError, CodeIntelligencePort, Diagnostic, DocumentSyncPort, Hover, Location,
+    NavigationPort, PathExclusionDecision, PathExclusionError, PathExclusionPort, Position,
+    PrepareRenameResult, Range, RelativePath, RenameNavigationError, Severity, Symbol,
+    WorkspacePathExclusion, compute_content_version,
+};
 use crate::lsp_adapter::decode::{
     RawLocation, UriAccessPolicy, UriClassification, WorkspaceEditDecodeError,
     decode_workspace_edit as decode_workspace_edit_spans,
 };
 use crate::lsp_adapter::documents::{DocSync, DocumentTracker};
-use core_engine::adapters::fs::WorkspacePathExclusion;
-use core_engine::domain::RelativePath;
-use core_engine::domain::code_intel::{
-    Diagnostic, Hover, Location, Position, Range, Severity, Symbol,
-};
-use core_engine::domain::mutation::compute_content_version;
-use core_engine::ports::{
-    CodeIntelError, CodeIntelligencePort, DocumentSyncPort, NavigationPort, PathExclusionDecision,
-    PathExclusionError, PathExclusionPort, PrepareRenameResult, RenameNavigationError,
-};
 use extension_protocol::messages::{
     CleanupCoverage, LspOutcomeCode, PathMoveKind, PathRenameError, PathRenameErrorCode,
     PathRenamePlanningRequest, SafeDeleteCleanupEdit, SafeDeletePosition, SafeDeleteReference,
@@ -133,6 +129,7 @@ impl core::error::Error for LspSessionError {}
 /// serve loop can push `notifications/resources/updated` to subscribers.
 #[derive(Debug, Clone)]
 pub struct DiagnosticsEvent {
+    #[allow(dead_code)]
     pub uri: String,
     // `diagnostics` and `generation` are populated by the reader thread for
     // potential future use; the push forwarder currently only forwards the URI.
@@ -1491,30 +1488,20 @@ impl LspClientAdapter {
         let reader_process = Arc::downgrade(&process);
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
-            loop {
+            let exit = loop {
                 match jsonrpc::read_message(&mut reader) {
                     Ok(Some(msg)) => dispatcher.dispatch(&msg),
-                    Ok(None) => break,
-                    Err(error) => {
-                        reader_exit_clone
-                            .store(classify_reader_error(&error) as u8, Ordering::Relaxed);
-                        break;
-                    }
+                    Ok(None) => break ReaderExit::Crashed,
+                    Err(error) => break classify_reader_error(&error),
                 }
-            }
-            // Reader thread exits on EOF (server died, crashed, or was killed).
-            // Release publishes the exit cause before waking every waiter.
-            {
-                // Synchronize the terminal predicate with readiness waiters so
-                // EOF cannot be lost between their predicate check and wait.
-                let _state = state_clone.0.lock().unwrap_or_else(|p| p.into_inner());
-                dead_flag_clone.store(true, Ordering::Release);
-                state_clone.1.notify_all();
-            }
-            {
-                let _responses = responses_clone.0.lock().unwrap_or_else(|p| p.into_inner());
-                responses_clone.1.notify_all();
-            }
+            };
+            publish_reader_exit(
+                &state_clone,
+                &responses_clone,
+                &dead_flag_clone,
+                &reader_exit_clone,
+                exit,
+            );
             if let Some(process) = reader_process.upgrade() {
                 let _ = process.stop_and_reap();
             }
@@ -1885,6 +1872,11 @@ impl LspClientAdapter {
         loop {
             if let Some(msg) = map.get_mut(&id).and_then(Option::take) {
                 map.remove(&id);
+                if msg.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+                    || msg.get("id").and_then(Value::as_i64) != Some(id)
+                {
+                    return Err(malformed_response());
+                }
                 let has_result = msg.get("result").is_some();
                 let has_error = msg.get("error").is_some();
                 if has_result == has_error {
@@ -2121,6 +2113,7 @@ impl LspClientAdapter {
         workspace_locations(raws, &self.workspace_root, self.exclusions.as_ref())
     }
 
+    #[allow(dead_code)]
     fn prepare_rename_query(
         &self,
         path: &RelativePath,
@@ -2131,6 +2124,7 @@ impl LspClientAdapter {
         decode_prepare_rename_typed(value)
     }
 
+    #[allow(dead_code)]
     fn prepare_rename_value(
         &self,
         path: &RelativePath,
@@ -2205,6 +2199,30 @@ impl LspClientAdapter {
                 }
             }
         }
+    }
+}
+
+/// Publish a terminal reader outcome before making either class of waiter
+/// observable. Both the diagnostics state condition and request-response
+/// condition may be awaiting an LSP reader failure.
+fn publish_reader_exit(
+    state: &SharedState,
+    responses: &ResponseCache,
+    dead_flag: &AtomicBool,
+    reader_exit: &AtomicU8,
+    exit: ReaderExit,
+) {
+    reader_exit.store(exit as u8, Ordering::Release);
+    {
+        // Synchronize the terminal predicate with diagnostics/readiness waiters
+        // so an exit cannot be lost between their predicate check and wait.
+        let _state = state.0.lock().unwrap_or_else(|p| p.into_inner());
+        dead_flag.store(true, Ordering::Release);
+        state.1.notify_all();
+    }
+    {
+        let _responses = responses.0.lock().unwrap_or_else(|p| p.into_inner());
+        responses.1.notify_all();
     }
 }
 
@@ -3349,7 +3367,9 @@ fn looks_like_workspace_edit(value: &Value) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+#[allow(dead_code)]
+pub(crate) mod tests {
+    use std::collections::HashMap;
     use std::io::{BufReader, Error, ErrorKind, Write};
     #[cfg(target_os = "linux")]
     use std::path::Path;
@@ -3368,14 +3388,15 @@ mod tests {
         SemanticCapabilities, ServerProcess, ServerProcessFault, SharedState, UriAccessPolicy,
         UriClassification, Writer, build_dispatcher, classify_reader_error, current_generation,
         decode, initialize_params, mark_ready, parse_publish_diagnostics, path_to_uri,
-        progress_kind, record_diagnostics, server_status_is_quiescent, wait_for_settled,
-        workspace_locations,
+        progress_kind, publish_reader_exit, record_diagnostics, server_status_is_quiescent,
+        wait_for_settled, workspace_locations,
+    };
+    use crate::local::{
+        CodeIntelError, Diagnostic, DocumentSyncPort, Location, NavigationPort, Position, Range,
+        RelativePath, Severity,
     };
     use crate::lsp_adapter::documents::DocumentTracker;
     use crate::lsp_adapter::pool::PooledSession;
-    use core_engine::domain::RelativePath;
-    use core_engine::domain::code_intel::{Diagnostic, Location, Position, Range, Severity};
-    use core_engine::ports::{CodeIntelError, DocumentSyncPort, NavigationPort};
     use extension_protocol::{
         LspOutcomeCode, TypeHierarchyDirection, TypeHierarchyQuery, TypeHierarchyRange,
     };
@@ -4006,8 +4027,30 @@ mod tests {
         }
     }
 
-    fn empty_ignore() -> core_engine::test_support::InMemoryPathExclusion {
-        core_engine::test_support::InMemoryPathExclusion::new(Default::default())
+    #[derive(Default)]
+    struct TestExclusions {
+        exclude_generated: bool,
+    }
+
+    impl crate::local::PathExclusionPort for TestExclusions {
+        fn classify(
+            &self,
+            path: &RelativePath,
+        ) -> Result<crate::local::PathExclusionDecision, crate::local::PathExclusionError> {
+            let excluded = path.as_str().split('/').any(|part| part.starts_with('.'))
+                || (self.exclude_generated && path.as_str().ends_with(".gen.rs"));
+            Ok(if excluded {
+                crate::local::PathExclusionDecision::Excluded(
+                    crate::local::PathExclusionReason::Policy,
+                )
+            } else {
+                crate::local::PathExclusionDecision::Allowed
+            })
+        }
+    }
+
+    fn empty_ignore() -> TestExclusions {
+        TestExclusions::default()
     }
 
     #[test]
@@ -4035,12 +4078,9 @@ mod tests {
     #[test]
     fn ignored_location_is_dropped() {
         let root = std::path::Path::new("/w");
-        let ignore = core_engine::test_support::InMemoryPathExclusion::new(
-            core_engine::test_support::PathExclusionFixture {
-                files: vec![(RelativePath::new(".towerignore"), b"*.gen.rs".to_vec())],
-                ..Default::default()
-            },
-        );
+        let ignore = TestExclusions {
+            exclude_generated: true,
+        };
 
         let out = workspace_locations(
             vec![
@@ -4057,7 +4097,7 @@ mod tests {
 
     #[test]
     fn workspace_locations_classifies_each_path_once_and_preserves_interleaved_ranges() {
-        use core_engine::ports::{PathExclusionDecision, PathExclusionError, PathExclusionPort};
+        use crate::local::{PathExclusionDecision, PathExclusionError, PathExclusionPort};
 
         #[derive(Default)]
         struct CountingExclusions(Mutex<Vec<String>>);
@@ -4261,6 +4301,7 @@ mod tests {
                 cache.insert(
                     1,
                     Some(json!({
+                        "jsonrpc": "2.0",
                         "id": 1,
                         "result": {
                             "capabilities": {
@@ -4723,7 +4764,10 @@ mod tests {
     fn complete_responses(responses: ResponseCache, responses_by_id: Vec<serde_json::Value>) {
         std::thread::spawn(move || {
             let (lock, cvar) = &*responses;
-            for response in responses_by_id {
+            for mut response in responses_by_id {
+                if response.get("jsonrpc").is_none() {
+                    response["jsonrpc"] = serde_json::Value::String("2.0".to_owned());
+                }
                 let id = response["id"].as_i64().expect("test response has id");
                 let cache = lock.lock().unwrap();
                 let (mut cache, timeout) = cvar
@@ -5130,7 +5174,7 @@ mod tests {
             let (lock, cvar) = &*responder_responses;
             lock.lock().unwrap().insert(
                 1,
-                Some(json!({"id": 1, "result": [hierarchy_item("Root", 5, "file:///workspace/src/main.rs", 4, 9)]})),
+                Some(json!({"jsonrpc": "2.0", "id": 1, "result": [hierarchy_item("Root", 5, "file:///workspace/src/main.rs", 4, 9)]})),
             );
             cvar.notify_all();
             second_admitted_rx
@@ -5690,14 +5734,14 @@ mod tests {
                 result,
                 super::RequestOutcome::Error(super::RequestFailure::Timeout)
             ));
-            dispatcher.dispatch(&json!({"id": id, "result": {}}));
-            dispatcher.dispatch(&json!({"id": id + 1000, "result": {}}));
+            dispatcher.dispatch(&json!({"jsonrpc": "2.0", "id": id, "result": {}}));
+            dispatcher.dispatch(&json!({"jsonrpc": "2.0", "id": id + 1000, "result": {}}));
             assert!(responses.0.lock().unwrap().is_empty());
         }
         {
             let _pending = super::PendingRequest::new(&responses, 100);
-            dispatcher.dispatch(&json!({"id": 100, "result": "first"}));
-            dispatcher.dispatch(&json!({"id": 100, "result": "duplicate"}));
+            dispatcher.dispatch(&json!({"jsonrpc": "2.0", "id": 100, "result": "first"}));
+            dispatcher.dispatch(&json!({"jsonrpc": "2.0", "id": 100, "result": "duplicate"}));
             assert_eq!(
                 responses.0.lock().unwrap()[&100].as_ref().unwrap()["result"],
                 "first"
@@ -5772,7 +5816,7 @@ mod tests {
                 }
                 let dispatched = written_method_count(&sink, "textDocument/references") == 1;
                 super::Dispatcher::new(Arc::clone(&responses))
-                    .dispatch(&json!({"id":1,"result":[]}));
+                    .dispatch(&json!({"jsonrpc":"2.0","id":1,"result":[]}));
                 let result = rx.recv_timeout(Duration::from_secs(2));
                 {
                     let _state = adapter.state.0.lock().unwrap();
@@ -5830,7 +5874,8 @@ mod tests {
             let result = rx.recv_timeout(Duration::from_secs(2));
             // If a regression ignores EOF, release its pending response too so
             // the harness can fail without stranding a scoped thread.
-            super::Dispatcher::new(Arc::clone(&responses)).dispatch(&json!({"id":1,"result":[]}));
+            super::Dispatcher::new(Arc::clone(&responses))
+                .dispatch(&json!({"jsonrpc":"2.0","id":1,"result":[]}));
             worker.join().unwrap();
             assert!(dispatched);
             assert_eq!(
@@ -5838,6 +5883,71 @@ mod tests {
                 Ok(Err(LspSessionError::Backend(LspOutcomeCode::ServerCrashed)))
             );
         });
+    }
+
+    pub(crate) fn reader_exit_cause_is_published_before_waiters_are_woken() {
+        let state = new_state();
+        let responses: ResponseCache = Arc::new((Mutex::new(HashMap::new()), Condvar::new()));
+        let dead_flag = Arc::new(AtomicBool::new(false));
+        let reader_exit = Arc::new(AtomicU8::new(ReaderExit::Crashed as u8));
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+
+        std::thread::scope(|scope| {
+            let diagnostics_state = Arc::clone(&state);
+            let diagnostics_dead = Arc::clone(&dead_flag);
+            let diagnostics_exit = Arc::clone(&reader_exit);
+            let diagnostics_barrier = Arc::clone(&barrier);
+            let diagnostics_wake = wake_tx.clone();
+            scope.spawn(move || {
+                let (lock, cvar) = &*diagnostics_state;
+                let state = lock.lock().unwrap();
+                diagnostics_barrier.wait();
+                let _state = cvar
+                    .wait_while(state, |_| !diagnostics_dead.load(Ordering::Acquire))
+                    .unwrap();
+                diagnostics_wake
+                    .send(ReaderExit::from_u8(
+                        diagnostics_exit.load(Ordering::Acquire),
+                    ))
+                    .unwrap();
+            });
+
+            let response_cache = Arc::clone(&responses);
+            let response_dead = Arc::clone(&dead_flag);
+            let response_exit = Arc::clone(&reader_exit);
+            let response_barrier = Arc::clone(&barrier);
+            scope.spawn(move || {
+                let (lock, cvar) = &*response_cache;
+                let responses = lock.lock().unwrap();
+                response_barrier.wait();
+                let _responses = cvar
+                    .wait_while(responses, |_| !response_dead.load(Ordering::Acquire))
+                    .unwrap();
+                wake_tx
+                    .send(ReaderExit::from_u8(response_exit.load(Ordering::Acquire)))
+                    .unwrap();
+            });
+
+            barrier.wait();
+            publish_reader_exit(
+                &state,
+                &responses,
+                &dead_flag,
+                &reader_exit,
+                ReaderExit::Malformed,
+            );
+        });
+
+        assert_eq!(
+            wake_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(ReaderExit::Malformed)
+        );
+        assert_eq!(
+            wake_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(ReaderExit::Malformed)
+        );
+        assert!(dead_flag.load(Ordering::Acquire));
     }
 
     #[test]
@@ -5878,7 +5988,8 @@ mod tests {
             {
                 std::thread::yield_now();
             }
-            super::Dispatcher::new(Arc::clone(&responses)).dispatch(&json!({"id":1,"result":[]}));
+            super::Dispatcher::new(Arc::clone(&responses))
+                .dispatch(&json!({"jsonrpc":"2.0","id":1,"result":[]}));
             let completed = rx.recv_timeout(Duration::from_secs(2));
             // Always wake and join on assertion failures as well.
             {
@@ -6387,6 +6498,9 @@ mod tests {
     #[test]
     fn f008_failure_classification_rejects_missing_or_ambiguous_response_payloads() {
         for response in [
+            // A response must use the JSON-RPC version negotiated by the LSP
+            // protocol before it can complete an active request slot.
+            json!({"jsonrpc": "1.0", "id": 1, "result": null}),
             json!({"jsonrpc": "2.0", "id": 1}),
             json!({
                 "jsonrpc": "2.0",
@@ -7203,8 +7317,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn build_dispatcher_push_tx_sends_event_on_diagnostics() {
+    pub(crate) fn diagnostics_are_stored_before_notification_is_forwarded() {
         use std::sync::mpsc;
 
         let state = new_state();
@@ -7233,6 +7346,13 @@ mod tests {
             .expect("DiagnosticsEvent must be sent after publishDiagnostics");
         assert_eq!(event.uri, "file:///workspace/src/main.rs");
         assert_eq!(event.generation, 1, "first publish must yield generation 1");
+        let stored = state.0.lock().unwrap();
+        let entry = stored
+            .by_uri
+            .get("file:///workspace/src/main.rs")
+            .expect("diagnostics must be stored before the event is observable");
+        assert_eq!(entry.generation, event.generation);
+        assert_eq!(entry.diags, event.diagnostics);
     }
 
     #[test]

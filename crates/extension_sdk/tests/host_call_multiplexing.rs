@@ -273,6 +273,52 @@ fn host_call_failure_does_not_expose_sensitive_payload() {
 }
 
 #[test]
+fn notification_acknowledgement_preserves_unrelated_frames_fifo() {
+    let mut process = FixtureProcess::spawn();
+    process.send(&initialize(1));
+    assert_eq!(process.recv(), expected_host_call());
+    process.send(&host_read_ok(FIXTURE_CONTENT));
+    assert_eq!(process.recv(), expected_initialized(1));
+
+    let colliding_id = 10_001;
+    let uri = "tower://workspace/src/lib.rs";
+    process.send(&observe(
+        colliding_id,
+        json!({"notify_resource_updated": uri}),
+    ));
+    assert_eq!(
+        process.recv(),
+        json!({
+            "jsonrpc":"2.0",
+            "id":colliding_id,
+            "method":"notify/resourceUpdated",
+            "params":{"type":"NotifyResourceUpdated","uri":uri}
+        })
+    );
+
+    process.send(&observe(colliding_id, json!({})));
+    process.send(&shutdown(3));
+    process.send(&json!({"jsonrpc":"2.0","id":colliding_id,"result":true}));
+
+    assert_eq!(
+        process.recv(),
+        json!({
+            "jsonrpc":"2.0",
+            "id":colliding_id,
+            "result":{"type":"ToolResult","data":{"notified":uri}}
+        })
+    );
+    assert_eq!(process.recv(), expected_observation(colliding_id, false));
+    assert_eq!(process.recv(), expected_ack(3));
+    process.assert_no_frame(LATE_FRAME_WINDOW);
+
+    let output = process.finish();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    assert_eq!(output.frames.len(), 6);
+}
+
+#[test]
 fn inbound_request_is_preserved_across_20_parallel_sidecars() {
     let barrier = Arc::new(Barrier::new(PARALLEL_SIDECARS + 1));
     let workers: Vec<_> = (0..PARALLEL_SIDECARS)

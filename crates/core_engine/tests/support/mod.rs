@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use core_engine::adapters::daemon::socket::socket_path;
-use core_engine::adapters::daemon::wire::{ClientRole, Handshake};
+use core_engine::adapters::daemon::wire::{ClientRole, ControlRequest, ControlResponse, Handshake};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -335,6 +335,7 @@ pub struct SemanticMcpHarness {
     next_id: u64,
     stderr_path: PathBuf,
     clock_path: PathBuf,
+    gracefully_stopped: bool,
 }
 
 impl SemanticMcpHarness {
@@ -481,6 +482,7 @@ impl SemanticMcpHarness {
             next_id: 1,
             stderr_path,
             clock_path,
+            gracefully_stopped: false,
         };
         let initialized = harness.request(json!({
             "jsonrpc":"2.0","id":1,"method":"initialize",
@@ -595,6 +597,27 @@ impl SemanticMcpHarness {
         }
     }
 
+    pub fn receive_all(&mut self, ids: &[u64]) -> std::collections::BTreeMap<u64, Value> {
+        let mut pending: std::collections::BTreeSet<_> = ids.iter().copied().collect();
+        assert_eq!(pending.len(), ids.len(), "request ids must be unique");
+        let mut responses = std::collections::BTreeMap::new();
+        while !pending.is_empty() {
+            let mut line = String::new();
+            assert!(
+                self.reader.read_line(&mut line).unwrap() > 0,
+                "MCP connection closed"
+            );
+            let response: Value = serde_json::from_str(line.trim()).expect("MCP response JSON");
+            let id = response["id"].as_u64().expect("MCP response id");
+            assert!(
+                pending.remove(&id),
+                "unexpected or duplicate response id {id}"
+            );
+            assert!(responses.insert(id, response).is_none());
+        }
+        responses
+    }
+
     pub fn advance_clock_ms(&self, offset_ms: u64) {
         let staged = self.clock_path.with_extension("tmp");
         fs::write(&staged, offset_ms.to_string()).unwrap();
@@ -646,11 +669,68 @@ impl SemanticMcpHarness {
             .path()
             .join(".tower/semantic_context/index.sqlite3")
     }
+
+    pub fn shutdown_gracefully(&mut self) {
+        let mut control = UnixStream::connect(socket_path(self.workspace.path()))
+            .expect("connect daemon control socket for graceful shutdown");
+        control.set_read_timeout(Some(HARNESS_TIMEOUT)).unwrap();
+        control.set_write_timeout(Some(HARNESS_TIMEOUT)).unwrap();
+        control
+            .write_all(Handshake::new(ClientRole::Control).to_line().as_bytes())
+            .expect("send daemon control handshake");
+        writeln!(
+            control,
+            "{}",
+            serde_json::to_string(&ControlRequest::Shutdown)
+                .expect("serialize daemon shutdown request")
+        )
+        .expect("send daemon shutdown request");
+        control.flush().expect("flush daemon shutdown request");
+
+        let mut response = String::new();
+        assert!(
+            BufReader::new(control)
+                .read_line(&mut response)
+                .expect("read daemon shutdown response")
+                > 0,
+            "daemon closed without acknowledging graceful shutdown"
+        );
+        assert!(
+            matches!(
+                serde_json::from_str::<ControlResponse>(response.trim())
+                    .expect("decode daemon shutdown response"),
+                ControlResponse::Ok
+            ),
+            "daemon rejected graceful shutdown"
+        );
+
+        let deadline = Instant::now() + HARNESS_TIMEOUT;
+        loop {
+            match self.child.try_wait().expect("poll daemon graceful exit") {
+                Some(status) => {
+                    assert!(
+                        status.success(),
+                        "daemon graceful shutdown failed with {status}; stderr: {}",
+                        self.stderr()
+                    );
+                    self.gracefully_stopped = true;
+                    return;
+                }
+                None if Instant::now() < deadline => thread::sleep(POLL_INTERVAL),
+                None => panic!(
+                    "daemon did not exit after graceful shutdown; stderr: {}",
+                    self.stderr()
+                ),
+            }
+        }
+    }
 }
 
 impl Drop for SemanticMcpHarness {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if !self.gracefully_stopped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }

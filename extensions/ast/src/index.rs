@@ -84,6 +84,17 @@ impl SymbolIndex {
         self.to_bytes()
     }
 
+    /// Capture bytes and the current dirty generation without marking it persisted.
+    #[must_use]
+    pub fn persistence_snapshot(&self) -> (Vec<u8>, u64) {
+        (self.to_bytes(), self.unpersisted)
+    }
+
+    /// Acknowledge only the changes included in a successful persistence snapshot.
+    pub fn acknowledge_persisted(&mut self, changes: u64) {
+        self.unpersisted = self.unpersisted.saturating_sub(changes);
+    }
+
     /// Replace all index entries for `path` with the symbols in `outline`.
     pub fn index_file(&mut self, path: &str, outline: &Outline) {
         let entries: Vec<SymbolEntry> = outline

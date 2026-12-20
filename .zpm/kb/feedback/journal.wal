@@ -521,3 +521,9 @@
 {"ts":1797423292,"op":"assert","clause":"trigger('workspace_extension_links_canonical_atomic','',project)"}
 {"ts":1797423292,"op":"assert","clause":"rule('linked_extension_discovery_isolates_invalid_links',pitfall,'Always revalidate workspace-linked extension packages before registration and isolate invalid links so one package cannot prevent valid extensions from loading.',high,'implement')"}
 {"ts":1797423292,"op":"assert","clause":"trigger('linked_extension_discovery_isolates_invalid_links','',project)"}
+{"ts":1797717487,"op":"assert","clause":"rule('public_extensions_use_sdk_plugin_boundary',architecture,'Require bundled extensions to implement lifecycle, dispatch, and host interaction through the public Plugin/run SDK boundary; do not retain private engine transport or configuration types.',high,'implement')"}
+{"ts":1797717488,"op":"assert","clause":"trigger('public_extensions_use_sdk_plugin_boundary','',project)"}
+{"ts":1797717488,"op":"assert","clause":"rule('public_extension_contracts_use_shared_runner',test,'Ensure every bundled extension public_contract target delegates to the shared SDK scenario runner so all public extensions receive the same contract coverage.',high,'implement')"}
+{"ts":1797717489,"op":"assert","clause":"trigger('public_extension_contracts_use_shared_runner','',project)"}
+{"ts":1797717490,"op":"assert","clause":"rule('release_publish_only_verified_archives',pitfall,'Require every development and production release path to publish only artifacts that passed the extracted-archive extension verification gate.',high,'implement')"}
+{"ts":1797717490,"op":"assert","clause":"trigger('release_publish_only_verified_archives','',project)"}

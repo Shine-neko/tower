@@ -1,6 +1,3 @@
-// Feature: F004
-// Feature: F005
-
 #![forbid(unsafe_code)]
 #![allow(clippy::pedantic)]
 
@@ -732,7 +729,7 @@ fn invoke_debug_tool(
     }));
     let host_call = child.read_frame();
     assert_eq!(
-        host_call["method"], "log",
+        host_call["method"], "host/log",
         "{name} dispatch must perform the sidecar HostCall before returning; got {host_call}"
     );
     child.write_frame(json!({
@@ -935,7 +932,7 @@ fn invoke_debug_tool_raw(
     }));
     let host_call = child.read_frame();
     assert_eq!(
-        host_call["method"], "log",
+        host_call["method"], "host/log",
         "{name} dispatch must perform the sidecar HostCall before returning; got {host_call}"
     );
     child.write_frame(json!({
@@ -1030,6 +1027,17 @@ fn assert_fixture_processes_gone(token: &str) {
         fixture_process_count(token),
         0,
         "fixture adapter process with token {token} should be cleaned up"
+    );
+}
+
+/// Proves a cleanup response was not returned before the adapter descendants
+/// were reaped. Unlike `assert_fixture_processes_gone`, this intentionally
+/// performs no retry: a grace period here would hide asynchronous cleanup.
+fn assert_fixture_processes_reaped_before_return(token: &str) {
+    assert_eq!(
+        fixture_process_count(token),
+        0,
+        "fixture adapter process with token {token} must be reaped before the cleanup response"
     );
 }
 
@@ -1792,7 +1800,7 @@ fn debug_sidecar_launch_uses_configured_dap_adapter_and_creates_a_session() {
     }));
     let host_call = child.read_frame();
     assert_eq!(
-        host_call["method"], "log",
+        host_call["method"], "host/log",
         "launch dispatch must still perform the sidecar HostCall; got {host_call}"
     );
     let host_call_id = host_call["id"].clone();
@@ -2288,24 +2296,34 @@ fn twenty_iteration_parallel_initialize_launch_terminate_shutdown_stress_test_co
     let handles = (0..20)
         .map(|index| {
             std::thread::spawn(move || {
+                let token = format!("lifecycle-stress-{index}-{}", std::process::id());
                 let mut child = RawDebugChild::spawn();
                 initialize_debug_child(
                     &mut child,
                     80,
-                    native_dap_fixture_init_payload(&["--stress-index", &index.to_string()], 5),
+                    native_dap_fixture_init_payload(
+                        &["--stress-index", &index.to_string(), "--token", &token],
+                        5,
+                    ),
                 );
                 let launch = launch_fixture_session(&mut child, 81);
+                assert!(
+                    launch["session_id"].as_str().is_some(),
+                    "launch returns session_id: {launch}"
+                );
                 let session_id = launch["session_id"]
                     .as_str()
-                    .expect("launch returns session_id")
+                    .expect("session ID checked above")
                     .to_owned();
+                assert_eq!(launch["state"], "stopped", "launch payload: {launch}");
                 let result = invoke_debug_tool(
                     &mut child,
                     82,
                     "terminate",
                     json!({ "session_id": session_id }),
                 );
-                assert_eq!(result["ok"], true);
+                assert_eq!(result, json!({ "ok": true }));
+                assert_fixture_processes_reaped_before_return(&token);
                 child.write_frame(json!({
                     "jsonrpc": "2.0",
                     "id": 83,
@@ -2315,6 +2333,7 @@ fn twenty_iteration_parallel_initialize_launch_terminate_shutdown_stress_test_co
                 let shutdown = child.read_frame();
                 assert_eq!(shutdown["id"], 83);
                 assert_eq!(shutdown["result"]["type"], "Ack");
+                assert_fixture_processes_reaped_before_return(&token);
             })
         })
         .collect::<Vec<_>>();
@@ -3038,6 +3057,55 @@ fn mcp_registry_exposes_debug_tools_as_extension_contributed_runtime_capabilitie
         )
         .expect("debug terminate works through the merged MCP registry");
     assert_eq!(terminated["ok"], true);
+}
+
+#[test]
+fn debug_process_launch_terminate_reports_stopped_state_and_reaps_children() {
+    let token = format!("public-launch-terminate-{}", std::process::id());
+    let workspace = tempfile::tempdir().expect("create temp workspace");
+    std::fs::write(workspace.path().join("main.rs"), "fn main() {}\n").expect("write source");
+
+    let opts = GlobalOpts {
+        workspace_dir: Some(workspace.path().to_path_buf()),
+        extensions_dir: Some(workspace.path().join(".tower/extensions")),
+    };
+    let handle = build_engine(&opts, native_fixture_tower_config(&["--token", &token], 5))
+        .expect("engine builds with fixture debug config");
+    let mut merged = ExtensionMergedRegistry::new(Arc::clone(&handle.state), handle.ext_registry);
+
+    let launch = merged
+        .call(
+            "tower_debug_launch",
+            json!({
+                "language": "rust",
+                "program": "fixture-program",
+                "cwd": null,
+                "args": [],
+                "env": {},
+                "launch_overrides": {}
+            }),
+            &core_engine::domain::NeverCancelled,
+        )
+        .expect("SidecarHostAdapter launches the native debug fixture");
+    assert!(
+        launch["session_id"].as_str().is_some(),
+        "LaunchToolResult contains a session ID: {launch}"
+    );
+    let session_id = launch["session_id"]
+        .as_str()
+        .expect("session ID checked above")
+        .to_owned();
+    assert_eq!(launch["state"], "stopped", "launch payload: {launch}");
+
+    let cleanup = merged
+        .call(
+            "tower_debug_terminate",
+            json!({ "session_id": session_id }),
+            &core_engine::domain::NeverCancelled,
+        )
+        .expect("public terminate returns CleanupResult");
+    assert_eq!(cleanup, json!({ "ok": true }));
+    assert_fixture_processes_reaped_before_return(&token);
 }
 
 #[test]

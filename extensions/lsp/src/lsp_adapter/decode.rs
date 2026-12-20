@@ -13,8 +13,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
-use core_engine::domain::code_intel::{Hover, Position, Range, Symbol};
-use core_engine::domain::mutation::compute_content_version;
+use crate::local::{Hover, Position, Range, Symbol, compute_content_version};
 use extension_protocol::{RenameErrorCode, WorkspaceApplyEditsErrorCode, WorkspaceEditSpan};
 use lsp_types::{DocumentChangeOperation, DocumentChanges, OneOf, TextEdit, Uri};
 
@@ -345,6 +344,7 @@ fn render_hover_contents(value: &Value) -> String {
 
 /// Decode a `textDocument/documentSymbol` result: hierarchical `DocumentSymbol[]`
 /// (flattened depth-first) or flat `SymbolInformation[]`.
+#[allow(dead_code)]
 pub fn decode_document_symbols(value: &Value) -> Vec<Symbol> {
     let Value::Array(items) = value else {
         return Vec::new();
@@ -359,6 +359,7 @@ pub fn decode_document_symbols(value: &Value) -> Vec<Symbol> {
 /// Decode one symbol entry into `out`. Handles both the hierarchical
 /// `DocumentSymbol` (recurse into `children`) and the flat `SymbolInformation`
 /// (range lives under `location.range`).
+#[allow(dead_code)]
 fn push_symbol(value: &Value, out: &mut Vec<Symbol>) {
     let Some(name) = value.get("name").and_then(Value::as_str) else {
         return;

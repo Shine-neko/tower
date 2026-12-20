@@ -16,20 +16,17 @@ testing = []
 
 [dependencies]
 extension_protocol = { path = "../../crates/extension_protocol" }
-extension_sidecar_harness = { path = "../../crates/extension_sidecar_harness" }
+extension_sdk = { path = "../../crates/extension_sdk" }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
-# Re-use the existing LSP adapter logic from core_engine.
-# The extension process is a standalone binary; depending on core_engine here
-# does NOT create a circular dependency (extensions/* are not in crates/*).
-core_engine = { path = "../../crates/core_engine" }
 toml = "1.1.2"
 lsp-types = "0.97.0"
 globset = "0.4"
+ignore = "0.4"
 url = "2"
 rustix = { version = "1", features = ["process"] }
+sha2 = "0.11.0"
 
 [dev-dependencies]
-core_engine = { path = "../../crates/core_engine", features = ["testing"] }
 fixture_lsp_server = { path = "../fixtures/lsp_server" }
 tempfile = "3"

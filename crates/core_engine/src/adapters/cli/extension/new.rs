@@ -446,6 +446,7 @@ mod tests {
 name = "my_tool"
 version = "0.1.0"
 edition = "2024"
+rust-version = "{rust_version}"
 publish = false
 
 [[bin]]
@@ -878,7 +879,12 @@ fn hello_returns_the_starter_greeting() {
 
         assert_eq!(outcome.destination, request.destination);
         let expected = BTreeMap::from([
-            (PathBuf::from("Cargo.toml"), CARGO_TOML.as_bytes().to_vec()),
+            (
+                PathBuf::from("Cargo.toml"),
+                CARGO_TOML
+                    .replace("{rust_version}", env!("CARGO_PKG_RUST_VERSION"))
+                    .into_bytes(),
+            ),
             (
                 PathBuf::from("extension.toml"),
                 EXTENSION_TOML.as_bytes().to_vec(),

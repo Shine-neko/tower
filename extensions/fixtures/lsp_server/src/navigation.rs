@@ -40,6 +40,31 @@ impl Server {
         params: &Value,
         uri: &str,
     ) -> io::Result<()> {
+        if method == "textDocument/definition" {
+            let result = json!([{"uri": uri, "range": range()}]);
+            match self.mode.as_str() {
+                "response_envelope_invalid_version" => {
+                    return wire::send(&json!({"jsonrpc": "1.0", "id": id, "result": result}));
+                }
+                "response_envelope_result_and_error" => {
+                    return wire::send(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": result,
+                        "error": {"code": -32099, "message": "duplicate terminal field"}
+                    }));
+                }
+                "response_envelope_sequence" => {
+                    let request_id = id.as_u64().ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "expected numeric request id")
+                    })?;
+                    wire::reply(&json!(request_id + 1_000), result.clone())?;
+                    wire::reply(id, result)?;
+                    return wire::error(id, -32099, "duplicate completion");
+                }
+                _ => {}
+            }
+        }
         match method {
             "textDocument/definition"
             | "textDocument/references"

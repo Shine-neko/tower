@@ -1,5 +1,6 @@
 name = "agent_memory"
 version = "0.1.0"
+protocol_version = 1
 command = ["agent_memory_extension"]
 activation = "lazy"
 

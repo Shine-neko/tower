@@ -29,7 +29,9 @@ fn tower_command() -> Command {
 }
 
 fn cargo_command(root: &Path) -> Command {
-    let mut command = Command::new("cargo");
+    // The generated project is outside the workspace's rust-toolchain.toml scope.
+    let mut command = Command::new("rustup");
+    command.args(["run", env!("CARGO_PKG_RUST_VERSION"), "cargo"]);
     command.current_dir(root);
     command.env_clear();
     command.env("PATH", std::env::var_os("PATH").unwrap_or_default());
@@ -38,6 +40,9 @@ fn cargo_command(root: &Path) -> Command {
     }
     if let Some(cargo_home) = std::env::var_os("CARGO_HOME") {
         command.env("CARGO_HOME", cargo_home);
+    }
+    if let Some(rustup_home) = std::env::var_os("RUSTUP_HOME") {
+        command.env("RUSTUP_HOME", rustup_home);
     }
     command
 }
@@ -153,7 +158,8 @@ fn extension_new_generates_an_independently_buildable_project_with_a_working_too
     assert_eq!(
         cargo_toml,
         format!(
-            "[package]\nname = \"tower_starter\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n\n[[bin]]\nname = \"tower_starter\"\npath = \"src/main.rs\"\n\n[dependencies]\nextension_sdk = {{ git = \"https://github.com/awf-project/tower.git\", rev = \"{RELEASE_REVISION}\", version = \"=0.1.0\" }}\nserde_json = \"1\"\n\n[workspace]\n"
+            "[package]\nname = \"tower_starter\"\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"{rust_version}\"\npublish = false\n\n[[bin]]\nname = \"tower_starter\"\npath = \"src/main.rs\"\n\n[dependencies]\nextension_sdk = {{ git = \"https://github.com/awf-project/tower.git\", rev = \"{RELEASE_REVISION}\", version = \"=0.1.0\" }}\nserde_json = \"1\"\n\n[workspace]\n",
+            rust_version = env!("CARGO_PKG_RUST_VERSION"),
         )
     );
     let parsed_manifest: toml::Value =
@@ -580,6 +586,136 @@ fn extension_check_reports_an_unavailable_declared_executable() {
             case.expected_stderr(),
         );
     }
+}
+
+const BUNDLED_RELEASE_EXTENSIONS: [&str; 7] = [
+    "ast",
+    "debug",
+    "fmt",
+    "lint",
+    "lsp",
+    "semantic_context",
+    "agent_memory",
+];
+
+fn makefile_release_extensions() -> Vec<&'static str> {
+    let makefile = include_str!("../../../Makefile");
+    let selection = makefile
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once("?=")?;
+            (name.trim() == "EXTENSIONS").then_some(value.trim())
+        })
+        .expect("Makefile defines EXTENSIONS");
+    selection.split_whitespace().collect()
+}
+
+struct StagedReleaseArchive {
+    _temp: TempDir,
+    root: PathBuf,
+    sidecar_launched: PathBuf,
+    runtime_dir: PathBuf,
+}
+
+impl StagedReleaseArchive {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().expect("create staged release archive");
+        let root = temp.path().join("extracted");
+        let runtime_dir = temp.path().join("runtime");
+        let sidecar_launched = temp.path().join("sidecar-launched");
+        fs::create_dir_all(root.join("extensions")).unwrap();
+        fs::create_dir(&runtime_dir).unwrap();
+        fs::copy(env!("CARGO_BIN_EXE_tower"), root.join("tower")).unwrap();
+        fs::set_permissions(root.join("tower"), fs::Permissions::from_mode(0o755)).unwrap();
+
+        let selected = makefile_release_extensions();
+        assert_eq!(selected, BUNDLED_RELEASE_EXTENSIONS);
+        for name in selected {
+            let package = root.join("extensions").join(name);
+            fs::create_dir(&package).unwrap();
+            fs::copy(
+                workspace_root()
+                    .join("extensions")
+                    .join(name)
+                    .join("extension.toml"),
+                package.join("extension.toml"),
+            )
+            .unwrap();
+            let executable = package.join(format!("{name}_extension"));
+            fs::write(
+                &executable,
+                format!(
+                    "#!/bin/sh\nprintf launched > '{}'\n",
+                    sidecar_launched.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        Self {
+            _temp: temp,
+            root,
+            sidecar_launched,
+            runtime_dir,
+        }
+    }
+
+    fn run_verifier(&self) -> Output {
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg(workspace_root().join("scripts/verify_release_extensions.sh"))
+            .arg(&self.root)
+            .args(makefile_release_extensions())
+            .current_dir(&self.root)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", self._temp.path().join("home"))
+            .env("XDG_RUNTIME_DIR", &self.runtime_dir);
+        command.output().expect("run staged archive verifier")
+    }
+
+    fn assert_no_runtime_started(&self, case: &str) {
+        thread::sleep(Duration::from_millis(100));
+        assert!(
+            !self.sidecar_launched.exists(),
+            "{case}: a packaged sidecar was launched"
+        );
+        assert!(
+            !self.root.join(".tower/daemon.sock").exists(),
+            "{case}: a workspace daemon socket was created"
+        );
+        assert_eq!(
+            fs::read_dir(&self.runtime_dir).unwrap().count(),
+            0,
+            "{case}: the verifier created daemon runtime state"
+        );
+    }
+}
+
+#[test]
+fn complete_bundled_extension_archive_passes_static_validation() {
+    let archive = StagedReleaseArchive::new();
+    let output = archive.run_verifier();
+
+    assert_success(&output, "complete staged archive verification");
+    archive.assert_no_runtime_started("complete staged archive");
+}
+
+#[test]
+fn missing_expected_extension_package_fails_validation() {
+    let archive = StagedReleaseArchive::new();
+    fs::remove_dir_all(archive.root.join("extensions/debug")).unwrap();
+
+    let output = archive.run_verifier();
+
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "release extension debug: package directory is missing\n"
+    );
+    archive.assert_no_runtime_started("missing selected package");
 }
 
 fn deterministic_package(root: &Path) -> PathBuf {
