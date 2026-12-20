@@ -63,11 +63,11 @@ jobs:
       - name: Cache build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      # `make dist` builds `tower` (release) and packages a native tarball named
-      # by VERSION + the rustc host target — which equals matrix.target on each
-      # native runner. No WASI SDK needed: the host binary vendors no C grammars.
-      - name: Package release tarball
-        run: make dist VERSION=${{ needs.prepare.outputs.version }}
+      # The timed case runs make dist once and validates the extracted archive.
+      - name: Package release tarball and measure extension validation
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: make release-extension-validation-performance
 
       - name: Verify packaged binary
         env:
@@ -75,7 +75,10 @@ jobs:
           STABLE_RELEASE: ${{ needs.prepare.outputs.channel == 'prod' && needs.prepare.outputs.prerelease == 'false' }}
         run: |
           staging=$(mktemp -d)
+          (cd dist && shasum -a 256 -c "$ARCHIVE.sha256")
           tar -xzf "dist/$ARCHIVE" -C "$staging"
+          extensions=$(awk '$1 == "EXTENSIONS" && $2 == "?=" { $1 = $2 = ""; sub(/^[[:space:]]+/, ""); print; exit }' Makefile)
+          scripts/verify_release_extensions.sh "$staging" $extensions
           actual=$("$staging/tower" --version)
           echo "$actual"
           if [ "$STABLE_RELEASE" = "true" ] && [ "$actual" != "tower ${GITHUB_REF_NAME#v}" ]; then
@@ -87,7 +90,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dist-${{ matrix.target }}
-          path: dist/*
+          path: |
+            dist/tower-${{ needs.prepare.outputs.version }}-${{ matrix.target }}.tar.gz
+            dist/tower-${{ needs.prepare.outputs.version }}-${{ matrix.target }}.tar.gz.sha256
           if-no-files-found: error
 
   release:
@@ -108,7 +113,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          gh release create "$VERSION" dist/* \
+          gh release create "$VERSION" dist/tower-"$VERSION"-*.tar.gz{,.sha256} \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --prerelease \
@@ -135,10 +140,11 @@ jobs:
         if: needs.prepare.outputs.channel == 'prod'
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           flags=""
           [ "${{ needs.prepare.outputs.prerelease }}" = "true" ] && flags="--prerelease"
-          gh release create "${{ github.ref_name }}" dist/* \
+          gh release create "$VERSION" dist/tower-"$VERSION"-*.tar.gz{,.sha256} \
             --repo "$GITHUB_REPOSITORY" \
             --title "${{ github.ref_name }}" \
             --generate-notes $flags

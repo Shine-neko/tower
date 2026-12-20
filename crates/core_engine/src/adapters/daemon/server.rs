@@ -60,6 +60,7 @@ struct DaemonCtx {
     registry: Arc<SessionRegistry>,
     early: Arc<EarlyDaemonContext>,
     shutdown: Arc<ShutdownSignal>,
+    failure_observed: Arc<ShutdownSignal>,
 }
 
 impl DaemonCtx {
@@ -200,9 +201,14 @@ async fn serve_connection(stream: UnixStream, ctx: Arc<DaemonCtx>) {
             };
             match req {
                 ControlRequest::Status => {
-                    let body =
-                        serde_json::to_string(&ControlResponse::Status(ctx.snapshot())).unwrap();
-                    let _ = write_line(&mut write_half, &body).await;
+                    let snapshot = ctx.snapshot();
+                    let failure_observed =
+                        matches!(snapshot.lifecycle, DaemonLifecycle::Failed { .. });
+                    let body = serde_json::to_string(&ControlResponse::Status(snapshot)).unwrap();
+                    let delivered = write_line(&mut write_half, &body).await.is_ok();
+                    if delivered && failure_observed {
+                        ctx.failure_observed.request();
+                    }
                 }
                 ControlRequest::Shutdown => {
                     let body = serde_json::to_string(&ControlResponse::Ok).unwrap();
@@ -316,12 +322,14 @@ pub fn run_daemon(opts: &GlobalOpts, config: TowerConfig, detach: bool) -> Resul
 
     let registry = SessionRegistry::new();
     let shutdown = Arc::new(ShutdownSignal::default());
+    let failure_observed = Arc::new(ShutdownSignal::default());
     let ctx = Arc::new(DaemonCtx {
         generation: owner.generation(),
         started: Instant::now(),
         registry: Arc::clone(&registry),
         early: Arc::clone(&early),
         shutdown: Arc::clone(&shutdown),
+        failure_observed,
     });
 
     // The server owns this worker and its stop signal; no detached fan-out
@@ -364,9 +372,16 @@ pub fn run_daemon(opts: &GlobalOpts, config: TowerConfig, detach: bool) -> Resul
         eprintln!("tower: daemon listening on {}", sock.display());
         let failure_shutdown = async {
             early.readiness().wait_for_workspace_failure().await;
-            // Keep status available briefly, even with a connected client, then
-            // run the same joined teardown as an explicit shutdown.
-            tokio::time::sleep(failure_grace).await;
+            // Keep status available until a control client observes the failure
+            // or the bounded grace expires. After observation, leave a short
+            // window for an explicit shutdown request to win cleanly.
+            tokio::select! {
+                () = async {
+                    ctx.failure_observed.wait().await;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                } => {},
+                () = tokio::time::sleep(failure_grace) => {},
+            }
         };
         tokio::pin!(failure_shutdown);
         let preparation_expiry = async {
@@ -521,6 +536,7 @@ mod shutdown_signal_tests {
                 registry: SessionRegistry::new(),
                 early,
                 shutdown: Arc::new(ShutdownSignal::default()),
+                failure_observed: Arc::new(ShutdownSignal::default()),
             },
             owner,
         )

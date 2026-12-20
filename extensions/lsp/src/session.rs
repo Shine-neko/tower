@@ -8,12 +8,11 @@ use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
+use crate::local::{
+    Diagnostic, DocumentSyncPort, Hover, Location, LspConfig, Position, RelativePath,
+};
 use crate::lsp_adapter::decode::{WorkspaceEditDecodeError, decode_workspace_edit};
 use crate::lsp_adapter::{DiagnosticsEvent, LspSessionError, RawWorkspaceEdit, SessionPool};
-use core_engine::adapters::config::lsp::LspConfig;
-use core_engine::domain::RelativePath;
-use core_engine::domain::code_intel::{Diagnostic, Hover, Location, Position};
-use core_engine::ports::DocumentSyncPort;
 use extension_protocol::messages::{
     PathRenameError, PathRenamePlanningRequest, SafeDeleteSemanticOutcome,
     SafeDeleteSemanticRequest,
@@ -38,10 +37,7 @@ impl LspSessionPool {
         self.inner.operation_timeout()
     }
 
-    pub(crate) fn diagnostics_for_path(
-        &self,
-        path: &RelativePath,
-    ) -> Vec<core_engine::domain::code_intel::Diagnostic> {
+    pub(crate) fn diagnostics_for_path(&self, path: &RelativePath) -> Vec<Diagnostic> {
         self.inner.diagnostics_for_path(path)
     }
 
@@ -195,6 +191,7 @@ impl LspSessionPool {
         }
     }
 
+    #[allow(dead_code)]
     pub fn on_file_changed(&mut self, rel_path: &str, workspace_root: &std::path::Path) {
         let abs = workspace_root.join(rel_path);
         // Legacy change notifications also cover the source of a rename.
@@ -220,6 +217,20 @@ impl LspSessionPool {
         }
     }
 
+    #[allow(dead_code)]
+    pub fn on_file_changed_with_text(&mut self, rel_path: &str, text: &str) {
+        let kind = if self.indexed_paths.insert(rel_path.to_owned()) {
+            lsp_types::FileChangeType::CREATED
+        } else {
+            lsp_types::FileChangeType::CHANGED
+        };
+        self.inner.watched_file_changed(rel_path, kind);
+        let path = RelativePath::new(rel_path);
+        if self.inner.serves(&path) {
+            self.inner.document_changed(&path, text);
+        }
+    }
+
     pub fn on_file_deleted(&mut self, rel_path: &str) {
         if self.indexed_paths.remove(rel_path) {
             self.inner
@@ -233,14 +244,14 @@ impl LspSessionPool {
 
     /// Shutdown all resident language server sessions gracefully.
     pub fn shutdown_all(&mut self) {
-        // The `SessionPool` drops all sessions when it is dropped.
-        // We take no explicit action here; on drop the pool kills its children.
+        self.inner.shutdown_all();
     }
 }
 
 #[cfg(test)]
 #[allow(clippy::mutable_key_type)]
-mod tests {
+#[allow(dead_code)]
+pub(crate) mod tests {
     use super::*;
     use crate::lsp_adapter::pool::SessionSpawner;
     use crate::lsp_adapter::pool::tests::{
@@ -259,7 +270,7 @@ mod tests {
 
         assert_eq!(pool.operation_timeout(), None);
     }
-    use core_engine::domain::mutation::compute_content_version;
+    use crate::local::compute_content_version;
     use std::collections::HashMap;
     use std::str::FromStr;
 
@@ -291,7 +302,7 @@ mod tests {
         let mut config = LspConfig::default();
         config.servers.insert(
             "rust".to_owned(),
-            core_engine::adapters::config::lsp::LspServerConfig {
+            crate::local::LspServerConfig {
                 command: fixture_lsp_server::binary_path()
                     .to_string_lossy()
                     .into_owned(),
@@ -485,6 +496,32 @@ mod tests {
                 .count(),
             1,
             "only an indexed path must produce one DELETED notification"
+        );
+    }
+
+    pub(crate) fn shutdown_closes_diagnostics_channel_before_joining_forwarder() {
+        let (diagnostics_tx, diagnostics_rx) = std::sync::mpsc::channel();
+        let (joined_tx, joined_rx) = std::sync::mpsc::channel();
+        let forwarder = std::thread::spawn(move || {
+            while diagnostics_rx.recv().is_ok() {}
+            joined_tx.send(()).unwrap();
+        });
+        let mut pool = LspSessionPool::new(
+            LspConfig::default(),
+            PathBuf::from("/workspace"),
+            Some(diagnostics_tx),
+            None,
+        );
+
+        pool.shutdown_all();
+        let shutdown_joined = joined_rx.recv_timeout(Duration::from_millis(250));
+
+        drop(pool);
+        forwarder.join().unwrap();
+        assert_eq!(
+            shutdown_joined,
+            Ok(()),
+            "shutdown must drop the pool's final diagnostics sender before joining the forwarder"
         );
     }
 }

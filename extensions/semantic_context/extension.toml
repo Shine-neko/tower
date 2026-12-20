@@ -1,5 +1,6 @@
 name = "semantic_context"
 version = "0.1.0"
+protocol_version = 1
 command = ["semantic_context_extension"]
 activation = "eager"
 

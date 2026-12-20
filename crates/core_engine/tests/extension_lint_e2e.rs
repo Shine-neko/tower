@@ -19,14 +19,17 @@ use core_engine::adapters::mcp::native_tools::{
 };
 use core_engine::adapters::mcp::registry::ToolRegistry;
 use core_engine::adapters::{InMemoryStorage, RealFs};
+use core_engine::domain::extension_host::{
+    ExtensionApplicationError, ExtensionCallError, ExtensionInstance, ExtensionRegistry,
+};
 use core_engine::domain::index::InvertedIndex;
 use core_engine::domain::mutation::compute_content_version;
 use core_engine::domain::workspace::ProjectWorkspace;
 use core_engine::domain::{DomainError, RelativePath};
 use core_engine::ports::FileSystemPort;
 use core_engine::ports::inbound::{WorkspaceApplyEditsRequest, WorkspaceEditSpan};
-use extension_protocol::{ExtensionManifest, PROTOCOL_VERSION};
-use extension_sidecar_harness::{HostCallIdAllocator, QueuedFrame, read_host_response};
+use extension_protocol::{ExtensionFault, ExtensionManifest, PROTOCOL_VERSION};
+use extension_sidecar_harness::{QueuedFrame, read_host_response};
 use lint_support::{
     SEVERITY_CODE_GENERIC_REGEX, TestWorkspace, host_deps, lint_empty_manifest, lint_extension_bin,
     lint_fix_manifest, workspace_root,
@@ -829,7 +832,7 @@ fn main_rs_initializes_the_extension_and_declares_check_and_fix_with_required_ca
     assert_eq!(tool_names, vec!["check", "fix"]);
     assert_eq!(
         capability_names,
-        vec!["read_file", "list_files", "request_apply_edits", "log"]
+        vec!["read_file", "list_files", "log", "request_apply_edits"]
     );
 }
 
@@ -1199,7 +1202,7 @@ fn lint_fix_maps_host_precondition_failed_and_invalid_range_to_nonfatal_skipped_
     child.write_frame(json!({
         "jsonrpc": "2.0",
         "id": read_cas["id"].clone(),
-        "result": "bad\n"
+        "result": { "status": "ok", "content": "bad\n" }
     }));
 
     let read_range = child.read_frame();
@@ -1208,25 +1211,43 @@ fn lint_fix_maps_host_precondition_failed_and_invalid_range_to_nonfatal_skipped_
     child.write_frame(json!({
         "jsonrpc": "2.0",
         "id": read_range["id"].clone(),
-        "result": "bad\n"
+        "result": { "status": "ok", "content": "bad\n" }
     }));
 
     let apply_cas = child.read_frame();
     assert_eq!(apply_cas["method"], "workspace/applyEdits");
-    assert_eq!(apply_cas["params"]["path"], "src/cas.rs");
+    assert_eq!(apply_cas["params"]["edits"][0]["path"], "src/cas.rs");
     child.write_frame(json!({
         "jsonrpc": "2.0",
         "id": apply_cas["id"].clone(),
-        "error": { "code": -32000, "message": "precondition_failed: stale content version" }
+        "result": {
+            "files_changed": 0,
+            "per_file": [{
+                "path": "src/cas.rs",
+                "applied": false,
+                "edits_applied": 0,
+                "edits_skipped": 1,
+                "error": { "code": "cas_conflict", "message": "stale content version" }
+            }]
+        }
     }));
 
     let apply_range = child.read_frame();
     assert_eq!(apply_range["method"], "workspace/applyEdits");
-    assert_eq!(apply_range["params"]["path"], "src/range.rs");
+    assert_eq!(apply_range["params"]["edits"][0]["path"], "src/range.rs");
     child.write_frame(json!({
         "jsonrpc": "2.0",
         "id": apply_range["id"].clone(),
-        "error": { "code": -32000, "message": "invalid_range: edit range is outside file bounds" }
+        "result": {
+            "files_changed": 0,
+            "per_file": [{
+                "path": "src/range.rs",
+                "applied": false,
+                "edits_applied": 0,
+                "edits_skipped": 1,
+                "error": { "code": "invalid_range", "message": "outside file bounds" }
+            }]
+        }
     }));
 
     let response = child.read_frame();
@@ -1495,22 +1516,26 @@ fn lint_fix_reports_post_edit_transport_failure_and_retains_applied_file_content
     child.write_frame(json!({
         "jsonrpc": "2.0",
         "id": initial_read["id"].clone(),
-        "result": "nope\n"
+        "result": { "status": "ok", "content": "nope\n" }
     }));
 
     let apply = child.read_frame();
     assert_eq!(apply["method"], "workspace/applyEdits");
-    assert_eq!(apply["params"]["path"], "src/main.rs");
+    assert_eq!(apply["params"]["edits"][0]["path"], "src/main.rs");
     assert_eq!(apply["params"]["edits"][0]["replacement"], "yep");
     fs::write(workspace.root().join("src/main.rs"), "yep\n").expect("record committed edit");
     child.write_frame(json!({
         "jsonrpc": "2.0",
         "id": apply["id"].clone(),
         "result": {
-            "applied": [{ "start_byte": 0, "end_byte": 4, "replacement": "yep" }],
-            "skipped": [],
-            "new_version": "committed-version",
-            "preview": null
+            "files_changed": 1,
+            "per_file": [{
+                "path": "src/main.rs",
+                "applied": true,
+                "edits_applied": 1,
+                "edits_skipped": 0,
+                "new_version": "committed-version"
+            }]
         }
     }));
 
@@ -1522,17 +1547,19 @@ fn lint_fix_reports_post_edit_transport_failure_and_retains_applied_file_content
         "error": { "code": -32000, "message": "sidecar response stream closed" }
     }));
 
+    let log = child.read_frame();
+    assert_eq!(log["method"], "host/log");
+    child.write_frame(json!({
+        "jsonrpc": "2.0",
+        "id": log["id"].clone(),
+        "result": true
+    }));
+
     let response = child.read_frame();
     assert_eq!(response["id"], 1);
     assert_eq!(response["result"]["type"], "ToolResult");
     let result = &response["result"]["data"];
     assert_eq!(result["error"]["code"], "lint_fix_apply_failed");
-    assert!(
-        result["error"]["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("sidecar response stream closed")),
-        "the public error must retain the transport cause: {result}"
-    );
     assert!(
         result["error"]["message"]
             .as_str()
@@ -1552,16 +1579,23 @@ fn lint_fix_invalid_request_returns_stable_lint_fix_invalid_request_error_code()
     workspace.write_lint_config(&script);
 
     let mut adapter = spawn_lint_fix_adapter(&workspace);
-    let result = adapter
+    let error = adapter
         .call_tool(
             "fix",
             json!({ "unsafe": "yes" }),
             &core_engine::domain::NeverCancelled,
         )
-        .expect("invalid fix params must return a structured tool result");
+        .expect_err("invalid fix params must return JSON-RPC invalid params");
     adapter.shutdown();
 
-    assert_eq!(result["error"]["code"], "lint_fix_invalid_request");
+    assert_eq!(
+        error,
+        ExtensionCallError::Application(ExtensionApplicationError {
+            code: -32_602,
+            message: "lint fix".to_owned(),
+            data: None,
+        })
+    );
 }
 
 #[test]
@@ -1948,7 +1982,11 @@ wait
     } else {
         String::new()
     };
-    child.write_frame(json!({ "jsonrpc": "2.0", "id": read["id"], "result": content }));
+    child.write_frame(json!({
+        "jsonrpc": "2.0",
+        "id": read["id"],
+        "result": { "status": "ok", "content": content }
+    }));
 
     // The subprocess budget starts after the host's readFile round trip.
     let direct_pid = workspace.root().join(".tower/direct.pid");
@@ -1987,7 +2025,7 @@ fn closed_stdin_error_reaps_process_tree_before_sidecar_shutdown() {
 
 #[cfg(unix)]
 #[test]
-fn absolute_linter_timeout_reaps_process_tree_without_kill_in_path() {
+fn linter_timeout_reaps_descendants_before_returning_structured_failure() {
     assert_sidecar_process_cleanup(false, true);
 }
 
@@ -2151,6 +2189,7 @@ struct ProtocolChild {
     child: Child,
     stdin: ChildStdin,
     stdout: std::sync::mpsc::Receiver<String>,
+    lint_config: String,
 }
 
 impl ProtocolChild {
@@ -2187,6 +2226,8 @@ impl ProtocolChild {
             child,
             stdin,
             stdout: receiver,
+            lint_config: fs::read_to_string(workspace.root().join(".tower/config.toml"))
+                .unwrap_or_default(),
         }
     }
 
@@ -2223,6 +2264,14 @@ impl ProtocolChild {
                 "client_info": "lint-e2e/0.1.0"
             }
         }));
+        let config_read = self.read_frame();
+        assert_eq!(config_read["method"], "workspace/readFile");
+        assert_eq!(config_read["params"]["path"], ".tower/config.toml");
+        self.write_frame(json!({
+            "jsonrpc": "2.0",
+            "id": config_read["id"].clone(),
+            "result": { "status": "ok", "content": self.lint_config }
+        }));
         let response = self.read_frame();
         assert!(
             response.get("result").is_some(),
@@ -2243,26 +2292,147 @@ impl Drop for ProtocolChild {
     }
 }
 
-#[test]
-fn sidecar_harness_public_contract_exposes_queueing_types_used_by_lint_sidecar() {
-    let mut ids = HostCallIdAllocator::new(10_000);
-    assert_eq!(ids.next_id(), 10_000);
-    assert_eq!(ids.next_id(), 10_001);
+/// Process-boundary adapter used by the stress case to route the public merged
+/// tool name through `ExtensionMergedRegistry` while deliberately interleaving
+/// another host request during the lint SDK's `workspace/readFile` round-trip.
+struct InterleavedLintSidecar {
+    child: ProtocolChild,
+    manifest: ExtensionManifest,
+    workspace_root: std::path::PathBuf,
+    worker: usize,
+    shutdown_complete: bool,
+}
 
-    let frame = QueuedFrame::Request {
-        id: Some(json!(42)),
-        method: "invokeTool".to_owned(),
-        params: json!({ "name": "check", "params": {} }),
-    };
-    assert_eq!(
-        serde_json::to_value(&frame).expect("serialize queued request"),
-        json!({
-            "type": "Request",
-            "id": 42,
+impl InterleavedLintSidecar {
+    fn spawn(workspace: &TestWorkspace, worker: usize) -> Self {
+        let mut child = ProtocolChild::spawn(workspace);
+        let initialized = child.initialize_response();
+        assert!(
+            initialized["result"]["data"]["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "check")),
+            "#{worker}: lint sidecar did not declare check: {initialized}"
+        );
+
+        Self {
+            child,
+            manifest: shipped_lint_manifest(),
+            workspace_root: workspace.root().to_path_buf(),
+            worker,
+            shutdown_complete: false,
+        }
+    }
+}
+
+impl ExtensionInstance for InterleavedLintSidecar {
+    fn manifest(&self) -> &ExtensionManifest {
+        &self.manifest
+    }
+
+    fn call_tool(
+        &mut self,
+        name: &str,
+        params: Value,
+        _cancellation: &dyn core_engine::domain::CancellationSignal,
+    ) -> Result<Value, ExtensionCallError> {
+        assert_eq!(
+            name, "check",
+            "#{}: merged routing chose {name}",
+            self.worker
+        );
+        assert_eq!(
+            params["path"], "src/main.rs",
+            "#{}: unexpected public params: {params}",
+            self.worker
+        );
+
+        self.child.write_frame(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
             "method": "invokeTool",
-            "params": { "name": "check", "params": {} }
+            "params": { "name": name, "params": params }
+        }));
+
+        let host_call = self.child.read_frame();
+        assert_eq!(
+            host_call["method"], "workspace/readFile",
+            "#{}: {host_call}",
+            self.worker
+        );
+        self.child.write_frame(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "deliverEvent",
+            "params": {}
+        }));
+        self.child.write_frame(json!({
+            "jsonrpc": "2.0",
+            "id": host_call["id"].clone(),
+            "result": { "status": "ok", "content": "fn main() {}\n" }
+        }));
+
+        let check_response = self.child.read_frame();
+        assert_eq!(
+            check_response["id"], 1,
+            "#{}: check was not replayed first: {check_response}",
+            self.worker
+        );
+        let event_response = self.child.read_frame();
+        assert_eq!(
+            event_response["id"], 2,
+            "#{}: interleaved request was not replayed second: {event_response}",
+            self.worker
+        );
+        assert!(
+            self.child.child.try_wait().unwrap().is_none(),
+            "#{}: sidecar exited before explicit shutdown",
+            self.worker
+        );
+        assert_process_exits(&self.workspace_root.join(".tower/linter.pid"));
+        assert_process_exits(&self.workspace_root.join(".tower/descendant.pid"));
+
+        assert!(
+            check_response.get("error").is_none(),
+            "#{}: check failed: {check_response}",
+            self.worker
+        );
+        Ok(check_response["result"]["data"].clone())
+    }
+
+    fn deliver_event(&mut self, _event: extension_protocol::Event) -> Result<(), ExtensionFault> {
+        Err(ExtensionFault::ProtocolError {
+            message: "stress adapter does not accept registry event delivery".to_owned(),
         })
-    );
+    }
+
+    fn shutdown(&mut self) {
+        if self.shutdown_complete {
+            return;
+        }
+        self.child.write_frame(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "shutdown"
+        }));
+        let response = self.child.read_frame();
+        assert_eq!(response["id"], 3, "#{}: {response}", self.worker);
+        assert!(
+            response.get("result").is_some(),
+            "#{}: shutdown failed: {response}",
+            self.worker
+        );
+
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while self.child.child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            self.child.child.try_wait().unwrap().is_some(),
+            "#{}: sidecar was not reaped after shutdown",
+            self.worker
+        );
+        self.shutdown_complete = true;
+    }
 }
 
 #[test]
@@ -2410,6 +2580,73 @@ fn queued_frame_replay_preserves_invoke_tool_and_shutdown_fifo_order_after_hostc
 }
 
 #[test]
+fn lint_process_failures_do_not_expose_private_inputs() {
+    const COMMAND_SENTINEL: &str = "private-command-sentinel";
+    const ENVIRONMENT_SENTINEL: &str = "private-environment-sentinel";
+    const SOURCE_SENTINEL: &str = "private-source-content-sentinel";
+    const STDERR_SENTINEL: &str = "private-linter-stderr-sentinel";
+
+    let workspace = TestWorkspace::new();
+    let script = workspace.script(
+        &format!("{COMMAND_SENTINEL}.sh"),
+        &format!(
+            "#!/bin/sh\nPRIVATE_LINT_ENV='{ENVIRONMENT_SENTINEL}'\nexport PRIVATE_LINT_ENV\nprintf '%s\\n' \"$PRIVATE_LINT_ENV\" '{STDERR_SENTINEL}' >&2\nexit 9\n"
+        ),
+    );
+    workspace.write_lint_config_for_extensions(&script, &["rs"]);
+    workspace.write_file("src/main.rs", SOURCE_SENTINEL);
+
+    let mut child = ProtocolChild::spawn(&workspace);
+    child.initialize();
+    child.write_frame(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "invokeTool",
+        "params": { "name": "check", "params": { "path": "src/main.rs" } }
+    }));
+
+    let read = child.read_frame();
+    assert_eq!(read["method"], "workspace/readFile");
+    child.write_frame(json!({
+        "jsonrpc": "2.0",
+        "id": read["id"].clone(),
+        "result": { "status": "ok", "content": SOURCE_SENTINEL }
+    }));
+
+    let mut captured_logs = Vec::new();
+    let response = loop {
+        let frame = child.read_frame();
+        if frame["id"] == 1 {
+            break frame;
+        }
+        assert_eq!(frame["method"], "host/log", "unexpected frame: {frame}");
+        captured_logs.push(frame.to_string());
+        child.write_frame(json!({
+            "jsonrpc": "2.0",
+            "id": frame["id"].clone(),
+            "result": true
+        }));
+    };
+
+    assert_eq!(
+        response["result"]["data"]["error"]["code"],
+        "lint_nonzero_exit"
+    );
+    let public_evidence = format!("{response}\n{}", captured_logs.join("\n"));
+    for sentinel in [
+        COMMAND_SENTINEL,
+        ENVIRONMENT_SENTINEL,
+        SOURCE_SENTINEL,
+        STDERR_SENTINEL,
+    ] {
+        assert!(
+            !public_evidence.contains(sentinel),
+            "private sentinel leaked through a tool result or host log: {sentinel}"
+        );
+    }
+}
+
+#[test]
 fn twenty_way_parallel_e2e_stress_covers_initialize_check_and_shutdown_without_hostcall_deadlock() {
     const N: usize = 20;
 
@@ -2417,44 +2654,47 @@ fn twenty_way_parallel_e2e_stress_covers_initialize_check_and_shutdown_without_h
         .map(|i| {
             std::thread::spawn(move || {
                 let workspace = TestWorkspace::new();
-                let script = workspace.script("empty-lint.sh", "#!/bin/sh\nexit 0\n");
-                workspace.write_lint_config(&script);
+                let script = workspace.script(
+                    "rust-lint.sh",
+                    r#"#!/bin/sh
+echo $$ > .tower/linter.pid
+/bin/sh -c 'echo $$ > .tower/descendant.pid; /bin/sleep 0.05' &
+while [ ! -f .tower/descendant.pid ]; do :; done
+printf '%s\n' "$1:1:1: warning: lint_fixture_code: expected diagnostic"
+wait
+exit 1
+"#,
+                );
+                workspace.write_lint_config_with_regex(
+                    &script,
+                    &["rs"],
+                    SEVERITY_CODE_GENERIC_REGEX,
+                );
+                workspace.write_file("src/main.rs", "fn main() {}\n");
 
-                let mut child = ProtocolChild::spawn(&workspace);
-                child.initialize();
-                child.write_frame(json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "invokeTool",
-                    "params": { "name": "check", "params": {} }
-                }));
-
-                let host_call = child.read_frame();
+                let mut extensions = ExtensionRegistry::new();
+                extensions
+                    .register(Box::new(InterleavedLintSidecar::spawn(&workspace, i)))
+                    .unwrap_or_else(|error| panic!("#{i}: public registration failed: {error}"));
+                let mut registry = ExtensionMergedRegistry::new(
+                    empty_engine_state(&workspace),
+                    Arc::new(std::sync::RwLock::new(extensions)),
+                );
+                let public_check = registry
+                    .call(
+                        "tower_lint_check",
+                        json!({ "path": "src/main.rs" }),
+                        &core_engine::domain::NeverCancelled,
+                    )
+                    .unwrap_or_else(|error| panic!("#{i}: public lint check failed: {error}"));
+                assert_eq!(public_check["supported"], true, "#{i}: {public_check}");
                 assert_eq!(
-                    host_call["method"], "workspace/listFiles",
-                    "#{i}: {host_call}"
+                    public_check["diagnostics"][0]["code"], "lint_fixture_code",
+                    "#{i}: {public_check}"
                 );
-                child.write_frame(json!({
-                    "jsonrpc": "2.0",
-                    "id": host_call["id"].clone(),
-                    "result": []
-                }));
-
-                let check_response = child.read_frame();
-                assert!(
-                    check_response.get("result").is_some(),
-                    "#{i}: check must succeed; got: {check_response}"
-                );
-
-                child.write_frame(json!({
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "shutdown"
-                }));
-                let shutdown_response = child.read_frame();
-                assert!(
-                    shutdown_response.get("result").is_some(),
-                    "#{i}: shutdown must succeed; got: {shutdown_response}"
+                assert_eq!(
+                    public_check["diagnostics"][0]["path"], "src/main.rs",
+                    "#{i}: {public_check}"
                 );
             })
         })

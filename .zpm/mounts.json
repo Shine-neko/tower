@@ -18,12 +18,6 @@
       "path": ".zpm/kb/architecture",
       "scope": "project",
       "mode": "rw"
-    },
-    {
-      "name": "feature_168",
-      "path": ".zpm/kb/feature_168",
-      "scope": "project",
-      "mode": "rw"
     }
   ]
 }

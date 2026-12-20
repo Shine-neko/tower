@@ -88,10 +88,18 @@ impl FixtureProcess {
         stdin.flush().expect("flush fixture input");
     }
 
+    pub fn close_input(&mut self) {
+        self.stdin.take();
+    }
+
     pub fn recv(&self) -> Value {
+        self.recv_with_timeout(FRAME_TIMEOUT)
+    }
+
+    pub fn recv_with_timeout(&self, timeout: Duration) -> Value {
         self.incoming
-            .recv_timeout(FRAME_TIMEOUT)
-            .expect("fixture must emit a frame before FRAME_TIMEOUT")
+            .recv_timeout(timeout)
+            .expect("fixture must emit a frame before the requested deadline")
     }
 
     pub fn assert_no_frame(&self, timeout: Duration) {

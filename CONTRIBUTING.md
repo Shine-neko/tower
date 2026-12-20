@@ -6,7 +6,7 @@ Search the [issue tracker](https://github.com/awf-project/tower/issues) before o
 
 ## Development setup
 
-Install Make and Rust through rustup. The repository’s [toolchain file](rust-toolchain.toml) selects the compiler, rustfmt, and Clippy. Install `cargo-deny` with `cargo install --locked cargo-deny` for the dependency checks.
+Install Make and use rustup to install Rust. The repository’s [toolchain file](rust-toolchain.toml) selects the compiler, rustfmt, and Clippy. The workspace and new extension projects require Rust 1.100.1 or later. When updating the pinned toolchain, keep `workspace.package.rust-version` in [Cargo.toml](Cargo.toml) aligned with it. Install `cargo-deny` with `cargo install --locked cargo-deny` for the dependency checks.
 
 Fork `awf-project/tower` on GitHub and replace `your-username` with your account name.
 

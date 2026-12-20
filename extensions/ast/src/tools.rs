@@ -6,14 +6,12 @@
 //!   `delete_symbol`.
 //!
 //! All functions follow the same signature contract: they receive the JSON
-//! params, the in-process shared state, and I/O handles for host capability
-//! calls (workspace/readFile, index/put, etc.).
+//! params, the in-process shared state, and the SDK host capability context.
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::io::Write;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use crate::index::{SymbolEntry, SymbolIndex};
 use crate::outline::{self, OutlineResult};
@@ -28,6 +26,7 @@ use extension_protocol::{
     AnchoredSymbolEditResult, SymbolCandidate, WorkspaceApplyEditsRequest,
     WorkspaceApplyEditsResult, WorkspaceEditSpan,
 };
+use extension_sdk::HostContext;
 use sha2::{Digest, Sha256};
 use tree_sitter::{Node, Parser};
 
@@ -38,37 +37,25 @@ use tree_sitter::{Node, Parser};
 /// Returns `Ok(serde_json::Value)` on success or `Err(error_message)` on
 /// failure.  The caller sends the result back to the host as a `ToolResult`
 /// or `Error` response.
-pub fn dispatch<W, R>(
+pub fn dispatch(
     tool_name: &str,
     params: serde_json::Value,
     index: &Mutex<SymbolIndex>,
     content_hashes: &Mutex<HashMap<String, u64>>,
-    out: &mut W,
-    lines: &mut R,
-    next_id: &mut u64,
-) -> Result<serde_json::Value, String>
-where
-    W: Write,
-    R: Iterator<Item = Result<String, std::io::Error>>,
-{
+    host: &mut dyn HostContext,
+) -> Result<serde_json::Value, String> {
     match tool_name {
-        "get_outline" => tool_get_outline(params, index, content_hashes, out, lines, next_id),
-        "find_symbols" => tool_find_symbols(params, index, content_hashes, out, lines, next_id),
+        "get_outline" => tool_get_outline(params, index, content_hashes, host),
+        "find_symbols" => tool_find_symbols(params, index, content_hashes, host),
         "search_symbols" => tool_search_symbols(params, index),
-        "reindex" => tool_reindex(index, content_hashes, out, lines, next_id),
-        "read_symbol" => tool_read_symbol(params, out, lines, next_id),
-        "replace_symbol_body" => {
-            tool_replace_symbol_body(params, index, content_hashes, out, lines, next_id)
-        }
-        "insert_before_symbol" => {
-            tool_insert_before_symbol(params, index, content_hashes, out, lines, next_id)
-        }
-        "insert_after_symbol" => {
-            tool_insert_after_symbol(params, index, content_hashes, out, lines, next_id)
-        }
-        "delete_symbol" => tool_delete_symbol(params, index, content_hashes, out, lines, next_id),
+        "reindex" => tool_reindex(index, content_hashes, host),
+        "read_symbol" => tool_read_symbol(params, host),
+        "replace_symbol_body" => tool_replace_symbol_body(params, index, content_hashes, host),
+        "insert_before_symbol" => tool_insert_before_symbol(params, index, content_hashes, host),
+        "insert_after_symbol" => tool_insert_after_symbol(params, index, content_hashes, host),
+        "delete_symbol" => tool_delete_symbol(params, index, content_hashes, host),
         "plan_safe_delete_declaration" => {
-            tool_plan_safe_delete_declaration(params, index, content_hashes, out, lines, next_id)
+            tool_plan_safe_delete_declaration(params, index, content_hashes, host)
         }
         other => Err(format!("unknown tool: {other}")),
     }
@@ -76,20 +63,14 @@ where
 
 // ── Tool: get_outline ─────────────────────────────────────────────────────────
 
-fn tool_get_outline<W, R>(
+fn tool_get_outline(
     params: serde_json::Value,
     index: &Mutex<SymbolIndex>,
     content_hashes: &Mutex<HashMap<String, u64>>,
-    out: &mut W,
-    lines: &mut R,
-    next_id: &mut u64,
-) -> Result<serde_json::Value, String>
-where
-    W: Write,
-    R: Iterator<Item = Result<String, std::io::Error>>,
-{
+    host: &mut dyn HostContext,
+) -> Result<serde_json::Value, String> {
     let path = extract_str(&params, "path")?;
-    let content = protocol::host_call_read_file(out, lines, next_id, path)?;
+    let content = protocol::read_file(host, path)?;
 
     let result = outline::parse_outline(&content, path);
     match result {
@@ -101,11 +82,11 @@ where
             // Index-as-you-go: update the in-memory index with the parsed outline.
             let new_hash = hash_bytes(&content);
             {
-                let mut hashes = content_hashes.lock().unwrap();
+                let mut hashes = lock_hashes(content_hashes)?;
                 hashes.insert(path.to_owned(), new_hash);
             }
             // Persisted in batches by the main loop (see `persist`).
-            index.lock().unwrap().index_file(path, o);
+            lock_index(index)?.index_file(path, o);
             Ok(o.to_json())
         }
     }
@@ -113,18 +94,12 @@ where
 
 // ── Tool: find_symbols ────────────────────────────────────────────────────────
 
-fn tool_find_symbols<W, R>(
+fn tool_find_symbols(
     params: serde_json::Value,
     index: &Mutex<SymbolIndex>,
     content_hashes: &Mutex<HashMap<String, u64>>,
-    out: &mut W,
-    lines: &mut R,
-    next_id: &mut u64,
-) -> Result<serde_json::Value, String>
-where
-    W: Write,
-    R: Iterator<Item = Result<String, std::io::Error>>,
-{
+    host: &mut dyn HostContext,
+) -> Result<serde_json::Value, String> {
     let path = extract_str(&params, "path")?;
     let symbol_name = extract_str(&params, "symbol_name")?;
     let kind_str = extract_str(&params, "kind")?;
@@ -136,16 +111,16 @@ where
         )
     })?;
 
-    let content = protocol::host_call_read_file(out, lines, next_id, path)?;
+    let content = protocol::read_file(host, path)?;
 
     // Index-as-you-go.
     if let OutlineResult::Parsed(ref o) = outline::parse_outline(&content, path) {
         let new_hash = hash_bytes(&content);
-        let mut hashes = content_hashes.lock().unwrap();
+        let mut hashes = lock_hashes(content_hashes)?;
         hashes.insert(path.to_owned(), new_hash);
         drop(hashes);
         // Persisted in batches by the main loop (see `persist`).
-        index.lock().unwrap().index_file(path, o);
+        lock_index(index)?.index_file(path, o);
     }
 
     let result = symbols::find_symbols(&content, path, symbol_name, kind);
@@ -190,7 +165,7 @@ fn tool_search_symbols(
     // kind is optional; wrong type → error.
     let kind_opt = extract_optional_str(&params, "kind")?;
 
-    let idx = index.lock().unwrap();
+    let idx = lock_index(index)?;
     let hits: Vec<serde_json::Value> = idx
         .search(name, kind_opt.as_deref())
         .iter()
@@ -201,18 +176,12 @@ fn tool_search_symbols(
 
 // ── Tool: reindex ─────────────────────────────────────────────────────────────
 
-fn tool_reindex<W, R>(
+fn tool_reindex(
     index: &Mutex<SymbolIndex>,
     content_hashes: &Mutex<HashMap<String, u64>>,
-    out: &mut W,
-    lines: &mut R,
-    next_id: &mut u64,
-) -> Result<serde_json::Value, String>
-where
-    W: Write,
-    R: Iterator<Item = Result<String, std::io::Error>>,
-{
-    let paths = protocol::host_call_list_files(out, lines, next_id)?;
+    host: &mut dyn HostContext,
+) -> Result<serde_json::Value, String> {
+    let paths = protocol::list_files(host)?;
 
     let mut fresh_index = SymbolIndex::default();
     let mut fresh_hashes: HashMap<String, u64> = HashMap::new();
@@ -221,7 +190,7 @@ where
     // Only files a grammar parses can be indexed: reading the others (binaries,
     // images) would ship their whole content through the host for nothing.
     for path in paths.iter().filter(|path| is_supported(path)) {
-        let bytes = match protocol::host_call_read_file(out, lines, next_id, path) {
+        let bytes = match protocol::read_file(host, path) {
             Ok(b) => b,
             Err(_) => continue, // file may have vanished between list and read
         };
@@ -240,17 +209,11 @@ where
 
     // Persist the fresh index.
     let persist_bytes = fresh_index.persist();
-    let _ = protocol::host_call_index_put(
-        out,
-        lines,
-        next_id,
-        crate::index::SYMBOLS_KEY,
-        persist_bytes,
-    );
+    let _ = protocol::put_index(host, crate::index::SYMBOLS_KEY, persist_bytes);
 
     // Replace in-process state atomically.
-    *index.lock().unwrap() = fresh_index;
-    *content_hashes.lock().unwrap() = fresh_hashes;
+    *lock_index(index)? = fresh_index;
+    *lock_hashes(content_hashes)? = fresh_hashes;
 
     Ok(serde_json::json!({
         "indexed_files": indexed_files,
@@ -260,16 +223,10 @@ where
 
 // ── Tool: read_symbol ─────────────────────────────────────────────────────────
 
-fn tool_read_symbol<W, R>(
+fn tool_read_symbol(
     params: serde_json::Value,
-    out: &mut W,
-    lines: &mut R,
-    next_id: &mut u64,
-) -> Result<serde_json::Value, String>
-where
-    W: Write,
-    R: Iterator<Item = Result<String, std::io::Error>>,
-{
+    host: &mut dyn HostContext,
+) -> Result<serde_json::Value, String> {
     let path = extract_str(&params, "path")?;
     let symbol_name = extract_str(&params, "symbol_name")?;
 
@@ -287,7 +244,7 @@ where
         None => None,
     };
 
-    let content = protocol::host_call_read_file(out, lines, next_id, path)?;
+    let content = protocol::read_file(host, path)?;
 
     let result = symbols::resolve_symbol_spans(&content, path, symbol_name, kind_opt);
 
@@ -331,126 +288,82 @@ where
 
 // ── Tool: anchored symbol edits ───────────────────────────────────────────────
 
-fn tool_replace_symbol_body<W, R>(
+fn tool_replace_symbol_body(
     params: serde_json::Value,
     index: &Mutex<SymbolIndex>,
     content_hashes: &Mutex<HashMap<String, u64>>,
-    out: &mut W,
-    lines: &mut R,
-    next_id: &mut u64,
-) -> Result<serde_json::Value, String>
-where
-    W: Write,
-    R: Iterator<Item = Result<String, std::io::Error>>,
-{
+    host: &mut dyn HostContext,
+) -> Result<serde_json::Value, String> {
     let request = anchored_symbol_edit_request(params, true)?;
     apply_anchored_symbol_edit(
         request,
         AnchoredEditKind::ReplaceBody,
         index,
         content_hashes,
-        out,
-        lines,
-        next_id,
+        host,
     )
 }
 
-fn tool_insert_before_symbol<W, R>(
+fn tool_insert_before_symbol(
     params: serde_json::Value,
     index: &Mutex<SymbolIndex>,
     content_hashes: &Mutex<HashMap<String, u64>>,
-    out: &mut W,
-    lines: &mut R,
-    next_id: &mut u64,
-) -> Result<serde_json::Value, String>
-where
-    W: Write,
-    R: Iterator<Item = Result<String, std::io::Error>>,
-{
+    host: &mut dyn HostContext,
+) -> Result<serde_json::Value, String> {
     let request = anchored_symbol_edit_request(params, true)?;
     apply_anchored_symbol_edit(
         request,
         AnchoredEditKind::InsertBefore,
         index,
         content_hashes,
-        out,
-        lines,
-        next_id,
+        host,
     )
 }
 
-fn tool_insert_after_symbol<W, R>(
+fn tool_insert_after_symbol(
     params: serde_json::Value,
     index: &Mutex<SymbolIndex>,
     content_hashes: &Mutex<HashMap<String, u64>>,
-    out: &mut W,
-    lines: &mut R,
-    next_id: &mut u64,
-) -> Result<serde_json::Value, String>
-where
-    W: Write,
-    R: Iterator<Item = Result<String, std::io::Error>>,
-{
+    host: &mut dyn HostContext,
+) -> Result<serde_json::Value, String> {
     let request = anchored_symbol_edit_request(params, true)?;
     apply_anchored_symbol_edit(
         request,
         AnchoredEditKind::InsertAfter,
         index,
         content_hashes,
-        out,
-        lines,
-        next_id,
+        host,
     )
 }
 
-fn tool_delete_symbol<W, R>(
+fn tool_delete_symbol(
     params: serde_json::Value,
     index: &Mutex<SymbolIndex>,
     content_hashes: &Mutex<HashMap<String, u64>>,
-    out: &mut W,
-    lines: &mut R,
-    next_id: &mut u64,
-) -> Result<serde_json::Value, String>
-where
-    W: Write,
-    R: Iterator<Item = Result<String, std::io::Error>>,
-{
+    host: &mut dyn HostContext,
+) -> Result<serde_json::Value, String> {
     let request = anchored_symbol_edit_request(params, false)?;
     apply_anchored_symbol_edit(
         request,
         AnchoredEditKind::DeleteDeclaration,
         index,
         content_hashes,
-        out,
-        lines,
-        next_id,
+        host,
     )
 }
 
-fn tool_plan_safe_delete_declaration<W, R>(
+fn tool_plan_safe_delete_declaration(
     params: serde_json::Value,
     _index: &Mutex<SymbolIndex>,
     _content_hashes: &Mutex<HashMap<String, u64>>,
-    out: &mut W,
-    lines: &mut R,
-    next_id: &mut u64,
-) -> Result<serde_json::Value, String>
-where
-    W: Write,
-    R: Iterator<Item = Result<String, std::io::Error>>,
-{
+    host: &mut dyn HostContext,
+) -> Result<serde_json::Value, String> {
     let request = serde_json::from_value::<SafeDeleteDeclarationRequest>(params)
         .map_err(|error| format!("invalid SafeDeleteDeclarationRequest: {error}"))?;
-    let content = match protocol::host_call_read_file(out, lines, next_id, &request.path) {
+    let content = match protocol::read_file(host, &request.path) {
         Ok(content) => content,
         Err(_) => {
-            let _ = protocol::host_call_log(
-                out,
-                lines,
-                next_id,
-                "warn",
-                "safe-delete declaration planning failed",
-            );
+            let _ = protocol::log(host, "warn", "safe-delete declaration planning failed");
             return Err("safe-delete declaration planning failed".to_owned());
         }
     };
@@ -593,19 +506,13 @@ struct IndexedSymbolMatch {
     body_span: Option<(usize, usize)>,
 }
 
-fn apply_anchored_symbol_edit<W, R>(
+fn apply_anchored_symbol_edit(
     request: AnchoredSymbolEditRequest,
     edit_kind: AnchoredEditKind,
     index: &Mutex<SymbolIndex>,
     _content_hashes: &Mutex<HashMap<String, u64>>,
-    out: &mut W,
-    lines: &mut R,
-    next_id: &mut u64,
-) -> Result<serde_json::Value, String>
-where
-    W: Write,
-    R: Iterator<Item = Result<String, std::io::Error>>,
-{
+    host: &mut dyn HostContext,
+) -> Result<serde_json::Value, String> {
     let kind = parse_optional_kind(request.kind.as_deref())?;
     let indexed_matches =
         resolve_indexed_symbol_matches(index, &request.path, &request.symbol_name, kind)?;
@@ -645,7 +552,7 @@ where
         );
     }
 
-    let content = protocol::host_call_read_file(out, lines, next_id, &request.path)?;
+    let content = protocol::read_file(host, &request.path)?;
     let current_matches =
         resolve_current_symbol_matches(&content, &request.path, &request.symbol_name, kind)?;
     let current_symbol = match current_matches.as_slice() {
@@ -719,16 +626,7 @@ where
         edits: vec![span.clone()],
         dry_run: Some(request.dry_run.unwrap_or(false)),
     };
-    let value = protocol::host_call_value(
-        out,
-        lines,
-        next_id,
-        "workspace/applyEdits",
-        serde_json::to_value(apply_request)
-            .map_err(|e| format!("serialize WorkspaceApplyEditsRequest failed: {e}"))?,
-    )?;
-    let apply_result = serde_json::from_value::<WorkspaceApplyEditsResult>(value)
-        .map_err(|e| format!("malformed workspace/applyEdits response: {e}"))?;
+    let apply_result = protocol::apply_edits(host, apply_request)?;
     let result = AnchoredSymbolEditResult {
         applied: apply_result.per_file.iter().any(|file| file.applied),
         files_changed: apply_result.files_changed,
@@ -747,9 +645,10 @@ pub fn remove_indexed_path(
     path: &str,
     index: &Mutex<SymbolIndex>,
     content_hashes: &Mutex<HashMap<String, u64>>,
-) {
-    index.lock().unwrap().remove_file(path);
-    content_hashes.lock().unwrap().remove(path);
+) -> Result<(), String> {
+    lock_index(index)?.remove_file(path);
+    lock_hashes(content_hashes)?.remove(path);
+    Ok(())
 }
 
 /// Re-index a single `path` after a `fileIndexed` or `fileChanged` event.
@@ -759,30 +658,24 @@ pub fn remove_indexed_path(
 ///
 /// UN1: if the file cannot be read, the failure is recorded in the index as
 /// a removal (file deleted) and the function returns `Ok(())`.
-pub fn reindex_single_path<W, R>(
+pub fn reindex_single_path(
     path: &str,
     index: &Mutex<SymbolIndex>,
     content_hashes: &Mutex<HashMap<String, u64>>,
-    out: &mut W,
-    lines: &mut R,
-    next_id: &mut u64,
-) -> Result<(), String>
-where
-    W: Write,
-    R: Iterator<Item = Result<String, std::io::Error>>,
-{
+    host: &mut dyn HostContext,
+) -> Result<(), String> {
     // No grammar parses it, so its content could never be indexed: drop any
     // stale entry, as an unsupported parse would, without reading it.
     if !is_supported(path) {
-        remove_indexed_path(path, index, content_hashes);
+        remove_indexed_path(path, index, content_hashes)?;
         return Ok(());
     }
-    match protocol::host_call_read_file(out, lines, next_id, path) {
+    match protocol::read_file(host, path) {
         Ok(bytes) => {
             let new_hash = hash_bytes(&bytes);
             // Content-hash dedup: skip if unchanged.
             let already_current = {
-                let hashes = content_hashes.lock().unwrap();
+                let hashes = lock_hashes(content_hashes)?;
                 hashes.get(path).copied() == Some(new_hash)
             };
             if already_current {
@@ -792,21 +685,21 @@ where
             match outline::parse_outline(&bytes, path) {
                 OutlineResult::Parsed(ref o) => {
                     {
-                        let mut hashes = content_hashes.lock().unwrap();
+                        let mut hashes = lock_hashes(content_hashes)?;
                         hashes.insert(path.to_owned(), new_hash);
                     }
                     // Persisted in batches by the main loop (see `persist`).
-                    index.lock().unwrap().index_file(path, o);
+                    lock_index(index)?.index_file(path, o);
                 }
                 OutlineResult::Unsupported { .. } => {
                     // Unsupported language: remove stale entry if present.
-                    remove_indexed_path(path, index, content_hashes);
+                    remove_indexed_path(path, index, content_hashes)?;
                 }
             }
         }
         Err(_) => {
             // File not found / read error → treat as deletion.
-            remove_indexed_path(path, index, content_hashes);
+            remove_indexed_path(path, index, content_hashes)?;
         }
     }
     Ok(())
@@ -912,7 +805,7 @@ fn resolve_indexed_symbol_matches(
 ) -> Result<Vec<IndexedSymbolMatch>, String> {
     let kind_label = kind.map(SymbolKind::as_str);
     let matches = {
-        let idx = index.lock().unwrap();
+        let idx = lock_index(index)?;
         idx.search(symbol_name, kind_label)
             .into_iter()
             .filter(|entry| entry.path == path)
@@ -920,6 +813,20 @@ fn resolve_indexed_symbol_matches(
             .collect()
     };
     Ok(matches)
+}
+
+fn lock_index(index: &Mutex<SymbolIndex>) -> Result<MutexGuard<'_, SymbolIndex>, String> {
+    index
+        .lock()
+        .map_err(|_| "AST index state unavailable".to_owned())
+}
+
+fn lock_hashes(
+    content_hashes: &Mutex<HashMap<String, u64>>,
+) -> Result<MutexGuard<'_, HashMap<String, u64>>, String> {
+    content_hashes
+        .lock()
+        .map_err(|_| "AST content hash state unavailable".to_owned())
 }
 
 fn symbol_entry_to_match(entry: &SymbolEntry) -> IndexedSymbolMatch {
@@ -1009,33 +916,125 @@ pub fn is_supported(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
     use super::*;
     use extension_protocol::{
-        AnchoredSymbolEditError, AnchoredSymbolEditErrorCode, AnchoredSymbolEditResult,
+        AnchoredSymbolEditError, AnchoredSymbolEditErrorCode, AnchoredSymbolEditResult, HostCall,
         PerFileEditResult, WorkspaceApplyEditsError, WorkspaceApplyEditsErrorCode,
-        WorkspaceApplyEditsResult,
+        WorkspaceApplyEditsResult, WorkspaceReadResult,
     };
+    use extension_sdk::HostCallError;
 
-    /// A scripted host: answers each HostCall with the next canned result and
-    /// records the methods and paths it was asked for.
-    fn scripted_host(results: &[serde_json::Value]) -> Vec<Result<String, std::io::Error>> {
-        results
-            .iter()
-            .enumerate()
-            .map(|(i, result)| {
-                Ok(
-                    serde_json::json!({"jsonrpc": "2.0", "id": i + 1, "result": result})
-                        .to_string(),
-                )
-            })
-            .collect()
+    struct ScriptedHost {
+        next_id: u64,
+        results: VecDeque<serde_json::Value>,
+        frames: Vec<serde_json::Value>,
     }
 
-    fn requested(out: &[u8]) -> Vec<(String, Option<String>)> {
-        String::from_utf8_lossy(out)
-            .lines()
-            .map(|line| {
-                let frame: serde_json::Value = serde_json::from_str(line).unwrap();
+    impl ScriptedHost {
+        fn new(next_id: u64, results: impl IntoIterator<Item = serde_json::Value>) -> Self {
+            Self {
+                next_id,
+                results: results.into_iter().collect(),
+                frames: Vec::new(),
+            }
+        }
+
+        fn from_responses(responses: Vec<String>) -> Self {
+            let mut next_id = 10_000;
+            let results = responses
+                .into_iter()
+                .map(|response| {
+                    let frame: serde_json::Value =
+                        serde_json::from_str(&response).expect("host response must be JSON");
+                    next_id = frame["id"].as_u64().expect("host response id") + 1;
+                    frame["result"].clone()
+                })
+                .collect::<Vec<_>>();
+            Self::new(next_id - u64::try_from(results.len()).unwrap_or(0), results)
+        }
+
+        fn record(&mut self, method: &str, params: serde_json::Value) {
+            self.frames.push(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": self.next_id,
+                "method": method,
+                "params": params,
+            }));
+            self.next_id += 1;
+        }
+
+        fn result(&mut self) -> Result<serde_json::Value, HostCallError> {
+            self.results.pop_front().ok_or(HostCallError::Rejected)
+        }
+    }
+
+    impl HostContext for ScriptedHost {
+        fn read_file(&mut self, path: &str) -> Result<WorkspaceReadResult, HostCallError> {
+            self.record(
+                "workspace/readFile",
+                serde_json::to_value(HostCall::ReadFile {
+                    path: path.to_owned(),
+                    strict: None,
+                })
+                .unwrap(),
+            );
+            let content = serde_json::from_value(self.result()?)
+                .map_err(|_| HostCallError::MalformedResponse)?;
+            Ok(WorkspaceReadResult::Ok { content })
+        }
+
+        fn request_apply_edits(
+            &mut self,
+            request: WorkspaceApplyEditsRequest,
+        ) -> Result<WorkspaceApplyEditsResult, HostCallError> {
+            self.record(
+                "workspace/applyEdits",
+                serde_json::to_value(&request).unwrap(),
+            );
+            serde_json::from_value(self.result()?).map_err(|_| HostCallError::MalformedResponse)
+        }
+
+        fn list_files(&mut self) -> Result<Vec<String>, HostCallError> {
+            self.record(
+                "workspace/listFiles",
+                serde_json::to_value(HostCall::ListFiles).unwrap(),
+            );
+            serde_json::from_value(self.result()?).map_err(|_| HostCallError::MalformedResponse)
+        }
+
+        fn index_put(&mut self, key: &str, bytes: Vec<u8>) -> Result<(), HostCallError> {
+            self.record(
+                "index/put",
+                serde_json::to_value(HostCall::IndexPut {
+                    key: key.to_owned(),
+                    bytes,
+                })
+                .unwrap(),
+            );
+            let _ = self.result()?;
+            Ok(())
+        }
+
+        fn log(&mut self, level: &str, msg: &str) -> Result<(), HostCallError> {
+            self.record(
+                "log",
+                serde_json::to_value(HostCall::Log {
+                    level: level.to_owned(),
+                    msg: msg.to_owned(),
+                })
+                .unwrap(),
+            );
+            let _ = self.result()?;
+            Ok(())
+        }
+    }
+
+    fn requested(frames: &[serde_json::Value]) -> Vec<(String, Option<String>)> {
+        frames
+            .iter()
+            .map(|frame| {
                 (
                     frame["method"].as_str().unwrap().to_owned(),
                     frame["params"]["path"].as_str().map(str::to_owned),
@@ -1050,19 +1049,9 @@ mod tests {
     fn a_change_on_an_unsupported_file_reads_nothing() {
         let index = Mutex::new(SymbolIndex::default());
         let hashes = Mutex::new(HashMap::new());
-        let mut out = Vec::new();
-        let mut lines = Vec::<Result<String, std::io::Error>>::new().into_iter();
-        let mut next_id = 1;
-        reindex_single_path(
-            "extensions/ast/ast_extension",
-            &index,
-            &hashes,
-            &mut out,
-            &mut lines,
-            &mut next_id,
-        )
-        .unwrap();
-        assert_eq!(requested(&out), Vec::new());
+        let mut host = ScriptedHost::new(1, []);
+        reindex_single_path("extensions/ast/ast_extension", &index, &hashes, &mut host).unwrap();
+        assert_eq!(requested(&host.frames), Vec::new());
     }
 
     /// A full reindex reads only the files a grammar parses.
@@ -1070,17 +1059,17 @@ mod tests {
     fn a_full_reindex_reads_only_supported_files() {
         let index = Mutex::new(SymbolIndex::default());
         let hashes = Mutex::new(HashMap::new());
-        let mut out = Vec::new();
-        let mut lines = scripted_host(&[
-            serde_json::json!(["src/lib.rs", "bin/tool", "assets/logo.png"]),
-            serde_json::json!("pub fn kept() {}\n"),
-            serde_json::Value::Null,
-        ])
-        .into_iter();
-        let mut next_id = 1;
-        let report = tool_reindex(&index, &hashes, &mut out, &mut lines, &mut next_id).unwrap();
+        let mut host = ScriptedHost::new(
+            1,
+            [
+                serde_json::json!(["src/lib.rs", "bin/tool", "assets/logo.png"]),
+                serde_json::json!("pub fn kept() {}\n"),
+                serde_json::Value::Null,
+            ],
+        );
+        let report = tool_reindex(&index, &hashes, &mut host).unwrap();
         assert_eq!(
-            requested(&out),
+            requested(&host.frames),
             vec![
                 ("workspace/listFiles".to_owned(), None),
                 (
@@ -1607,24 +1596,9 @@ mod tests {
             index.lock().unwrap().index_file("src/lib.rs", outline);
         }
         let content_hashes = Mutex::new(HashMap::new());
-        let mut out = Vec::new();
-        let mut next_id = 10_000;
-        let mut lines = responses.into_iter().map(Ok);
-        let result = dispatch(
-            tool,
-            params,
-            &index,
-            &content_hashes,
-            &mut out,
-            &mut lines,
-            &mut next_id,
-        );
-        let frames = String::from_utf8(out)
-            .expect("host call frames must be UTF-8")
-            .lines()
-            .map(|line| serde_json::from_str(line).expect("host call frame must be JSON"))
-            .collect();
-        (result, frames)
+        let mut host = ScriptedHost::from_responses(responses);
+        let result = dispatch(tool, params, &index, &content_hashes, &mut host);
+        (result, host.frames)
     }
 
     fn host_result(id: u64, result: impl serde::Serialize) -> String {

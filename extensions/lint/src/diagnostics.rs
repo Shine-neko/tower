@@ -1,6 +1,33 @@
 #![forbid(unsafe_code)]
 
-use core_engine::domain::code_intel::{Diagnostic, Severity};
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Position {
+    pub line: u32,
+    pub character: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Range {
+    pub start: Position,
+    pub end: Position,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
+    Error,
+    Warning,
+    Information,
+    Hint,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub range: Range,
+    pub severity: Severity,
+    pub message: String,
+    pub source: Option<String>,
+    pub code: Option<String>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LintDiagnostic {
@@ -19,8 +46,7 @@ pub fn severity_json(severity: Severity) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::severity_json;
-    use core_engine::domain::code_intel::Severity;
+    use super::{Severity, severity_json};
 
     #[test]
     fn severity_json_uses_shared_mcp_diagnostic_vocabulary() {

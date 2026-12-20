@@ -2,12 +2,11 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use core_engine::adapters::config::lint::ParserFormat;
-use core_engine::domain::code_intel::{Diagnostic, Position, Range, Severity};
 use regex::Regex;
 use serde_json::Value;
 
-use crate::diagnostics::LintDiagnostic;
+use crate::config::ParserFormat;
+use crate::diagnostics::{Diagnostic, LintDiagnostic, Position, Range, Severity};
 use crate::fixes::{FixApplicability, LintByteEdit, LintFix, UnsupportedFix, UnsupportedFixReason};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -690,8 +689,8 @@ fn finish_fixes(mut fixes: Vec<LintFix>) -> Result<Vec<LintFix>, ParserError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_engine::adapters::config::lint::ParserFormat;
-    use core_engine::domain::code_intel::{Position, Range, Severity};
+    use crate::config::ParserFormat;
+    use crate::diagnostics::{Diagnostic, Position, Range, Severity};
 
     fn workspace_root() -> &'static Path {
         Path::new("/workspace")
@@ -717,7 +716,7 @@ mod tests {
     fn diagnostics_rs_defines_lint_diagnostic_with_path_and_shared_diagnostic() {
         let lint_diagnostic = LintDiagnostic {
             path: "src/lib.rs".to_owned(),
-            diagnostic: core_engine::domain::code_intel::Diagnostic {
+            diagnostic: Diagnostic {
                 range: Range {
                     start: Position {
                         line: 1,
@@ -1074,7 +1073,7 @@ mod tests {
 
         let diagnostic = LintDiagnostic {
             path: "src/lib.rs".to_owned(),
-            diagnostic: core_engine::domain::code_intel::Diagnostic {
+            diagnostic: Diagnostic {
                 range: Range {
                     start: Position {
                         line: 0,

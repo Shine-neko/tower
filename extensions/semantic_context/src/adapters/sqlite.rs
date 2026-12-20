@@ -23,6 +23,18 @@ pub struct SqliteSemanticIndex {
 }
 
 impl SqliteSemanticIndex {
+    pub fn open_in_memory(compatibility: IndexCompatibility) -> Result<Self, SemanticIndexError> {
+        let mut connection = Connection::open_in_memory().map_err(open_error)?;
+        initialize(&mut connection, &compatibility)?;
+        Ok(Self {
+            connection: Mutex::new(connection),
+            stored: compatibility,
+            open_status: IndexCompatibilityStatus::Compatible,
+            fail_next_commits: Mutex::new(0),
+            fail_next_read: Mutex::new(false),
+        })
+    }
+
     pub fn open(
         database_path: impl AsRef<Path>,
         compatibility: IndexCompatibility,

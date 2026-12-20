@@ -1,12 +1,13 @@
 #![allow(clippy::pedantic)]
 
 use lint_extension::protocol::{
-    CheckRequest, CheckResult, LintDiagnosticDto, LintToolErrorResponse, QueuedFrame,
+    CheckRequest, CheckResult, FixPreviewDto, FixPreviewEditDto, FixRequest, FixResult,
+    LintDiagnosticDto, LintToolErrorResponse, SkippedFixDto, SkippedFixReason,
 };
 use serde_json::json;
 
 #[test]
-fn protocol_rs_defines_the_lint_tool_dtos_and_skips_absent_error() {
+fn localized_lint_contracts_preserve_public_wire_shapes() {
     let request = CheckRequest {
         path: Some("src/main.rs".to_owned()),
     };
@@ -79,6 +80,60 @@ fn protocol_rs_defines_the_lint_tool_dtos_and_skips_absent_error() {
             }
         })
     );
+
+    let request = FixRequest {
+        path: Some("src/main.rs".to_owned()),
+        unsafe_fixes: true,
+        dry_run: true,
+    };
+    assert_eq!(
+        serde_json::to_value(&request).expect("serialize fix request"),
+        json!({ "path": "src/main.rs", "unsafe": true, "dry_run": true })
+    );
+
+    let result = FixResult {
+        files_changed: 1,
+        fixes_applied: 1,
+        fixes_skipped: vec![SkippedFixDto {
+            path: "src/other.rs".to_owned(),
+            reason: SkippedFixReason::CasConflict,
+            diagnostic: None,
+            supported_fix: true,
+        }],
+        remaining_diagnostics: Vec::new(),
+        previews: vec![FixPreviewDto {
+            path: "src/main.rs".to_owned(),
+            edits: vec![FixPreviewEditDto {
+                start_byte: 4,
+                end_byte: 7,
+                replacement: "new".to_owned(),
+            }],
+            preview_content: "let new = 1;\n".to_owned(),
+        }],
+    };
+    assert_eq!(
+        serde_json::to_value(&result).expect("serialize fix result"),
+        json!({
+            "files_changed": 1,
+            "fixes_applied": 1,
+            "fixes_skipped": [{
+                "path": "src/other.rs",
+                "reason": "cas_conflict",
+                "diagnostic": null,
+                "supported_fix": true
+            }],
+            "remaining_diagnostics": [],
+            "previews": [{
+                "path": "src/main.rs",
+                "edits": [{
+                    "start_byte": 4,
+                    "end_byte": 7,
+                    "replacement": "new"
+                }],
+                "preview_content": "let new = 1;\n"
+            }]
+        })
+    );
 }
 
 #[test]
@@ -132,37 +187,6 @@ fn protocol_rs_defines_lint_diagnostic_dto_matching_shared_json_contract_with_pa
             "endCharacter": 3,
             "severity": "error",
             "message": "broken"
-        })
-    );
-}
-
-#[test]
-fn protocol_rs_defines_queued_frame_for_inbound_host_requests_and_notifications() {
-    let request = QueuedFrame::Request {
-        id: Some(json!(42)),
-        method: "invokeTool".to_owned(),
-        params: json!({ "name": "check", "params": {} }),
-    };
-    let notification = QueuedFrame::Notification {
-        method: "telemetry/event".to_owned(),
-        params: json!({ "ok": true }),
-    };
-
-    assert_eq!(
-        serde_json::to_value(&request).expect("serialize request frame"),
-        json!({
-            "type": "Request",
-            "id": 42,
-            "method": "invokeTool",
-            "params": { "name": "check", "params": {} }
-        })
-    );
-    assert_eq!(
-        serde_json::to_value(&notification).expect("serialize notification frame"),
-        json!({
-            "type": "Notification",
-            "method": "telemetry/event",
-            "params": { "ok": true }
         })
     );
 }

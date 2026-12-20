@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::types::DebugRuntimeError;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum DapMessage {
     Response(DapResponse),
@@ -40,6 +42,29 @@ pub enum DapError {
 impl From<std::io::Error> for DapError {
     fn from(error: std::io::Error) -> Self {
         Self::Io(error)
+    }
+}
+
+impl From<DapError> for DebugRuntimeError {
+    fn from(error: DapError) -> Self {
+        match error {
+            DapError::InvalidTimeout => {
+                Self::InvalidParams("invalid debug operation timeout".to_owned())
+            }
+            DapError::Io(error) => Self::LaunchFailed(error.to_string()),
+            DapError::MalformedFrame(error) | DapError::MalformedMessage(error) => {
+                Self::LaunchFailed(error)
+            }
+            DapError::Timeout { command, budget_ms } => Self::DebugTimeout {
+                message: "debug operation timed out".to_owned(),
+                detail: extension_protocol::TimeoutDetail {
+                    operation: command,
+                    layer: "dap".to_owned(),
+                    budget_ms,
+                },
+            },
+            DapError::AdapterExited => Self::AdapterExited("debug adapter exited".to_owned()),
+        }
     }
 }
 

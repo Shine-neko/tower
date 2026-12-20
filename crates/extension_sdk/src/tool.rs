@@ -8,6 +8,7 @@ use crate::Plugin;
 pub struct PluginDescriptor {
     manifest: ExtensionManifest,
     capabilities: Vec<Capability>,
+    internal_tools: Vec<extension_protocol::ToolDecl>,
 }
 
 #[derive(Debug, Error)]
@@ -74,9 +75,20 @@ impl PluginDescriptor {
             });
         }
 
+        let internal_tools = plugin.internal_tools();
+        if let Some(tool) = internal_tools
+            .iter()
+            .find(|tool| declared_tools.contains(tool.name.as_str()))
+        {
+            return Err(DescriptorError::DuplicateToolBinding {
+                name: tool.name.clone(),
+            });
+        }
+
         Ok(Self {
             manifest,
             capabilities,
+            internal_tools,
         })
     }
 
@@ -85,11 +97,18 @@ impl PluginDescriptor {
     }
 
     pub fn init_result(&self) -> InitResult {
+        let mut tools = self.internal_tools.clone();
+        tools.extend(self.manifest.tools.clone());
         InitResult {
-            tools: self.manifest.tools.clone(),
+            tools,
             events: self.manifest.events.subscribe.clone(),
             capabilities: self.capabilities.clone(),
         }
+    }
+
+    pub fn declares_tool(&self, name: &str) -> bool {
+        self.manifest.tools.iter().any(|tool| tool.name == name)
+            || self.internal_tools.iter().any(|tool| tool.name == name)
     }
 }
 

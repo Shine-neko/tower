@@ -1,13 +1,9 @@
-//! Production composition of the semantic ports at the sidecar boundary.
-use crate::protocol::{
-    SemanticContextForTaskRequest, SemanticReindexRequest, SemanticRelatedFilesRequest,
-    SemanticSearchRequest as SearchDto,
-};
-use semantic_context_extension::{
+//! Production composition of the semantic ports at the public plugin boundary.
+use crate::{
     adapters::{
         embedding::{OpenAiCompatibleEmbeddingProvider, ValidatedEmbeddingConfig},
         sqlite::SqliteSemanticIndex,
-        workspace::{HostCallWorkspaceReadAdapter, WorkspaceHostCallTransport},
+        workspace::HostContextWorkspaceReadAdapter,
     },
     application::{
         PendingPath, PreparedPath, PublicSemanticOutcome, SemanticApplication,
@@ -16,14 +12,118 @@ use semantic_context_extension::{
     },
     *,
 };
-use serde::Deserialize;
+use extension_protocol::Event;
+use extension_sdk::{HostCallError, HostContext};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::Arc,
     time::{Duration, Instant},
 };
+
+const SEMANTIC_INDEX_METADATA_KEY: &str = "semantic_context_runtime";
+
+#[derive(Debug)]
+pub enum RuntimeError {
+    InvalidParams,
+    Host(HostCallError),
+    Serialization,
+}
+
+#[derive(Debug)]
+pub enum RuntimeConfigError {
+    Invalid,
+    Operational,
+}
+
+impl From<HostCallError> for RuntimeError {
+    fn from(error: HostCallError) -> Self {
+        Self::Host(error)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SemanticReindexRequest {}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SemanticSearchRequestDto {
+    query: String,
+    limit: u32,
+    path_prefixes: Option<Vec<String>>,
+    languages: Option<Vec<String>>,
+    lexical_rerank: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SemanticRelatedFilesRequest {
+    path: String,
+    limit: u32,
+    path_prefixes: Option<Vec<String>>,
+    languages: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SemanticContextForTaskRequest {
+    task: String,
+    token_budget: u32,
+    limit: u32,
+    path_prefixes: Option<Vec<String>>,
+    languages: Option<Vec<String>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SemanticReindexResponse {
+    pub status: String,
+    pub indexed_files: u64,
+    pub indexed_chunks: u64,
+    pub generation: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SemanticSearchHit {
+    pub path: String,
+    pub start_byte: u64,
+    pub end_byte: u64,
+    pub score: f32,
+    pub language: String,
+    pub snippet: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SemanticSearchResponse {
+    pub status: String,
+    pub hits: Vec<SemanticSearchHit>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SemanticRelatedFile {
+    pub path: String,
+    pub score: f32,
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SemanticRelatedFilesResponse {
+    pub status: String,
+    pub files: Vec<SemanticRelatedFile>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SemanticContextForTaskResponse {
+    pub status: String,
+    pub chunks: Vec<SemanticSearchHit>,
+    pub estimated_tokens: u32,
+    pub truncated: bool,
+    pub eligible_unfitted: u32,
+}
 
 #[derive(Deserialize)]
 struct Config {
@@ -98,7 +198,6 @@ impl SemanticCancellation for Cancellation {
 pub struct Runtime {
     provider: Option<OpenAiCompatibleEmbeddingProvider>,
     index: Option<SqliteSemanticIndex>,
-    workspace: HostCallWorkspaceReadAdapter,
     chunking: ChunkingConfig,
     timeouts: SemanticTimeouts,
     processed: u64,
@@ -113,7 +212,7 @@ pub struct Runtime {
     catch_up_retry_required: bool,
     index_fault: bool,
     clock: Clock,
-    observer: Option<Arc<dyn WorkspaceHostCallTransport>>,
+    observe_lifecycle: bool,
 }
 
 struct RuntimeComponents {
@@ -124,17 +223,14 @@ struct RuntimeComponents {
     batch_size: usize,
 }
 
-fn configure_runtime(
-    config: Config,
-    transport: &Arc<dyn WorkspaceHostCallTransport>,
-) -> Result<RuntimeComponents, ()> {
+fn configure_runtime(config: Config) -> Result<RuntimeComponents, RuntimeConfigError> {
     if config.timeouts.search_ms == 0
         || config.timeouts.reindex_ms == Some(0)
         || config.chunking.target_bytes < 4
         || config.chunking.overlap_bytes >= config.chunking.target_bytes
         || config.chunking.max_file_bytes < config.chunking.target_bytes
     {
-        return Err(());
+        return Err(RuntimeConfigError::Invalid);
     }
     let chunking = ChunkingConfig {
         algorithm_version: "v1".into(),
@@ -158,7 +254,6 @@ fn configure_runtime(
         });
     }
 
-    let log_transport = Arc::clone(transport);
     let provider = OpenAiCompatibleEmbeddingProvider::new(ValidatedEmbeddingConfig {
         base_url: config.embedding.base_url,
         model: config.embedding.model,
@@ -168,32 +263,56 @@ fn configure_runtime(
         allow_remote: config.embedding.allow_remote,
         api_key_env: config.embedding.api_key_env,
     })
-    .map_err(|_| ())?
-    .with_log_host_call_sink(move |call| {
-        if let Ok(params) = serde_json::to_value(call) {
-            let _ = log_transport.call("log", params);
-        }
-    });
+    .map_err(|_| RuntimeConfigError::Invalid)?;
+    if config.store.backend == "sqlite_memory" && config.store.path == ":memory:" {
+        let compatibility = IndexCompatibility {
+            schema_version: 1,
+            chunking_fingerprint: ChunkingFingerprint {
+                algorithm_version: chunking.algorithm_version.clone(),
+                target_bytes: chunking.target_bytes as u64,
+                overlap_bytes: chunking.overlap_bytes as u64,
+                max_file_bytes: chunking.max_file_bytes as u64,
+            },
+            embedding_space: provider.identity(),
+            dimensions: config.embedding.dimensions,
+        };
+        let index = SqliteSemanticIndex::open_in_memory(compatibility)
+            .map_err(|_| RuntimeConfigError::Operational)?;
+        return Ok(RuntimeComponents {
+            provider: Some(provider),
+            index: Some(index),
+            chunking,
+            timeouts,
+            batch_size,
+        });
+    }
     if config.store.backend != "sqlite"
         || config.store.path != ".tower/semantic_context/index.sqlite3"
     {
-        return Err(());
+        return Err(RuntimeConfigError::Invalid);
     }
     // The host validates confinement before spawn; check it again at the
     // only direct filesystem boundary before opening the derived store.
     let root = std::env::current_dir()
-        .map_err(|_| ())?
+        .map_err(|_| RuntimeConfigError::Operational)?
         .canonicalize()
-        .map_err(|_| ())?;
+        .map_err(|_| RuntimeConfigError::Operational)?;
     let directory = root.join(".tower/semantic_context");
-    std::fs::create_dir_all(&directory).map_err(|_| ())?;
-    let directory = directory.canonicalize().map_err(|_| ())?;
+    std::fs::create_dir_all(&directory).map_err(|_| RuntimeConfigError::Operational)?;
+    let directory = directory
+        .canonicalize()
+        .map_err(|_| RuntimeConfigError::Operational)?;
     if !directory.starts_with(&root) {
-        return Err(());
+        return Err(RuntimeConfigError::Operational);
     }
     let path = directory.join("index.sqlite3");
-    if path.exists() && !path.canonicalize().map_err(|_| ())?.starts_with(&root) {
-        return Err(());
+    if path.exists()
+        && !path
+            .canonicalize()
+            .map_err(|_| RuntimeConfigError::Operational)?
+            .starts_with(&root)
+    {
+        return Err(RuntimeConfigError::Operational);
     }
     let compatibility = IndexCompatibility {
         schema_version: 1,
@@ -206,7 +325,8 @@ fn configure_runtime(
         embedding_space: provider.identity(),
         dimensions: config.embedding.dimensions,
     };
-    let index = SqliteSemanticIndex::open(path, compatibility).map_err(|_| ())?;
+    let index = SqliteSemanticIndex::open(path, compatibility)
+        .map_err(|_| RuntimeConfigError::Operational)?;
     Ok(RuntimeComponents {
         provider: Some(provider),
         index: Some(index),
@@ -217,16 +337,13 @@ fn configure_runtime(
 }
 
 impl Runtime {
-    pub async fn new(
-        config: Value,
-        transport: Arc<dyn WorkspaceHostCallTransport>,
-    ) -> Result<Self, ()> {
-        let config: Config = serde_json::from_value(config).map_err(|_| ())?;
-        let components = configure_runtime(config, &transport)?;
+    pub fn new(config: Value) -> Result<Self, RuntimeConfigError> {
+        let config: Config =
+            serde_json::from_value(config).map_err(|_| RuntimeConfigError::Invalid)?;
+        let components = configure_runtime(config)?;
         Ok(Self {
             provider: components.provider,
             index: components.index,
-            workspace: HostCallWorkspaceReadAdapter::new(Arc::clone(&transport)),
             chunking: components.chunking,
             timeouts: components.timeouts,
             processed: 0,
@@ -240,32 +357,63 @@ impl Runtime {
             catch_up_retry_required: false,
             index_fault: false,
             clock: Clock::production(),
-            observer: (std::env::var_os("TOWER_SEMANTIC_TEST_OBSERVER").is_some())
-                .then_some(transport),
+            observe_lifecycle: std::env::var_os("TOWER_SEMANTIC_TEST_OBSERVER").is_some(),
         })
     }
-    fn observe(&self, marker: &str) {
-        let Some(transport) = &self.observer else {
-            return;
-        };
-        // The optional test observer intentionally carries only fixed lifecycle
-        // markers and a counter: no workspace paths or document content cross
-        // the log HostCall boundary.
-        let _ = transport.call(
-            "log",
-            json!({"level":"debug","message":format!("semantic-test-observer {marker} processed={}", self.processed)}),
-        );
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_index_read_for_test(&self) {
+        self.index
+            .as_ref()
+            .expect("enabled semantic runtime")
+            .fail_next_read();
     }
-    fn app(&self) -> SemanticApplication<'_> {
+
+    #[cfg(test)]
+    pub(crate) fn set_operation_timeout_for_test(&mut self, timeout: Duration) {
+        self.timeouts.operation = timeout;
+    }
+
+    fn observe(&self, marker: &str, host: &mut dyn HostContext) -> Result<(), HostCallError> {
+        if !self.observe_lifecycle {
+            return Ok(());
+        }
+        host.log(
+            "debug",
+            &format!(
+                "semantic-test-observer {marker} processed={}",
+                self.processed
+            ),
+        )
+    }
+    fn app<'a>(
+        &'a self,
+        workspace: &'a HostContextWorkspaceReadAdapter,
+    ) -> SemanticApplication<'a> {
         SemanticApplication::new(
             self.provider.as_ref().expect("enabled"),
             self.index.as_ref().expect("enabled"),
-            &self.workspace,
+            workspace,
             &self.clock,
             &Cancellation,
             self.timeouts,
         )
         .with_embedding_batch_size(self.batch_size)
+    }
+    fn disabled(&self) -> bool {
+        self.provider.is_none()
+    }
+    fn prepare_search_host(&self, host: &mut dyn HostContext) -> Result<(), HostCallError> {
+        if self.disabled() {
+            return Ok(());
+        }
+        host.index_get(SEMANTIC_INDEX_METADATA_KEY).map(|_| ())
+    }
+    fn prepare_context_host(&self, host: &mut dyn HostContext) -> Result<(), HostCallError> {
+        if self.disabled() {
+            return Ok(());
+        }
+        host.log("debug", "Semantic context query started")
     }
     fn recover_index_fault(&mut self) -> Result<(), SemanticApplicationError> {
         if !self.index_fault {
@@ -285,22 +433,36 @@ impl Runtime {
             .and_then(|index| index.snapshot().ok())
             .map_or(0, |snapshot| snapshot.generation.0)
     }
-    pub async fn event(&mut self, event: Value) {
-        self.processed = self.processed.saturating_add(1);
-        self.observe(if self.reconciled {
+    pub async fn event(
+        &mut self,
+        event: Event,
+        host: &mut dyn HostContext,
+    ) -> Result<(), RuntimeError> {
+        let observation = if self.reconciled {
             "live-event-delivered"
         } else {
             "snapshot-event-delivered"
-        });
-        if self.provider.is_none() {
-            return;
-        }
-        let Some(path) = event["path"]
-            .as_str()
-            .and_then(|s| WorkspacePath::new(s.to_owned()).ok())
-        else {
-            return;
         };
+        if self.provider.is_none() {
+            self.observe(observation, host)?;
+            self.processed = self.processed.saturating_add(1);
+            return Ok(());
+        }
+        let (path, deleted) = match event {
+            Event::FileIndexed { path, .. } | Event::FileChanged { path, .. } => (path, false),
+            Event::FileDeleted { path } => (path, true),
+        };
+        let path = WorkspacePath::new(path).map_err(|_| RuntimeError::InvalidParams)?;
+        let workspace = if deleted {
+            None
+        } else {
+            Some(HostContextWorkspaceReadAdapter::path(host, path.as_str())?)
+        };
+        // A fence may only count an event after every fallible HostContext
+        // preparation step has completed. Otherwise a rejected event can make
+        // an empty staged snapshot appear complete.
+        self.observe(observation, host)?;
+        self.processed = self.processed.saturating_add(1);
         self.revision += 1;
         // Snapshot events are reconciled together at the first ordering fence.
         // Live changes use the same application and durable path mutations.
@@ -319,13 +481,17 @@ impl Runtime {
                     )
                 })
                 .clone();
-            if event["type"] == "FileDeleted" {
+            if deleted {
                 self.staged.remove(&path);
                 self.pending.remove(&path);
-                return;
+                return Ok(());
             }
             match self
-                .app()
+                .app(
+                    workspace
+                        .as_ref()
+                        .expect("non-deleted event has workspace view"),
+                )
                 .plan_path(&path, PathRevision(self.revision), &self.chunking, &epoch)
                 .await
             {
@@ -365,26 +531,31 @@ impl Runtime {
                     self.pending_error = Some(public_error(error));
                 }
             }
-            return;
+            return Ok(());
         }
         if let Err(error) = self.recover_index_fault() {
             self.pending_error = Some(public_error(error));
-            return;
+            return Ok(());
         }
-        let result = if event["type"] == "FileDeleted" {
+        let result = if deleted {
             self.index
                 .as_ref()
                 .expect("enabled")
                 .delete_path(&path, PathRevision(self.revision))
                 .map_err(SemanticApplicationError::Index)
         } else {
-            self.app()
-                .replace_path(&path, PathRevision(self.revision), &self.chunking)
-                .await
+            self.app(
+                workspace
+                    .as_ref()
+                    .expect("non-deleted event has workspace view"),
+            )
+            .replace_path(&path, PathRevision(self.revision), &self.chunking)
+            .await
         };
         if let Err(error) = result {
             self.pending_error = Some(public_error(error));
         }
+        Ok(())
     }
     /// Send the complete batches available among pending paths, stage the
     /// paths they finish and keep the remainder for later events or the fence.
@@ -393,7 +564,11 @@ impl Runtime {
         epoch: &OperationDeadline,
     ) -> Result<(), SemanticApplicationError> {
         let pending: Vec<_> = std::mem::take(&mut self.pending).into_values().collect();
-        let (ready, remainder) = self.app().embed_full_batches(pending, epoch).await?;
+        let workspace = HostContextWorkspaceReadAdapter::default();
+        let (ready, remainder) = self
+            .app(&workspace)
+            .embed_full_batches(pending, epoch)
+            .await?;
         for replacement in ready {
             self.staged.insert(
                 replacement.path.clone(),
@@ -416,7 +591,8 @@ impl Runtime {
     ) -> Result<Vec<PathReplacement>, SemanticApplicationError> {
         self.flush_pending(epoch).await?;
         let staged = std::mem::take(&mut self.staged).into_values().collect();
-        self.app().reconcile_widths(staged, epoch).await
+        let workspace = HostContextWorkspaceReadAdapter::default();
+        self.app(&workspace).reconcile_widths(staged, epoch).await
     }
     /// Embed every pending catch-up path and stage its replacement.
     async fn flush_pending(
@@ -427,7 +603,8 @@ impl Runtime {
         if pending.is_empty() {
             return Ok(());
         }
-        for replacement in self.app().embed_pending(pending, epoch).await? {
+        let workspace = HostContextWorkspaceReadAdapter::default();
+        for replacement in self.app(&workspace).embed_pending(pending, epoch).await? {
             self.staged.insert(
                 replacement.path.clone(),
                 StagedPath {
@@ -441,11 +618,12 @@ impl Runtime {
     async fn rebuild(
         &mut self,
         operation: SemanticOperation,
+        workspace: &HostContextWorkspaceReadAdapter,
     ) -> Result<Value, SemanticApplicationError> {
         // Prepare through domain ports before touching SQLite's shadow generation.
         // Failed provider/deadline work cannot publish or divert later live writes.
         let replacements = self
-            .app()
+            .app(workspace)
             .prepare_rebuild(&self.chunking, operation)
             .await?;
         self.publish(replacements)
@@ -484,7 +662,13 @@ impl Runtime {
             }
         };
         self.revision = self.revision.max(1);
-        Ok(json!({"status":"ok","indexed_files":files,"indexed_chunks":chunks,"generation":id.0}))
+        serialize(SemanticReindexResponse {
+            status: "ok".to_owned(),
+            indexed_files: u64::try_from(files).unwrap_or(u64::MAX),
+            indexed_chunks: u64::try_from(chunks).unwrap_or(u64::MAX),
+            generation: id.0,
+        })
+        .map_err(|_| SemanticApplicationError::Index(SemanticIndexError::Storage))
     }
     fn request(
         &self,
@@ -534,94 +718,154 @@ impl Runtime {
             lexical_reranking: lexical,
         })
     }
-    pub async fn dispatch(&mut self, name: &str, params: Value) -> Result<Value, ()> {
+    pub async fn dispatch(
+        &mut self,
+        name: &str,
+        params: Value,
+        host: &mut dyn HostContext,
+    ) -> Result<Value, RuntimeError> {
         match name {
-            "semantic_reindex" => self.dispatch_reindex(params).await,
-            "semantic_search" => self.dispatch_search(params).await,
-            "semantic_related_files" => self.dispatch_related_files(params).await,
-            "semantic_context_for_task" => self.dispatch_context_for_task(params).await,
-            "_tower_catch_up_fence" => self.dispatch_catch_up_fence(params).await,
-            _ => Err(()),
+            "semantic_reindex" => self.dispatch_reindex(params, host).await,
+            "semantic_search" => self.dispatch_search(params, host).await,
+            "semantic_related_files" => self.dispatch_related_files(params, host).await,
+            "semantic_context_for_task" => self.dispatch_context_for_task(params, host).await,
+            "_tower_catch_up_fence" => self.dispatch_catch_up_fence(params, host).await,
+            _ => Err(RuntimeError::InvalidParams),
         }
     }
 
-    async fn dispatch_reindex(&mut self, params: Value) -> Result<Value, ()> {
-        serde_json::from_value::<SemanticReindexRequest>(params).map_err(|_| ())?;
+    async fn dispatch_reindex(
+        &mut self,
+        params: Value,
+        host: &mut dyn HostContext,
+    ) -> Result<Value, RuntimeError> {
+        serde_json::from_value::<SemanticReindexRequest>(params)
+            .map_err(|_| RuntimeError::InvalidParams)?;
         if self.provider.is_none() {
             return Ok(unsupported());
         }
         if let Err(error) = self.recover_index_fault() {
             return Ok(public_error(error));
         }
+        let workspace = HostContextWorkspaceReadAdapter::inventory(host)?;
         Ok(self
-            .rebuild(SemanticOperation::Reindex)
+            .rebuild(SemanticOperation::Reindex, &workspace)
             .await
             .unwrap_or_else(public_error))
     }
 
-    async fn dispatch_search(&self, params: Value) -> Result<Value, ()> {
-        let q: SearchDto = serde_json::from_value(params).map_err(|_| ())?;
-        let request = self.request(
-            q.query,
-            q.limit,
-            q.path_prefixes,
-            q.languages,
-            q.lexical_rerank.unwrap_or(false),
-        )?;
+    async fn dispatch_search(
+        &self,
+        params: Value,
+        host: &mut dyn HostContext,
+    ) -> Result<Value, RuntimeError> {
+        let q: SemanticSearchRequestDto =
+            serde_json::from_value(params).map_err(|_| RuntimeError::InvalidParams)?;
+        let request = self
+            .request(
+                q.query,
+                q.limit,
+                q.path_prefixes,
+                q.languages,
+                q.lexical_rerank.unwrap_or(false),
+            )
+            .map_err(|_| RuntimeError::InvalidParams)?;
         if self.provider.is_none() {
             return Ok(unsupported());
         }
+        self.prepare_search_host(host)?;
         if request.query_text.is_empty() || request.limit == 0 {
-            return Ok(json!({"status":"ok","hits":[],"truncated":false}));
+            return serialize(SemanticSearchResponse {
+                status: "ok".to_owned(),
+                hits: Vec::new(),
+                truncated: false,
+            });
         }
-        Ok(match self.app().search(&request).await {
-            Ok(hits) => {
-                json!({"status":"ok","hits":hits.iter().map(hit).collect::<Vec<_>>(),"truncated":false})
+        let workspace = HostContextWorkspaceReadAdapter::default();
+        Ok(match self.app(&workspace).search(&request).await {
+            Ok(hits) => serialize(SemanticSearchResponse {
+                status: "ok".to_owned(),
+                hits: hits.iter().map(hit).collect(),
+                truncated: false,
+            })?,
+            Err(error) => {
+                let _ = host.log("warn", "Embedding provider request failed");
+                public_error(error)
             }
-            Err(error) => public_error(error),
         })
     }
 
-    async fn dispatch_related_files(&self, params: Value) -> Result<Value, ()> {
-        let q: SemanticRelatedFilesRequest = serde_json::from_value(params).map_err(|_| ())?;
-        let path = WorkspacePath::new(q.path).map_err(|_| ())?;
-        let request = self.request(String::new(), q.limit, q.path_prefixes, q.languages, false)?;
+    async fn dispatch_related_files(
+        &self,
+        params: Value,
+        host: &mut dyn HostContext,
+    ) -> Result<Value, RuntimeError> {
+        let q: SemanticRelatedFilesRequest =
+            serde_json::from_value(params).map_err(|_| RuntimeError::InvalidParams)?;
+        let path = WorkspacePath::new(q.path).map_err(|_| RuntimeError::InvalidParams)?;
+        let request = self
+            .request(String::new(), q.limit, q.path_prefixes, q.languages, false)
+            .map_err(|_| RuntimeError::InvalidParams)?;
         if self.provider.is_none() {
             return Ok(unsupported());
         }
+        self.prepare_search_host(host)?;
         if request.limit == 0 {
-            return Ok(json!({"status":"ok","files":[],"truncated":false}));
+            return serialize(SemanticRelatedFilesResponse {
+                status: "ok".to_owned(),
+                files: Vec::new(),
+                truncated: false,
+            });
         }
+        let workspace = HostContextWorkspaceReadAdapter::path(host, path.as_str())?;
         Ok(
             match self
-                .app()
+                .app(&workspace)
                 .related_files(&path, &request, &self.chunking)
                 .await
             {
-                Ok(files) => {
-                    json!({"status":"ok","files":files.iter().map(|f| json!({"path":f.path.as_str(),"score":f.score,"reason":"semantic_similarity"})).collect::<Vec<_>>(),"truncated":false})
-                }
+                Ok(files) => serialize(SemanticRelatedFilesResponse {
+                    status: "ok".to_owned(),
+                    files: files
+                        .iter()
+                        .map(|file| SemanticRelatedFile {
+                            path: file.path.as_str().to_owned(),
+                            score: file.score,
+                            reason: "semantic_similarity".to_owned(),
+                        })
+                        .collect(),
+                    truncated: false,
+                })?,
                 Err(error) => public_error(error),
             },
         )
     }
 
-    async fn dispatch_context_for_task(&self, params: Value) -> Result<Value, ()> {
-        let q: SemanticContextForTaskRequest = serde_json::from_value(params).map_err(|_| ())?;
+    async fn dispatch_context_for_task(
+        &self,
+        params: Value,
+        host: &mut dyn HostContext,
+    ) -> Result<Value, RuntimeError> {
+        let q: SemanticContextForTaskRequest =
+            serde_json::from_value(params).map_err(|_| RuntimeError::InvalidParams)?;
         if q.token_budget > 1_000_000 {
-            return Err(());
+            return Err(RuntimeError::InvalidParams);
         }
-        let mut request = self.request(q.task, q.limit, q.path_prefixes, q.languages, false)?;
+        let mut request = self
+            .request(q.task, q.limit, q.path_prefixes, q.languages, false)
+            .map_err(|_| RuntimeError::InvalidParams)?;
         if self.provider.is_none() {
             return Ok(unsupported());
         }
+        self.prepare_context_host(host)?;
         if request.query_text.is_empty() || q.token_budget == 0 || q.limit == 0 {
             return Ok(self.empty_task_context(&request));
         }
         request.limit = usize::MAX;
+        let workspace = HostContextWorkspaceReadAdapter::default();
         Ok(
             match self
-                .app()
+                .app(&workspace)
                 .context_for_task_with_hits(&request, q.token_budget, q.limit as usize)
                 .await
             {
@@ -635,7 +879,14 @@ impl Runtime {
                         })
                         .map(hit)
                         .collect();
-                    json!({"status":"ok","chunks":chunks,"estimated_tokens":context.tokens_used,"truncated":context.truncated,"eligible_unfitted":context.eligible_unfitted})
+                    serialize(SemanticContextForTaskResponse {
+                        status: "ok".to_owned(),
+                        chunks,
+                        estimated_tokens: context.tokens_used,
+                        truncated: context.truncated,
+                        eligible_unfitted: u32::try_from(context.eligible_unfitted)
+                            .unwrap_or(u32::MAX),
+                    })?
                 }
                 Err(error) => public_error(error),
             },
@@ -655,20 +906,34 @@ impl Runtime {
                                 || request.filters.languages.contains(&indexed.chunk.language))
                     })
                     .count();
-                json!({"status":"ok","chunks":[],"estimated_tokens":0,"truncated":eligible > 0,"eligible_unfitted":eligible})
+                serialize(SemanticContextForTaskResponse {
+                    status: "ok".to_owned(),
+                    chunks: Vec::new(),
+                    estimated_tokens: 0,
+                    truncated: eligible > 0,
+                    eligible_unfitted: u32::try_from(eligible).unwrap_or(u32::MAX),
+                })
+                .unwrap_or_else(|_| {
+                    public_error(SemanticApplicationError::Index(SemanticIndexError::Storage))
+                })
             }
             Err(error) => public_error(SemanticApplicationError::Index(error)),
         }
     }
 
-    async fn dispatch_catch_up_fence(&mut self, params: Value) -> Result<Value, ()> {
+    async fn dispatch_catch_up_fence(
+        &mut self,
+        params: Value,
+        host: &mut dyn HostContext,
+    ) -> Result<Value, RuntimeError> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Fence {
             epoch: u64,
             delivered_events: u64,
         }
-        let fence: Fence = serde_json::from_value(params).map_err(|_| ())?;
+        let fence: Fence =
+            serde_json::from_value(params).map_err(|_| RuntimeError::InvalidParams)?;
         if fence.delivered_events != self.processed {
             return Ok(
                 json!({"epoch":fence.epoch,"processed_events":self.processed,"ready":false,"generation":self.generation()}),
@@ -700,7 +965,8 @@ impl Runtime {
                 return Ok(self.catch_up_failure(error));
             }
             if self.catch_up_retry_required {
-                if let Err(error) = self.rebuild(SemanticOperation::CatchUp).await {
+                let workspace = HostContextWorkspaceReadAdapter::inventory(host)?;
+                if let Err(error) = self.rebuild(SemanticOperation::CatchUp, &workspace).await {
                     return Ok(self.catch_up_failure(error));
                 }
                 self.catch_up_retry_required = false;
@@ -736,7 +1002,7 @@ impl Runtime {
             .as_ref()
             .and_then(|index| index.snapshot().ok())
             .map_or(0, |snapshot| snapshot.generation.0);
-        self.observe("catch-up-fence-complete");
+        self.observe("catch-up-fence-complete", host)?;
         Ok(
             json!({"epoch":fence.epoch,"processed_events":self.processed,"ready":true,"generation":generation}),
         )
@@ -764,8 +1030,19 @@ impl Runtime {
 fn unsupported() -> Value {
     json!({"status":"unsupported","reason":"provider_not_configured"})
 }
-fn hit(hit: &RankedHit) -> Value {
-    json!({"path":hit.chunk.path.as_str(),"start_byte":hit.chunk.start_byte,"end_byte":hit.chunk.end_byte,"score":hit.final_score,"language":hit.chunk.language,"snippet":hit.chunk.snippet.as_str(),"reason":"semantic_similarity"})
+fn hit(hit: &RankedHit) -> SemanticSearchHit {
+    SemanticSearchHit {
+        path: hit.chunk.path.as_str().to_owned(),
+        start_byte: u64::try_from(hit.chunk.start_byte).unwrap_or(u64::MAX),
+        end_byte: u64::try_from(hit.chunk.end_byte).unwrap_or(u64::MAX),
+        score: hit.final_score,
+        language: hit.chunk.language.clone(),
+        snippet: hit.chunk.snippet.as_str().to_owned(),
+        reason: "semantic_similarity".to_owned(),
+    }
+}
+fn serialize(value: impl Serialize) -> Result<Value, RuntimeError> {
+    serde_json::to_value(value).map_err(|_| RuntimeError::Serialization)
 }
 fn public_error(error: SemanticApplicationError) -> Value {
     let outcome = match error {

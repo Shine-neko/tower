@@ -52,15 +52,18 @@ pub use manifest::{
     Activation, Capability, EventKind, ExtensionManifest, ManifestValidationError, ToolDecl,
 };
 pub use messages::{
-    AnchoredSymbolEditError, AnchoredSymbolEditErrorCode, AnchoredSymbolEditRequest,
-    AnchoredSymbolEditResult, ApplyEditsHostCallTextEdit, Event, HostCall, InitParams, InitResult,
-    Location, LspImplementationRequest, LspImplementationResult, LspOperation, LspOutcome,
-    LspOutcomeCode, LspOutcomePhase, LspOutcomeStatus, PerFileEditResult, RenameError,
-    RenameErrorCode, RenamePreview, RenameRequest, RenameResult, Request, Response,
-    SymbolCandidate, TypeHierarchyDirection, TypeHierarchyItem, TypeHierarchyQuery,
-    TypeHierarchyRange, TypeHierarchyResult, WorkspaceApplyEditsError,
-    WorkspaceApplyEditsErrorCode, WorkspaceApplyEditsRequest, WorkspaceApplyEditsResult,
-    WorkspaceEditSpan, WorkspaceReadFailure, WorkspaceReadResult,
+    AgentMemoryCondition, AgentMemoryGetRequest, AgentMemoryGetResult, AgentMemoryKeyValue,
+    AgentMemoryMutation, AgentMemoryScanRequest, AgentMemoryScanResult, AgentMemoryStorageFailure,
+    AgentMemoryTransactionOutcome, AgentMemoryTransactionRequest, AnchoredSymbolEditError,
+    AnchoredSymbolEditErrorCode, AnchoredSymbolEditRequest, AnchoredSymbolEditResult,
+    ApplyEditsHostCallTextEdit, Event, HostCall, InitParams, InitResult, Location,
+    LspImplementationRequest, LspImplementationResult, LspOperation, LspOutcome, LspOutcomeCode,
+    LspOutcomePhase, LspOutcomeStatus, PerFileEditResult, RenameError, RenameErrorCode,
+    RenamePreview, RenameRequest, RenameResult, Request, Response, SymbolCandidate,
+    TypeHierarchyDirection, TypeHierarchyItem, TypeHierarchyQuery, TypeHierarchyRange,
+    TypeHierarchyResult, WorkspaceApplyEditsError, WorkspaceApplyEditsErrorCode,
+    WorkspaceApplyEditsRequest, WorkspaceApplyEditsResult, WorkspaceEditSpan, WorkspaceReadFailure,
+    WorkspaceReadResult,
 };
 
 /// The current protocol version carried in every [`InitParams`].

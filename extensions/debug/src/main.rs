@@ -1,355 +1,37 @@
 #![forbid(unsafe_code)]
 
-pub mod dap;
-pub mod eval_at;
-pub mod origin;
-pub mod process;
-mod protocol;
-pub mod rr;
-pub mod session;
-pub mod tools;
-pub mod traces;
-pub mod types;
-
-use std::collections::{BTreeMap, VecDeque};
-use std::io::{self, BufRead, BufReader, Write};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::VecDeque;
+use std::io::{self, BufReader};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use dap::{DapClient, DapError, DapEvent, DapResponse, DapTransport, read_frame, write_frame};
-use extension_protocol::{
-    HostCall, InitParams, InitResult, PROTOCOL_VERSION, ProtocolError, Response,
+use debug_extension::DebugPlugin;
+use debug_extension::dap::{
+    DapClient, DapError, DapEvent, DapResponse, DapTransport, read_frame, write_frame,
 };
-use extension_sidecar_harness::jsonrpc::HarnessError;
-use extension_sidecar_harness::{
-    HostCallIdAllocator, QueuedFrame, frame_from_envelope, host_call, send_error, send_response,
+use debug_extension::protocol::DebugInitializeConfig;
+use debug_extension::session::{self, DebugAdapterFactory, DebugAdapterSession, LaunchRequest};
+use debug_extension::types::{
+    self, DebugBreakpoint, DebugRuntimeError, DebugScope, DebugSessionState, DebugStackFrame,
+    DebugStop, DebugThread, DebugVariable, RuntimeFailure,
 };
-use protocol::{
-    DebugInitializeConfig, debug_not_initialized_result, debug_tool_declarations,
-    debug_tool_unavailable_result,
-};
-use rr::RrRuntime;
+#[cfg(test)]
+use debug_extension::{protocol, tools};
 use serde_json::{Map, Value, json};
-use session::{DebugAdapterFactory, DebugAdapterSession, LaunchRequest, SessionManager};
-use traces::{TracePolicy, TraceStore};
-use types::{
-    DebugBreakpoint, DebugRuntimeError, DebugScope, DebugSessionState, DebugStackFrame, DebugStop,
-    DebugThread, DebugVariable, RuntimeFailure,
-};
 
 fn main() {
-    serve_debug();
+    let plugin = DebugPlugin::with_adapter_factory_builder(real_debug_adapter_factory);
+    let _ = extension_sdk::run(plugin);
 }
 
-fn uses_fixture_adapter(config: &DebugInitializeConfig) -> bool {
-    config
-        .languages
-        .values()
-        .any(|adapter| adapter.adapter_type == "fixture")
-}
-
-fn serve_debug() {
-    let out = Arc::new(Mutex::new(io::stdout()));
-    let mut lines = BufReader::new(io::stdin()).lines();
-    let mut queued = VecDeque::new();
-    let mut host_call_ids = HostCallIdAllocator::new(10_000);
-    let mut config: Option<DebugInitializeConfig> = None;
-    let mut initialized = false;
-    let mut sessions: Option<SessionManager> = None;
-    let mut rr_runtime: Option<RrRuntime> = None;
-
-    while let Some(frame) = next_frame(&mut lines, &mut queued) {
-        match frame {
-            QueuedFrame::InvalidRequest { .. } => {}
-            QueuedFrame::Notification { .. } => {}
-            QueuedFrame::Request { id, method, params } => match method.as_str() {
-                "initialize" => {
-                    handle_initialize(
-                        &out,
-                        &id,
-                        params,
-                        &mut config,
-                        &mut sessions,
-                        &mut rr_runtime,
-                        &mut initialized,
-                    );
-                }
-                "invokeTool" => {
-                    let mut io = DebugProtocolIo {
-                        out: &out,
-                        lines: &mut lines,
-                        host_call_ids: &mut host_call_ids,
-                        queued: &mut queued,
-                    };
-                    handle_invoke_tool(
-                        &mut io,
-                        &id,
-                        params,
-                        config.as_ref(),
-                        sessions.as_ref(),
-                        rr_runtime.as_mut(),
-                        initialized,
-                    );
-                }
-                "deliverEvent" => {
-                    let _ = send_response(&out, &id, &Response::Ack);
-                }
-                "shutdown" => {
-                    if let Some(sessions) = sessions.as_ref() {
-                        sessions.shutdown_all();
-                    }
-                    let _ = send_response(&out, &id, &Response::Ack);
-                    if let Ok(mut out) = out.lock() {
-                        let _ = out.flush();
-                    }
-                    break;
-                }
-                other => {
-                    let _ = send_error(&out, &id, -32601, &format!("unknown method: {other}"));
-                }
-            },
-        }
-    }
-}
-
-fn next_frame<R>(lines: &mut R, queued: &mut VecDeque<QueuedFrame>) -> Option<QueuedFrame>
-where
-    R: Iterator<Item = Result<String, io::Error>>,
-{
-    if let Some(frame) = queued.pop_front() {
-        return Some(frame);
-    }
-
-    loop {
-        let line = match lines.next()? {
-            Ok(line) => line,
-            Err(_) => return None,
-        };
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-
-        let envelope: Value = match serde_json::from_str(line) {
-            Ok(envelope) => envelope,
-            Err(_) => continue,
-        };
-        let has_method = envelope.get("method").is_some();
-        let is_response =
-            !has_method && (envelope.get("result").is_some() || envelope.get("error").is_some());
-        if is_response {
-            continue;
-        }
-        if let Some(frame) = frame_from_envelope(envelope) {
-            return Some(frame);
-        }
-    }
-}
-
-fn handle_initialize(
-    out: &Arc<Mutex<impl Write>>,
-    id: &Option<Value>,
-    params: Value,
-    config: &mut Option<DebugInitializeConfig>,
-    sessions: &mut Option<SessionManager>,
-    rr_runtime: &mut Option<RrRuntime>,
-    initialized: &mut bool,
-) {
-    let init_params: InitParams = match serde_json::from_value(params) {
-        Ok(params) => params,
-        Err(error) => {
-            let _ = send_error(out, id, -32602, &format!("bad InitParams: {error}"));
-            return;
-        }
-    };
-
-    if init_params.protocol_version != PROTOCOL_VERSION {
-        let _ = send_error(
-            out,
-            id,
-            -32600,
-            &format!(
-                "protocol version mismatch: host={} extension={}",
-                init_params.protocol_version, PROTOCOL_VERSION
-            ),
-        );
-        return;
-    }
-
-    match DebugInitializeConfig::from_init_payload(init_params.extension_config) {
-        Ok(parsed_config) => {
-            let parsed_traces = match parsed_config
-                .as_ref()
-                .and_then(|config| config.record.as_ref())
-                .map(TracePolicy::from_record_config)
-                .transpose()
-            {
-                Ok(Some(policy)) => match TraceStore::open(policy) {
-                    Ok(store) => Some(store),
-                    Err(error) => {
-                        let _ = send_error(out, id, -32602, &error.to_string());
-                        return;
-                    }
-                },
-                Ok(None) => None,
-                Err(error) => {
-                    let _ = send_error(out, id, -32602, &error.to_string());
-                    return;
-                }
-            };
-            *sessions = parsed_config.clone().map(|config| {
-                SessionManager::new(config.clone(), Arc::new(RealDebugAdapterFactory { config }))
-            });
-            *rr_runtime = parsed_traces.map(|store| {
-                if parsed_config.as_ref().is_some_and(uses_fixture_adapter) {
-                    RrRuntime::new_fixture(store)
-                } else {
-                    RrRuntime::new(store)
-                }
-            });
-            *config = parsed_config;
-            *initialized = true;
-            let result = InitResult {
-                tools: debug_tool_declarations(config.as_ref()),
-                events: Vec::new(),
-                capabilities: Vec::new(),
-            };
-            let _ = send_response(out, id, &Response::Initialized(result));
-        }
-        Err(error) => {
-            let _ = send_error(out, id, error.jsonrpc_code(), &error.jsonrpc_message());
-        }
-    }
-}
-
-fn handle_invoke_tool(
-    io: &mut DebugProtocolIo<'_, impl Iterator<Item = Result<String, io::Error>>, impl Write>,
-    id: &Option<Value>,
-    params: Value,
-    config: Option<&DebugInitializeConfig>,
-    sessions: Option<&SessionManager>,
-    rr_runtime: Option<&mut RrRuntime>,
-    initialized: bool,
-) {
-    let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
-    let tool_params = params.get("params").cloned().unwrap_or(Value::Null);
-
-    if !initialized {
-        let _ = send_response(
-            io.out,
-            id,
-            &Response::ToolResult(debug_not_initialized_result()),
-        );
-        return;
-    }
-
-    let declared = debug_tool_declarations(config);
-    if declared.iter().all(|tool| tool.name != tool_name) {
-        let _ = send_response(
-            io.out,
-            id,
-            &Response::Error(ProtocolError {
-                code: -32601,
-                message: format!("unknown tool: {tool_name}"),
-                data: None,
-            }),
-        );
-        return;
-    }
-
-    let _ = debug_host_call(
-        io.out,
-        io.lines,
-        io.host_call_ids,
-        "log",
-        &HostCall::Log {
-            level: "debug".to_owned(),
-            msg: format!("debug tool {tool_name} entered dispatch"),
-        },
-        io.queued,
-    );
-
-    let result = if let Some(rr_runtime) = rr_runtime
-        && is_rr_tool(tool_name)
-    {
-        dispatch_rr_tool(tool_name, tool_params, sessions, rr_runtime)
-    } else {
-        sessions
-            .map(|sessions| dispatch_debug_tool(tool_name, tool_params, sessions))
-            .unwrap_or_else(|| Ok(debug_tool_unavailable_result(tool_name)))
-    };
-
-    match result {
-        Ok(result) => {
-            let _ = send_response(io.out, id, &Response::ToolResult(result));
-        }
-        Err(error) => {
-            let code = serde_json::to_value(&error.code)
-                .ok()
-                .and_then(|value| value.as_i64())
-                .and_then(|code| i32::try_from(code).ok())
-                .unwrap_or(-32603);
-            let _ = send_error(io.out, id, code, &error.message);
-        }
-    }
-}
-
-fn is_rr_tool(tool_name: &str) -> bool {
-    matches!(
-        tool_name,
-        "record" | "replay" | "traces" | "delete_trace" | "find_origin" | "record_and_find_origin"
-    )
-}
-
-fn dispatch_rr_tool(
-    tool_name: &str,
-    params: Value,
-    sessions: Option<&SessionManager>,
-    rr_runtime: &mut RrRuntime,
-) -> Result<Value, protocol::DebugToolError> {
-    match tool_name {
-        "record" => tools::tower_debug_record(params, rr_runtime),
-        "replay" => sessions
-            .map(|sessions| tools::tower_debug_replay(params, sessions, rr_runtime))
-            .unwrap_or_else(|| Ok(debug_tool_unavailable_result(tool_name))),
-        "traces" => tools::tower_debug_traces(params, rr_runtime),
-        "delete_trace" => tools::tower_debug_delete_trace(params, rr_runtime),
-        "find_origin" => sessions
-            .map(|sessions| tools::tower_debug_find_origin(params, sessions, rr_runtime))
-            .unwrap_or_else(|| Ok(debug_tool_unavailable_result(tool_name))),
-        "record_and_find_origin" => sessions
-            .map(|sessions| tools::tower_debug_record_and_find_origin(params, sessions, rr_runtime))
-            .unwrap_or_else(|| Ok(debug_tool_unavailable_result(tool_name))),
-        _ => Ok(debug_tool_unavailable_result(tool_name)),
-    }
-}
-
-fn dispatch_debug_tool(
-    tool_name: &str,
-    params: Value,
-    sessions: &SessionManager,
-) -> Result<Value, protocol::DebugToolError> {
-    match tool_name {
-        "launch" => tools::tower_debug_launch(params, sessions),
-        "set_breakpoints" => tools::tower_debug_set_breakpoints(params, sessions),
-        "continue" => tools::tower_debug_continue(params, sessions),
-        "step" => tools::tower_debug_step(params, sessions),
-        "pause" => tools::tower_debug_pause(params, sessions),
-        "reverse_continue" => tools::tower_debug_reverse_continue(params, sessions),
-        "step_back" => tools::tower_debug_step_back(params, sessions),
-        "watchpoint" => tools::tower_debug_watchpoint(params, sessions),
-        "threads" => tools::tower_debug_threads(params, sessions),
-        "stack" => tools::tower_debug_stack(params, sessions),
-        "variables" => tools::tower_debug_variables(params, sessions),
-        "evaluate" => tools::tower_debug_evaluate(params, sessions),
-        "eval_at" => tools::tower_debug_eval_at(params, sessions),
-        "terminate" => tools::tower_debug_terminate(params, sessions),
-        "disconnect" => tools::tower_debug_disconnect(params, sessions),
-        "sessions" => tools::tower_debug_sessions(params, sessions),
-        _ => Ok(debug_tool_unavailable_result(tool_name)),
-    }
+fn real_debug_adapter_factory(config: &DebugInitializeConfig) -> Arc<dyn DebugAdapterFactory> {
+    Arc::new(RealDebugAdapterFactory {
+        config: config.clone(),
+    })
 }
 
 struct RealDebugAdapterFactory {
@@ -586,7 +268,7 @@ impl DebugAdapterSession for ProcessDebugAdapterSession {
         breakpoints: &[DebugBreakpoint],
         timeout: Option<Duration>,
     ) -> Result<Vec<DebugBreakpoint>, DebugRuntimeError> {
-        let budget = session::OperationBudget::from_remaining(timeout)?;
+        let budget = AdapterOperationBudget::from_remaining(timeout)?;
         if breakpoints.is_empty() {
             let response = self
                 .client
@@ -663,7 +345,7 @@ impl DebugAdapterSession for ProcessDebugAdapterSession {
         &mut self,
         timeout: Option<Duration>,
     ) -> Result<Option<DebugStop>, DebugRuntimeError> {
-        let budget = session::OperationBudget::from_remaining(timeout)?;
+        let budget = AdapterOperationBudget::from_remaining(timeout)?;
         let pending = self.pending_gdb_launch.take();
         if let Some((seq, _)) = pending {
             ensure_success(
@@ -692,7 +374,7 @@ impl DebugAdapterSession for ProcessDebugAdapterSession {
         let stop = if pending.is_some() {
             None
         } else {
-            session::initial_stack_stop(self, budget.remaining())?
+            initial_stack_stop(self, budget.remaining())?
         };
         self.stopped_thread_id = stop.as_ref().and_then(|stop| stop.thread_id);
         Ok(stop)
@@ -707,7 +389,7 @@ impl DebugAdapterSession for ProcessDebugAdapterSession {
         } else {
             // GDB was launched running. The next stop or exit can arrive before
             // the caller issues continue, so consume it without resuming again.
-            let budget = session::OperationBudget::from_remaining(timeout)?;
+            let budget = AdapterOperationBudget::from_remaining(timeout)?;
             self.wait_after_resume("continue", timeout, &budget)
         }
     }
@@ -976,7 +658,7 @@ impl ProcessDebugAdapterSession {
         thread_id: Option<u64>,
         timeout: Option<Duration>,
     ) -> Result<DebugStop, DebugRuntimeError> {
-        let budget = session::OperationBudget::from_remaining(timeout)?;
+        let budget = AdapterOperationBudget::from_remaining(timeout)?;
         let mut arguments = json!({"context": "repl", "expression": format!("{command} &")});
         if let Some(thread) = thread_id {
             let frame = self
@@ -1018,7 +700,7 @@ impl ProcessDebugAdapterSession {
         arguments: Value,
         timeout: Option<Duration>,
     ) -> Result<DebugStop, DebugRuntimeError> {
-        let budget = session::OperationBudget::from_remaining(timeout)?;
+        let budget = AdapterOperationBudget::from_remaining(timeout)?;
         let response = match self.client.request(command, arguments, budget.remaining()) {
             Err(DapError::Timeout { .. }) => {
                 return Err(DebugRuntimeError::DebugTimeout {
@@ -1043,7 +725,7 @@ impl ProcessDebugAdapterSession {
         &mut self,
         command: &str,
         timeout: Option<Duration>,
-        budget: &session::OperationBudget,
+        budget: &AdapterOperationBudget,
     ) -> Result<DebugStop, DebugRuntimeError> {
         match self
             .client
@@ -1201,6 +883,74 @@ fn operation_label(command: &str) -> &str {
     }
 }
 
+struct AdapterOperationBudget {
+    deadline: Option<std::time::Instant>,
+    budget_ms: Option<u64>,
+}
+
+impl AdapterOperationBudget {
+    fn from_remaining(timeout: Option<Duration>) -> Result<Self, DebugRuntimeError> {
+        let admitted = timeout
+            .map(|timeout| {
+                let invalid = || {
+                    DebugRuntimeError::InvalidParams("invalid debug operation timeout".to_owned())
+                };
+                let budget_ms = u64::try_from(timeout.as_millis()).map_err(|_| invalid())?;
+                let deadline = std::time::Instant::now()
+                    .checked_add(timeout)
+                    .ok_or_else(invalid)?;
+                Ok::<_, DebugRuntimeError>((deadline, budget_ms))
+            })
+            .transpose()?;
+        Ok(Self {
+            deadline: admitted.map(|(deadline, _)| deadline),
+            budget_ms: admitted.map(|(_, budget_ms)| budget_ms),
+        })
+    }
+
+    fn remaining(&self) -> Option<Duration> {
+        self.deadline
+            .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()))
+    }
+
+    fn map_error(&self, error: DebugRuntimeError) -> DebugRuntimeError {
+        match (error, self.budget_ms) {
+            (
+                DebugRuntimeError::DebugTimeout {
+                    message,
+                    mut detail,
+                },
+                Some(budget_ms),
+            ) => {
+                detail.budget_ms = budget_ms;
+                DebugRuntimeError::DebugTimeout { message, detail }
+            }
+            (error, _) => error,
+        }
+    }
+}
+
+fn initial_stack_stop(
+    adapter: &mut (impl DebugAdapterSession + ?Sized),
+    timeout: Option<Duration>,
+) -> Result<Option<DebugStop>, DebugRuntimeError> {
+    match adapter.stack(1, timeout) {
+        Ok(frames) => Ok(Some(DebugStop {
+            state: DebugSessionState::Stopped,
+            reason: None,
+            thread_id: Some(1),
+            top_frame: frames.into_iter().next(),
+            hit_breakpoint_ids: Vec::new(),
+            timed_out: false,
+            error: None,
+            exit_code: None,
+            output_since: Vec::new(),
+        })),
+        Err(DebugRuntimeError::LaunchFailed(_) | DebugRuntimeError::NotStopped(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 fn ensure_success(response: DapResponse) -> Result<(), DebugRuntimeError> {
     if response.success {
         return Ok(());
@@ -1241,31 +991,6 @@ fn variable_from_value(variable: &Value) -> Option<DebugVariable> {
     })
 }
 
-impl From<DapError> for DebugRuntimeError {
-    fn from(error: DapError) -> Self {
-        match error {
-            DapError::InvalidTimeout => {
-                DebugRuntimeError::InvalidParams("invalid debug operation timeout".to_owned())
-            }
-            DapError::Io(error) => DebugRuntimeError::LaunchFailed(error.to_string()),
-            DapError::MalformedFrame(error) | DapError::MalformedMessage(error) => {
-                DebugRuntimeError::LaunchFailed(error)
-            }
-            DapError::Timeout { command, budget_ms } => DebugRuntimeError::DebugTimeout {
-                message: "debug operation timed out".to_owned(),
-                detail: extension_protocol::TimeoutDetail {
-                    operation: command,
-                    layer: "dap".to_owned(),
-                    budget_ms,
-                },
-            },
-            DapError::AdapterExited => {
-                DebugRuntimeError::AdapterExited("debug adapter exited".to_owned())
-            }
-        }
-    }
-}
-
 #[cfg(unix)]
 fn terminate_child(child: &mut Child) {
     let process_group_id = format!("-{}", child.id());
@@ -1296,31 +1021,6 @@ fn terminate_child(child: &mut Child) {
 #[cfg(not(unix))]
 fn terminate_child(child: &mut Child) {
     let _ = child.kill();
-}
-
-struct DebugProtocolIo<'a, R, W>
-where
-    R: Iterator<Item = Result<String, io::Error>>,
-    W: Write,
-{
-    out: &'a Arc<Mutex<W>>,
-    lines: &'a mut R,
-    host_call_ids: &'a mut HostCallIdAllocator,
-    queued: &'a mut VecDeque<QueuedFrame>,
-}
-
-fn debug_host_call<R>(
-    out: &Arc<Mutex<impl Write>>,
-    lines: &mut R,
-    host_call_ids: &mut HostCallIdAllocator,
-    method: &str,
-    call: &HostCall,
-    queued: &mut VecDeque<QueuedFrame>,
-) -> Result<Value, HarnessError>
-where
-    R: Iterator<Item = Result<String, io::Error>>,
-{
-    host_call(out, lines, host_call_ids, method, call, queued)
 }
 
 #[cfg(test)]
@@ -1613,417 +1313,8 @@ mod tests {
 
     use super::{
         DapClient, DapError, DapTransport, DebugAdapterSession, DebugBreakpoint, DebugRuntimeError,
-        DebugScope, DebugSessionState, DebugStackFrame, DebugStop, DebugThread, DebugVariable,
-        ProcessDebugAdapterSession, dispatch_debug_tool, dispatch_rr_tool,
+        DebugSessionState, ProcessDebugAdapterSession,
     };
-    use crate::protocol::{DebugAdapterConfig, DebugInitializeConfig, DebugToolErrorCode};
-    use crate::rr::{
-        FakeRrPreflight, FakeRrRecorder, RR_UNSUPPORTED, RrPreflightStatus, RrRecordResult,
-        RrRuntime, RrUnsupportedReason,
-    };
-    use crate::session::{DebugAdapterFactory, LaunchRequest, SessionManager};
-    use crate::traces::{TracePolicy, TraceStore};
-
-    #[test]
-    fn main_dispatches_incoming_eval_at_requests_through_tower_debug_eval_at_and_preserves_spec_33_handlers()
-     {
-        struct DispatchOnlyFactory;
-
-        impl DebugAdapterFactory for DispatchOnlyFactory {
-            fn start(
-                &self,
-                _request: &LaunchRequest,
-            ) -> Result<Box<dyn DebugAdapterSession>, DebugRuntimeError> {
-                Err(DebugRuntimeError::LaunchFailed(
-                    "adapter factory invoked for malformed params".to_owned(),
-                ))
-            }
-        }
-
-        let sessions = SessionManager::new(
-            DebugInitializeConfig {
-                languages: std::collections::BTreeMap::from([(
-                    "rust".to_owned(),
-                    DebugAdapterConfig {
-                        extensions: vec!["rs".to_owned()],
-                        command: "fake-debug-adapter".to_owned(),
-                        args: Vec::new(),
-                        adapter_type: "fake".to_owned(),
-                        launch: serde_json::Map::new(),
-                        default_timeout_secs: Some(1),
-                        idle_ttl_secs: 60,
-                    },
-                )]),
-                record: None,
-            },
-            Arc::new(DispatchOnlyFactory),
-        );
-
-        for tool_name in [
-            "launch",
-            "set_breakpoints",
-            "continue",
-            "step",
-            "pause",
-            "threads",
-            "stack",
-            "variables",
-            "evaluate",
-            "eval_at",
-            "terminate",
-            "disconnect",
-            "sessions",
-        ] {
-            let params = if tool_name == "sessions" {
-                json!({})
-            } else {
-                json!("malformed")
-            };
-            let result = dispatch_debug_tool(tool_name, params, &sessions);
-
-            if tool_name == "sessions" {
-                assert_eq!(
-                    result.expect("sessions accepts empty object params"),
-                    json!({ "sessions": [] })
-                );
-            } else {
-                let error = result.expect_err("malformed params must be rejected");
-                assert_eq!(
-                    error.code,
-                    DebugToolErrorCode::InvalidParams,
-                    "{tool_name} must dispatch to its public facade and preserve invalid-param mapping"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn replay_specific_tool_dispatch_surfaces_reverse_unsupported_as_runtime_failure_for_live_sessions()
-     {
-        struct LiveAdapterFactory;
-        struct LiveAdapter;
-
-        impl DebugAdapterFactory for LiveAdapterFactory {
-            fn start(
-                &self,
-                _request: &LaunchRequest,
-            ) -> Result<Box<dyn DebugAdapterSession>, DebugRuntimeError> {
-                Ok(Box::new(LiveAdapter))
-            }
-        }
-
-        impl DebugAdapterSession for LiveAdapter {
-            fn initialize(&mut self, _timeout: Option<Duration>) -> Result<(), DebugRuntimeError> {
-                Ok(())
-            }
-
-            fn launch(
-                &mut self,
-                _request: &LaunchRequest,
-                _timeout: Option<Duration>,
-            ) -> Result<(), DebugRuntimeError> {
-                Ok(())
-            }
-
-            fn set_breakpoints(
-                &mut self,
-                breakpoints: &[DebugBreakpoint],
-                _timeout: Option<Duration>,
-            ) -> Result<Vec<DebugBreakpoint>, DebugRuntimeError> {
-                Ok(breakpoints.to_vec())
-            }
-
-            fn continue_session(
-                &mut self,
-                _timeout: Option<Duration>,
-            ) -> Result<DebugStop, DebugRuntimeError> {
-                Ok(stopped())
-            }
-
-            fn step(
-                &mut self,
-                _thread_id: Option<u64>,
-                _timeout: Option<Duration>,
-            ) -> Result<DebugStop, DebugRuntimeError> {
-                Ok(stopped())
-            }
-
-            fn pause(
-                &mut self,
-                _thread_id: Option<u64>,
-                _timeout: Option<Duration>,
-            ) -> Result<DebugStop, DebugRuntimeError> {
-                Ok(stopped())
-            }
-
-            fn threads(
-                &mut self,
-                _timeout: Option<Duration>,
-            ) -> Result<Vec<DebugThread>, DebugRuntimeError> {
-                Ok(Vec::new())
-            }
-
-            fn stack(
-                &mut self,
-                _thread_id: u64,
-                _timeout: Option<Duration>,
-            ) -> Result<Vec<DebugStackFrame>, DebugRuntimeError> {
-                Ok(Vec::new())
-            }
-
-            fn scopes(
-                &mut self,
-                _frame_id: u64,
-                _timeout: Option<Duration>,
-            ) -> Result<Vec<DebugScope>, DebugRuntimeError> {
-                Ok(Vec::new())
-            }
-
-            fn variables(
-                &mut self,
-                _variables_reference: u64,
-                _timeout: Option<Duration>,
-            ) -> Result<Vec<DebugVariable>, DebugRuntimeError> {
-                Ok(Vec::new())
-            }
-
-            fn evaluate(
-                &mut self,
-                _frame_id: u64,
-                expression: &str,
-                _timeout: Option<Duration>,
-            ) -> Result<DebugVariable, DebugRuntimeError> {
-                Ok(DebugVariable {
-                    name: expression.to_owned(),
-                    value: "42".to_owned(),
-                    r#type: None,
-                    variables_reference: 0,
-                })
-            }
-
-            fn terminate(&mut self, _timeout: Duration) -> Result<(), DebugRuntimeError> {
-                Ok(())
-            }
-
-            fn disconnect(&mut self, _timeout: Duration) -> Result<(), DebugRuntimeError> {
-                Ok(())
-            }
-        }
-
-        fn stopped() -> DebugStop {
-            DebugStop {
-                state: DebugSessionState::Stopped,
-                reason: Some("breakpoint".to_owned()),
-                thread_id: Some(1),
-                top_frame: None,
-                hit_breakpoint_ids: Vec::new(),
-                timed_out: false,
-                error: None,
-                exit_code: None,
-                output_since: Vec::new(),
-            }
-        }
-
-        let sessions = SessionManager::new(
-            DebugInitializeConfig {
-                languages: std::collections::BTreeMap::from([(
-                    "rust".to_owned(),
-                    DebugAdapterConfig {
-                        extensions: vec!["rs".to_owned()],
-                        command: "fake-debug-adapter".to_owned(),
-                        args: Vec::new(),
-                        adapter_type: "fake".to_owned(),
-                        launch: serde_json::Map::new(),
-                        default_timeout_secs: Some(1),
-                        idle_ttl_secs: 60,
-                    },
-                )]),
-                record: None,
-            },
-            Arc::new(LiveAdapterFactory),
-        );
-        let live = sessions
-            .launch(LaunchRequest {
-                language: "rust".to_owned(),
-                program: "target/debug/app".to_owned(),
-                cwd: None,
-                args: Vec::new(),
-                env: std::collections::BTreeMap::new(),
-                launch_overrides: serde_json::Map::new(),
-            })
-            .expect("live session launch should establish a session for dispatch rejection");
-
-        let result = dispatch_debug_tool(
-            "reverse_continue",
-            json!({ "session_id": live.session_id }),
-            &sessions,
-        )
-        .expect("reverse_continue handler should return a structured tool payload");
-
-        assert_eq!(result["ok"], false);
-        assert_eq!(result["error"]["code"], "reverse_unsupported");
-        assert_eq!(result["error"]["message"], "reverse_unsupported");
-    }
-
-    #[test]
-    fn main_dispatches_record_requests_through_rr_runtime_and_returns_record_payload() {
-        let mut rr_runtime = RrRuntime::with_parts(
-            Box::new(FakeRrPreflight::new(RrPreflightStatus::Unsupported {
-                reason: RrUnsupportedReason::UnsupportedCpu,
-                message: "CPU lacks required rr support".to_owned(),
-            })),
-            Box::new(FakeRrRecorder::new(RrRecordResult {
-                recordable: true,
-                reason: None,
-                trace_id: None,
-                trace: None,
-                exit_code: Some(0),
-                output: Vec::new(),
-                output_truncated: false,
-                error: None,
-            })),
-            TraceStore::new(TracePolicy {
-                trace_root: std::env::temp_dir().join("tower-record-dispatch-test"),
-                ttl_secs: Some(60),
-                max_traces: 20,
-                record_timeout_secs: Some(60),
-            }),
-        );
-
-        let result = dispatch_rr_tool(
-            "record",
-            json!({
-                "language": "rust",
-                "program": "target/debug/app",
-                "args": ["--case", "smoke"],
-                "cwd": null,
-                "env": {},
-                "timeout_ms": 250
-            }),
-            None,
-            &mut rr_runtime,
-        )
-        .expect("record dispatch returns a structured result");
-
-        assert_eq!(result["recordable"], false);
-        assert_eq!(result["reason"], RR_UNSUPPORTED);
-        assert_eq!(result["error"]["code"], RR_UNSUPPORTED);
-        assert_eq!(
-            result["error"]["data"],
-            json!({ "unsupported_reason": "unsupported_cpu" })
-        );
-
-        let error = dispatch_rr_tool(
-            "record",
-            json!({
-                "language": "rust",
-                "program": "target/debug/app",
-                "launch_overrides": {}
-            }),
-            None,
-            &mut rr_runtime,
-        )
-        .expect_err("record dispatch must reject fields outside the public RecordParams contract");
-        assert_eq!(error.code, DebugToolErrorCode::InvalidParams);
-    }
-
-    #[test]
-    fn main_dispatches_rr_trace_and_origin_tools_through_public_handlers() {
-        let mut rr_runtime = RrRuntime::with_parts(
-            Box::new(FakeRrPreflight::new(RrPreflightStatus::Unsupported {
-                reason: RrUnsupportedReason::UnsupportedCpu,
-                message: "CPU lacks required rr support".to_owned(),
-            })),
-            Box::new(FakeRrRecorder::new(RrRecordResult {
-                recordable: true,
-                reason: None,
-                trace_id: None,
-                trace: None,
-                exit_code: Some(0),
-                output: Vec::new(),
-                output_truncated: false,
-                error: None,
-            })),
-            TraceStore::new(TracePolicy {
-                trace_root: std::env::temp_dir().join("tower-rr-tool-dispatch-test"),
-                ttl_secs: Some(60),
-                max_traces: 20,
-                record_timeout_secs: Some(60),
-            }),
-        );
-        let sessions = SessionManager::new(
-            DebugInitializeConfig {
-                languages: std::collections::BTreeMap::new(),
-                record: None,
-            },
-            Arc::new(DispatchNeverStartsFactory),
-        );
-
-        let traces = dispatch_rr_tool("traces", json!({}), Some(&sessions), &mut rr_runtime)
-            .expect("traces dispatch must route to TraceStore-backed handler");
-        let deleted = dispatch_rr_tool(
-            "delete_trace",
-            json!({ "trace_id": "missing-trace" }),
-            Some(&sessions),
-            &mut rr_runtime,
-        )
-        .expect("delete_trace dispatch must route to TraceStore-backed handler");
-        let origin = dispatch_rr_tool(
-            "find_origin",
-            json!({
-                "trace_id": "trace-origin",
-                "language": "rust",
-                "watch": "answer",
-                "at": { "kind": "crash" }
-            }),
-            Some(&sessions),
-            &mut rr_runtime,
-        )
-        .expect("find_origin dispatch must route to stable origin DTO handler");
-        let record_and_origin = dispatch_rr_tool(
-            "record_and_find_origin",
-            json!({
-                "record": {
-                    "language": "rust",
-                    "program": "target/debug/app",
-                    "args": [],
-                    "cwd": null,
-                    "env": {},
-                    "timeout_ms": 250
-                },
-                "origin": {
-                    "language": "rust",
-                    "watch": "answer",
-                    "at": { "kind": "end" },
-                    "timeout_secs": 1,
-                    "max_depth": 2,
-                    "max_children": 4
-                }
-            }),
-            Some(&sessions),
-            &mut rr_runtime,
-        )
-        .expect("record_and_find_origin dispatch must route to public combined handler");
-
-        assert_eq!(traces, json!({ "traces": [] }));
-        assert_eq!(deleted["deleted"], false);
-        assert_eq!(deleted["error"]["code"], "trace_not_found");
-        assert_eq!(origin["found"], false);
-        assert_eq!(origin["reason"], "trace_not_found");
-        assert_eq!(record_and_origin["record"]["recordable"], false);
-        assert_eq!(record_and_origin["origin"], Value::Null);
-    }
-
-    struct DispatchNeverStartsFactory;
-
-    impl DebugAdapterFactory for DispatchNeverStartsFactory {
-        fn start(
-            &self,
-            _request: &LaunchRequest,
-        ) -> Result<Box<dyn DebugAdapterSession>, DebugRuntimeError> {
-            panic!("rr trace/origin dispatch tests must not start a debug adapter")
-        }
-    }
 
     struct ScriptedTransport {
         frames: VecDeque<Result<Option<Value>, DapError>>,

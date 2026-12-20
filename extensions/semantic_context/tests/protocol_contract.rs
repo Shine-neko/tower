@@ -1,4 +1,3 @@
-#[path = "../../../crates/core_engine/tests/support/mod.rs"]
 mod support;
 
 use std::{
@@ -9,7 +8,9 @@ use std::{
     time::Duration,
 };
 
-use extension_protocol::{Capability, InitResult};
+use extension_protocol::{Capability, Event, HostCall, InitResult};
+use extension_sdk::{HostCallError, HostOperation, InMemoryTestHost, PluginError};
+use semantic_context_extension::SemanticContextPlugin;
 use serde_json::{Value, json};
 
 // Allow for process scheduling and SQLite I/O beyond the fixture's 2s search
@@ -22,6 +23,113 @@ const PUBLIC_TOOLS: [&str; 4] = [
     "semantic_related_files",
     "semantic_context_for_task",
 ];
+
+#[test]
+fn semantic_workspace_adapter_maps_typed_host_results() {
+    let mut config = disabled_config();
+    config["enabled"] = json!(true);
+    config["store"] = json!({"backend":"sqlite_memory", "path":":memory:"});
+    let init = extension_protocol::InitParams {
+        protocol_version: extension_protocol::PROTOCOL_VERSION,
+        client_info: "semantic-adapter-contract".to_owned(),
+        extension_config: Some(config),
+    };
+
+    let mut success = InMemoryTestHost::new(
+        SemanticContextPlugin::default(),
+        [
+            Capability::ReadFile,
+            Capability::ListFiles,
+            Capability::IndexGet,
+            Capability::Log,
+        ],
+        [],
+    )
+    .expect("semantic plugin descriptor must be valid");
+    success
+        .initialize(init.clone())
+        .expect("semantic adapter fixture must initialize");
+    assert_eq!(
+        success
+            .invoke_tool("semantic_reindex", json!({}))
+            .expect("an empty host inventory must reindex successfully"),
+        json!({
+            "status": "ok",
+            "indexed_files": 0,
+            "indexed_chunks": 0,
+            "generation": 1
+        })
+    );
+    assert!(
+        success
+            .recorded_host_calls()
+            .iter()
+            .any(|record| matches!(&record.call, HostCall::ListFiles)),
+        "semantic reindex must use the typed list-files HostContext operation"
+    );
+
+    // Keep every SDK error classification attached to the semantic operation
+    // that actually crosses that HostContext boundary.  In particular, do not
+    // prove the other three capabilities by repeatedly failing list_files.
+    for (operation, failure) in [
+        (
+            HostOperation::ReadFile,
+            HostCallError::CapabilityDenied {
+                capability: Capability::ReadFile,
+            },
+        ),
+        (HostOperation::ListFiles, HostCallError::Rejected),
+        (HostOperation::IndexGet, HostCallError::MalformedResponse),
+        (HostOperation::Log, HostCallError::InvalidResult),
+        (HostOperation::ReadFile, HostCallError::Transport),
+    ] {
+        let mut host = InMemoryTestHost::new(
+            SemanticContextPlugin::default(),
+            [
+                Capability::ReadFile,
+                Capability::ListFiles,
+                Capability::IndexGet,
+                Capability::Log,
+            ],
+            [],
+        )
+        .expect("semantic plugin descriptor must be valid");
+        host.initialize(init.clone())
+            .expect("semantic adapter fixture must initialize");
+        host.inject_host_failure(operation.clone(), failure);
+
+        let error = match operation {
+            HostOperation::ReadFile => host
+                .deliver_event(Event::FileIndexed {
+                    file_id: 1,
+                    path: "src/lib.rs".to_owned(),
+                })
+                .expect_err("typed read-file failures must not escape the plugin boundary"),
+            HostOperation::ListFiles => host
+                .invoke_tool("semantic_reindex", json!({}))
+                .expect_err("typed list-files failures must not escape the plugin boundary"),
+            HostOperation::IndexGet => host
+                .invoke_tool("semantic_search", json!({"query":"cached", "limit":1}))
+                .expect_err("typed index-get failures must not escape the plugin boundary"),
+            HostOperation::Log => host
+                .invoke_tool(
+                    "semantic_context_for_task",
+                    json!({"task":"log failure", "token_budget":64, "limit":1}),
+                )
+                .expect_err("typed log failures must not escape the plugin boundary"),
+            _ => unreachable!("only semantic HostContext operations are exercised"),
+        };
+        assert!(
+            matches!(error, PluginError::Protocol { ref error } if error.code == -32_000),
+            "{operation:?} typed HostContext failure returned {error:?}"
+        );
+        assert!(
+            host.recorded_host_calls().is_empty(),
+            "{operation:?} failure recorded completed adapter calls: {:?}",
+            host.recorded_host_calls()
+        );
+    }
+}
 
 struct SemanticChild {
     child: Child,
@@ -124,6 +232,7 @@ impl SemanticChild {
             }
             "index/get" => Value::Null,
             "log" => Value::Null,
+            "host/log" => Value::Bool(true),
             method => panic!("unexpected semantic HostCall: {method}"),
         };
         self.send_frame(json!({
@@ -243,6 +352,15 @@ fn assert_invalid_params(frame: &Value) {
 fn semantic_manifest_declares_exact_tools_events_capabilities_and_schemas() {
     let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/extension.toml"))
         .expect("read semantic manifest");
+    let raw_manifest: toml::Value =
+        toml::from_str(&manifest).expect("semantic manifest must parse");
+    assert_eq!(
+        raw_manifest
+            .get("protocol_version")
+            .and_then(toml::Value::as_integer),
+        Some(1),
+        "semantic manifest must declare top-level protocol_version = 1"
+    );
     let parsed: extension_protocol::ExtensionManifest =
         toml::from_str(&manifest).expect("semantic manifest must parse");
     assert_eq!(parsed.tools.len(), 5);

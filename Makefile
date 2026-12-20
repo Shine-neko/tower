@@ -10,7 +10,7 @@
 .PHONY: help
 .PHONY: build release
 .PHONY: run
-.PHONY: test semantic-index-durability-real-disk text-search-benchmark extension-cli-benchmark
+.PHONY: test semantic-index-durability-real-disk text-search-benchmark extension-cli-benchmark release-extension-validation-performance
 .PHONY: quality fmt fmt-check clippy deny
 .PHONY: dist install install-extensions
 .PHONY: clean
@@ -18,7 +18,7 @@
 BIN          := tower
 PKG          := core_engine
 # Distribution metadata is needed only when constructing an archive name.
-VERSION      = v$(shell sed -n 's/^version = "\(.*\)"/\1/p' crates/$(PKG)/Cargo.toml | head -1)
+VERSION      ?= v$(shell sed -n 's/^version = "\(.*\)"/\1/p' crates/$(PKG)/Cargo.toml | head -1)
 HOST_TARGET  = $(shell rustc -vV | sed -n 's/^host: //p')
 INSTALL_DIR  ?= $(HOME)/.local/bin
 
@@ -94,6 +94,9 @@ extension-cli-benchmark: ## Run the ignored release extension package-check benc
 	cargo test -p core_engine --test extension_cli_benchmark --release --locked -- --list --ignored --color never
 	cargo test -p core_engine --test extension_cli_benchmark --release --locked -- --exact --ignored --nocapture --format pretty --color never package_check_with_one_hundred_tools_meets_local_budget
 
+release-extension-validation-performance:
+	sh scripts/tests/verify_release_extensions.sh --exact release_extension_validation_completes_within_sixty_seconds
+
 ##@ Code quality
 quality: fmt-check clippy test deny ## Run all CI quality checks locally
 
@@ -125,7 +128,8 @@ dist: release ## Package a release tarball (host + reference extensions) + sha25
 	@set -eu; \
 	archive="$(BIN)-$(VERSION)-$(HOST_TARGET).tar.gz"; \
 	staging="$$(mktemp -d)"; \
-	trap 'rm -rf "$$staging"' EXIT; \
+	extracted="$$(mktemp -d)"; \
+	trap 'rm -rf "$$staging" "$$extracted"' EXIT; \
 	install -m 0755 target/release/$(BIN) "$$staging/$(BIN)"; \
 	for ext in $(EXTENSIONS); do \
 	  mkdir -p "$$staging/extensions/$$ext"; \
@@ -133,6 +137,20 @@ dist: release ## Package a release tarball (host + reference extensions) + sha25
 	  install -m 0755 "target/release/$${ext}_extension" "$$staging/extensions/$$ext/$${ext}_extension"; \
 	done; \
 	tar -czf "dist/$$archive" -C "$$staging" .; \
+	tar -xzf "dist/$$archive" -C "$$extracted"; \
+	printf '%s\n' "check_root=\"\$$(mktemp -d)\" && tar -xzf \"dist/$$archive\" -C \"\$$check_root\" && scripts/verify_release_extensions.sh \"\$$check_root\" $(EXTENSIONS)"; \
+	validation_timing_file="$${RELEASE_EXTENSION_VALIDATION_TIMING_FILE:-}"; \
+	validation_clock="$${RELEASE_EXTENSION_VALIDATION_CLOCK:-}"; \
+	if [ -n "$$validation_timing_file" ]; then \
+	  [ -n "$$validation_clock" ] || { echo "release validation timing clock is missing" >&2; exit 1; }; \
+	  validation_start_ms="$$("$$validation_clock")"; \
+	fi; \
+	scripts/verify_release_extensions.sh "$$extracted" $(EXTENSIONS); \
+	if [ -n "$$validation_timing_file" ]; then \
+	  validation_end_ms="$$("$$validation_clock")"; \
+	  printf 'monotonic_start_ms=%s\nmonotonic_end_ms=%s\n' \
+	    "$$validation_start_ms" "$$validation_end_ms" > "$$validation_timing_file"; \
+	fi; \
 	( cd dist && (sha256sum "$$archive" 2>/dev/null || shasum -a 256 "$$archive") > "$$archive.sha256" ); \
 	echo "dist/$$archive"; \
 	echo "dist/$$archive.sha256"

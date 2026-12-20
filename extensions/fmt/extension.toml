@@ -1,5 +1,6 @@
 name    = "fmt"
 version = "0.1.0"
+protocol_version = 1
 # The command path is resolved relative to the extension directory at runtime.
 # For tests the binary is located via the target/debug/ path convention.
 command    = ["fmt_extension"]

@@ -803,9 +803,9 @@ fn safe_delete_rejects_a_symlink_escape_without_mutation() {
     initialize_raw_lsp_child_bounded(&mut child);
     let mut read_file = |path: &str| {
         if path == "src/escape.rs" {
-            Err(serde_json::json!({
-                "code": -32602,
-                "message": "workspace path resolves outside the workspace"
+            Ok(serde_json::json!({
+                "status": "error",
+                "kind": "invalid_path"
             }))
         } else {
             Ok(serde_json::json!(declaration))
@@ -928,9 +928,9 @@ fn safe_delete_tool_defers_symlink_containment_to_the_read_file_host_call() {
 
     let mut read_file = |path: &str| match path {
         "src/lib.rs" => Ok(serde_json::json!(declaration)),
-        "src/escape.rs" => Err(serde_json::json!({
-            "code": -32602,
-            "message": "workspace path resolves outside the workspace"
+        "src/escape.rs" => Ok(serde_json::json!({
+            "status": "error",
+            "kind": "invalid_path"
         })),
         unexpected => panic!("planner requested unexpected path {unexpected}"),
     };
@@ -1002,6 +1002,7 @@ struct RawLspChild {
     stderr: Arc<Mutex<Vec<u8>>>,
     stderr_thread: Option<std::thread::JoinHandle<()>>,
     initialize_config: serde_json::Value,
+    workspace_root: Option<PathBuf>,
 }
 
 impl RawLspChild {
@@ -1078,6 +1079,7 @@ impl RawLspChild {
             stderr,
             stderr_thread: Some(stderr_thread),
             initialize_config,
+            workspace_root: workspace.map(Path::to_path_buf),
         }
     }
 
@@ -2013,12 +2015,34 @@ fn deliver_workspace_event(child: &mut RawLspChild, id: u64, event: &str, path: 
         "method": "deliverEvent",
         "params": {"type": event, "file_id": id, "path": path}
     }));
-    let response = child.read_frame_bounded();
-    assert_eq!(response["id"], id, "event response mismatch: {response}");
-    assert!(
-        response.get("result").is_some() && response.get("error").is_none(),
-        "{event} failed for {path}: {response}"
-    );
+    loop {
+        let response = child.read_frame_bounded();
+        if response["method"] == "workspace/readFile" {
+            let requested = response["params"]["path"]
+                .as_str()
+                .expect("readFile path must be a string");
+            let content = fs::read_to_string(
+                child
+                    .workspace_root
+                    .as_ref()
+                    .expect("workspace event fixture must retain its root")
+                    .join(requested),
+            )
+            .expect("workspace event fixture file must be readable");
+            child.write_frame(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": response["id"].clone(),
+                "result": {"status": "ok", "content": content},
+            }));
+            continue;
+        }
+        assert_eq!(response["id"], id, "event response mismatch: {response}");
+        assert!(
+            response.get("result").is_some() && response.get("error").is_none(),
+            "{event} failed for {path}: {response}"
+        );
+        break;
+    }
 }
 
 fn fixture_protocol_method_count(log: &Path, method: &str) -> usize {
@@ -2212,6 +2236,243 @@ extensions = ["rs"]
     fs::write(workspace.path().join(".tower/config.toml"), config).expect("write lsp config");
 
     workspace
+}
+
+fn configured_public_lsp_host(
+    mode: &str,
+) -> (
+    tempfile::TempDir,
+    Box<dyn core_engine::domain::ExtensionInstance>,
+) {
+    let workspace = fake_lsp_workspace(mode);
+    let config_source = fs::read_to_string(workspace.path().join(".tower/config.toml"))
+        .expect("read fixture LSP config");
+    let config = core_engine::adapters::config::lsp::parse_lsp_config(&config_source)
+        .expect("parse fixture LSP config");
+    let mut initialize_payload =
+        core_engine::adapters::config::lsp::lsp_initialize_payload(&config);
+    initialize_payload["diagnostics_timeout_secs"] = serde_json::json!(2);
+
+    let bin = lsp_extension_bin();
+    let mut manifest = lsp_manifest(&bin);
+    manifest.command = vec![
+        "env".to_owned(),
+        format!("TOWER_WORKSPACE={}", workspace.path().display()),
+        bin,
+    ];
+
+    let mut host_fs = InMemoryFs::new();
+    host_fs
+        .write(
+            core_engine::domain::RelativePath::new("src/lib.rs"),
+            b"fn fixture_invalid() {}\n".to_vec(),
+        )
+        .expect("write fixture source");
+    let deps = HostDeps {
+        fs: Arc::new(Mutex::new(host_fs)),
+        ast_index: Arc::new(InMemoryAstIndex::new()),
+        format_queue: Arc::new(NoOpFormatQueue),
+        apply_edits: Arc::new(UnsupportedApplyEditsHost),
+        push_tx: None,
+        agent_memory_storage: None,
+        agent_memory_namespace: None,
+    };
+    let adapter = SidecarHostAdapter::spawn(manifest, deps, TEST_TIMEOUT, Some(initialize_payload))
+        .expect("public host must initialize the LSP sidecar");
+
+    (workspace, adapter)
+}
+
+#[test]
+fn lsp_process_queries_return_public_semantic_payloads() {
+    let (_workspace, mut adapter) = configured_public_lsp_host("diagnostics_by_content");
+
+    let diagnostics = adapter
+        .call_tool(
+            "diagnostics",
+            serde_json::json!({"path": "src/lib.rs"}),
+            &core_engine::domain::NeverCancelled,
+        )
+        .expect("diagnostics must cross the public host boundary");
+    assert_eq!(
+        diagnostics,
+        serde_json::json!({
+            "supported": true,
+            "diagnostics": [{
+                "line": 0,
+                "character": 0,
+                "endLine": 0,
+                "endCharacter": 1,
+                "severity": "error",
+                "code": "fixture-syntax",
+                "source": "fixture-lsp",
+                "message": "fixture syntax error"
+            }]
+        })
+    );
+
+    let definition = adapter
+        .call_tool(
+            "definition",
+            serde_json::json!({"path": "src/lib.rs", "line": 0, "character": 3}),
+            &core_engine::domain::NeverCancelled,
+        )
+        .expect("definition must cross the public host boundary");
+    assert_eq!(
+        definition,
+        serde_json::json!({
+            "supported": true,
+            "locations": [{
+                "path": "src/lib.rs",
+                "line": 0,
+                "character": 3,
+                "endLine": 0,
+                "endCharacter": 11
+            }]
+        })
+    );
+
+    let hover = adapter
+        .call_tool(
+            "hover",
+            serde_json::json!({"path": "src/lib.rs", "line": 0, "character": 3}),
+            &core_engine::domain::NeverCancelled,
+        )
+        .expect("hover must cross the public host boundary");
+    assert_eq!(
+        hover,
+        serde_json::json!({
+            "supported": true,
+            "hover": {"contents": "fn old_name()"}
+        })
+    );
+
+    adapter.shutdown();
+}
+
+#[test]
+fn lsp_process_crash_returns_typed_outcome_and_reaps_server() {
+    let (crash_workspace, mut crashing_adapter) = configured_public_lsp_host("server_crashed");
+    let error = crashing_adapter
+        .call_tool(
+            "definition",
+            serde_json::json!({"path": "src/lib.rs", "line": 0, "character": 3}),
+            &core_engine::domain::NeverCancelled,
+        )
+        .expect_err("forced fixture exit must fail the semantic request");
+    let ExtensionCallError::Application(error) = error else {
+        panic!("server crash must remain an application outcome: {error:?}");
+    };
+    assert_eq!(error.code, -32000);
+    assert_eq!(
+        error.data.as_ref().expect("typed crash data")["outcome"]["code"],
+        "server_crashed"
+    );
+    assert_fixture_servers_stopped(crash_workspace.path());
+    crashing_adapter.shutdown();
+
+    let (shutdown_workspace, mut adapter) = configured_public_lsp_host("normal");
+    adapter
+        .call_tool(
+            "hover",
+            serde_json::json!({"path": "src/lib.rs", "line": 0, "character": 3}),
+            &core_engine::domain::NeverCancelled,
+        )
+        .expect("normal fixture server must start before shutdown");
+    adapter.shutdown();
+    assert_fixture_servers_stopped(shutdown_workspace.path());
+}
+
+#[test]
+fn lsp_process_malformed_tool_params_return_invalid_params() {
+    let mut child = RawLspChild::spawn();
+    initialize_raw_lsp_child_bounded(&mut child);
+
+    child.write_frame(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 800,
+        "method": "invokeTool",
+        "params": {
+            "name": "definition",
+            "params": {"path": "src/lib.rs", "line": 0}
+        }
+    }));
+    let response = child.read_frame_bounded();
+    assert_eq!(response["id"], 800);
+    assert_eq!(response["error"]["code"], -32602);
+    assert!(response.get("result").is_none());
+}
+
+#[test]
+fn lsp_process_rejects_invalid_response_envelopes_once() {
+    for (offset, mode) in [
+        "response_envelope_invalid_version",
+        "response_envelope_result_and_error",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let workspace = fake_lsp_workspace(mode);
+        let mut child = RawLspChild::spawn_with_workspace(Some(workspace.path()));
+        initialize_raw_lsp_child_bounded(&mut child);
+        let response = invoke_configured_read_tool(
+            &mut child,
+            810 + offset as u64,
+            "definition",
+            read_tool_params("definition", "src/lib.rs"),
+        );
+        assert_eq!(
+            response["error"]["data"]["outcome"]["code"], "server_malformed_response",
+            "{mode} must not complete an active request: {response}"
+        );
+    }
+
+    let workspace = fake_lsp_workspace("response_envelope_sequence");
+    let mut child = RawLspChild::spawn_with_workspace(Some(workspace.path()));
+    initialize_raw_lsp_child_bounded(&mut child);
+    child.write_frame(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 820,
+        "method": "invokeTool",
+        "params": {
+            "name": "definition",
+            "params": read_tool_params("definition", "src/lib.rs")
+        }
+    }));
+    let read_file = child.read_frame_bounded();
+    assert_eq!(read_file["method"], "workspace/readFile");
+    child.write_frame(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 821,
+        "method": "deliverEvent",
+        "params": {"data": {"type": "FileChanged", "path": "src/lib.rs"}}
+    }));
+    child.write_frame(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 822,
+        "method": "deliverEvent",
+        "params": {"data": {"type": "FileChanged", "path": "src/lib.rs"}}
+    }));
+    child.write_frame(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": read_file["id"].clone(),
+        "result": "fn old_name() {}\n"
+    }));
+
+    let definition = child.read_frame_bounded();
+    assert_eq!(definition["id"], 820);
+    assert_eq!(definition["result"]["data"]["supported"], true);
+    assert_eq!(child.read_frame_bounded()["id"], 821);
+    assert_eq!(child.read_frame_bounded()["id"], 822);
+
+    let hover = invoke_configured_read_tool(
+        &mut child,
+        823,
+        "hover",
+        read_tool_params("hover", "src/lib.rs"),
+    );
+    assert_eq!(hover["id"], 823);
+    assert_eq!(hover["result"]["data"]["supported"], true);
 }
 
 fn initialize_raw_lsp_child(child: &mut RawLspChild) {
@@ -3499,6 +3760,10 @@ fn assert_fixture_servers_stopped(workspace: &std::path::Path) {
         .expect("fixture server must record its pid");
     for pid in pids.lines() {
         let proc_entry = std::path::Path::new("/proc").join(pid);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while proc_entry.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(
             !proc_entry.exists(),
             "fixture language-server process {pid} survived sidecar shutdown"
@@ -3834,11 +4099,8 @@ fn f008_error_envelope_preserves_typed_and_legacy_dispatch_outcomes() {
         "params": {"name": "implementations", "params": {"path": "src/lib.rs", "line": 0}},
     }));
     let malformed = child.read_frame();
-    assert_eq!(malformed["error"]["code"], -32000);
-    assert_eq!(
-        malformed["error"]["message"],
-        "bad LspImplementationRequest: missing field `character`"
-    );
+    assert_eq!(malformed["error"]["code"], -32602);
+    assert_eq!(malformed["error"]["message"], "Invalid params");
     assert!(malformed["error"].get("data").is_none());
 
     child.write_frame(serde_json::json!({
@@ -3856,7 +4118,10 @@ fn f008_error_envelope_preserves_typed_and_legacy_dispatch_outcomes() {
     }));
     let read_failure = child.read_frame();
     assert_eq!(read_failure["error"]["code"], -32000);
-    assert_eq!(read_failure["error"]["message"], "workspace read denied");
+    assert_eq!(
+        read_failure["error"]["message"],
+        "language server operation failed"
+    );
     assert!(read_failure["error"].get("data").is_none());
 
     let mut unconfigured = RawLspChild::spawn();
@@ -4406,26 +4671,16 @@ fn type_hierarchy_empty_and_unavailable_results_use_supported_envelopes() {
 
 #[test]
 fn watched_manifests_use_the_existing_server_and_report_the_file_lifecycle() {
-    fn deliver(child: &mut RawLspChild, id: u64, event: &str, path: &str) {
-        child.write_frame(serde_json::json!({
-            "jsonrpc":"2.0", "id":id, "method":"deliverEvent",
-            "params":{"type":event, "file_id":1, "path":path}
-        }));
-        let ack = child.read_frame_bounded();
-        assert_eq!(ack["id"], id, "{ack}");
-        assert!(ack.get("result").is_some(), "{ack}");
-    }
-
     let workspace = fake_lsp_workspace("watched_files");
     let root = workspace.path();
     fs::write(root.join("Cargo.toml"), "").unwrap();
     let mut child = RawLspChild::spawn_with_workspace(Some(root));
     initialize_raw_lsp_child_bounded(&mut child);
-    deliver(&mut child, 1, "FileIndexed", "Cargo.toml");
-    deliver(&mut child, 2, "FileIndexed", "src/lib.rs");
+    deliver_workspace_event(&mut child, 1, "FileIndexed", "Cargo.toml");
+    deliver_workspace_event(&mut child, 2, "FileIndexed", "src/lib.rs");
     assert!(!root.join(".tower/fake_lsp.pids").exists());
 
-    deliver(&mut child, 3, "FileChanged", "src/lib.rs");
+    deliver_workspace_event(&mut child, 3, "FileChanged", "src/lib.rs");
     let deadline = std::time::Instant::now() + TEST_TIMEOUT;
     loop {
         if read_trace(&workspace).iter().any(|entry| {
@@ -4440,13 +4695,13 @@ fn watched_manifests_use_the_existing_server_and_report_the_file_lifecycle() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     fs::write(root.join("Cargo.toml"), "[workspace]").unwrap();
-    deliver(&mut child, 4, "FileChanged", "Cargo.toml");
+    deliver_workspace_event(&mut child, 4, "FileChanged", "Cargo.toml");
     fs::write(root.join("src/Cargo.toml"), "").unwrap();
-    deliver(&mut child, 5, "FileChanged", "src/Cargo.toml");
+    deliver_workspace_event(&mut child, 5, "FileChanged", "src/Cargo.toml");
     fs::write(root.join("src/unmatched.txt"), "").unwrap();
-    deliver(&mut child, 6, "FileChanged", "src/unmatched.txt");
+    deliver_workspace_event(&mut child, 6, "FileChanged", "src/unmatched.txt");
     fs::remove_file(root.join("src/Cargo.toml")).unwrap();
-    deliver(&mut child, 7, "FileDeleted", "src/Cargo.toml");
+    deliver_workspace_event(&mut child, 7, "FileDeleted", "src/Cargo.toml");
 
     let deadline = std::time::Instant::now() + TEST_TIMEOUT;
     let changes = loop {
@@ -4669,6 +4924,13 @@ fn type_hierarchy_queues_file_change_until_snapshot_query_releases_its_document_
         first_result["result"]["data"]["subtypes"][0]["name"],
         "SnapshotA"
     );
+    let event_read = child.read_frame_bounded();
+    assert_eq!(event_read["method"], "workspace/readFile");
+    child.write_frame(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": event_read["id"].clone(),
+        "result": {"status": "ok", "content": "struct SNAPSHOT_B;\n"},
+    }));
     let event_ack = child.read_frame_bounded();
     assert_eq!(
         event_ack["id"], 631,
@@ -4736,12 +4998,8 @@ fn type_hierarchy_invalid_and_backend_failures_use_public_error_envelopes() {
         },
     }));
     let malformed = child.read_frame_bounded();
-    assert_eq!(malformed["error"]["code"], -32000);
-    assert!(
-        malformed["error"]["message"]
-            .as_str()
-            .is_some_and(|message| message.starts_with("bad TypeHierarchyQuery:"))
-    );
+    assert_eq!(malformed["error"]["code"], -32602);
+    assert_eq!(malformed["error"]["message"], "Invalid params");
     assert!(malformed.get("result").is_none());
     assert!(malformed["error"].get("data").is_none());
     assert!(!workspace.path().join(".tower/fake_lsp.log").exists());

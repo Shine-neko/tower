@@ -381,11 +381,18 @@ fn packaged_extensions_are_workspace_built_shipped_manifest_valid_and_discoverab
             .collect::<Vec<_>>()
     };
 
-    let packaged = [
-        ("semantic_context", "semantic_context_extension"),
-        ("agent_memory", "agent_memory_extension"),
-    ];
-    for (extension, binary) in packaged {
+    let makefile = fs::read_to_string(repo_root.join("Makefile")).expect("read Makefile");
+    let packaged = makefile
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once("?=")?;
+            (name.trim() == "EXTENSIONS").then_some(value.split_whitespace().collect::<Vec<_>>())
+        })
+        .expect("default shipped extension list");
+    assert_eq!(packaged.len(), 7, "all bundled extensions must be selected");
+
+    for extension in &packaged {
+        let binary = format!("{extension}_extension");
         let member = format!("extensions/{extension}");
         assert!(values("members").contains(&member.as_str()));
         assert!(
@@ -396,23 +403,10 @@ fn packaged_extensions_are_workspace_built_shipped_manifest_valid_and_discoverab
             .unwrap_or_else(|error| panic!("read {extension} package manifest: {error}"));
         let package: toml::Value = toml::from_str(&package_manifest)
             .unwrap_or_else(|error| panic!("parse {extension} package manifest: {error}"));
-        assert_eq!(package["package"]["name"].as_str(), Some(binary));
+        assert_eq!(package["package"]["name"].as_str(), Some(binary.as_str()));
         assert!(repo_root.join(&member).join("src/main.rs").is_file());
     }
 
-    let makefile = fs::read_to_string(repo_root.join("Makefile")).expect("read Makefile");
-    let default_extensions = makefile
-        .lines()
-        .find_map(|line| line.strip_prefix("EXTENSIONS   ?= "))
-        .expect("default shipped extension list");
-    for (extension, _) in packaged {
-        assert!(
-            default_extensions
-                .split_whitespace()
-                .any(|item| item == extension),
-            "the default shipped extension list includes {extension}"
-        );
-    }
     let sandbox = tempfile::tempdir().expect("create extension packaging sandbox");
     let working_tree = sandbox.path().join("working tree");
     let bin_dir = sandbox.path().join("bin");
@@ -421,7 +415,7 @@ fn packaged_extensions_are_workspace_built_shipped_manifest_valid_and_discoverab
     fs::create_dir_all(&bin_dir).expect("create fixture bin directory");
     fs::copy(repo_root.join("Makefile"), working_tree.join("Makefile"))
         .expect("copy repository Makefile");
-    for (extension, _) in packaged {
+    for extension in &packaged {
         let fixture_dir = working_tree.join("extensions").join(extension);
         fs::create_dir_all(&fixture_dir).expect("create packaged extension fixture");
         fs::copy(
@@ -433,9 +427,16 @@ fn packaged_extensions_are_workspace_built_shipped_manifest_valid_and_discoverab
         )
         .unwrap_or_else(|error| panic!("copy {extension} manifest: {error}"));
     }
+    let binaries = packaged
+        .iter()
+        .map(|extension| format!("{extension}_extension"))
+        .collect::<Vec<_>>()
+        .join(" ");
     write_executable(
         &bin_dir.join("cargo"),
-        "#!/bin/sh\nset -eu\nmkdir -p target/release\nfor binary in semantic_context_extension agent_memory_extension; do\n  printf '#!/bin/sh\\nexit 0\\n' > \"target/release/$binary\"\n  chmod 755 \"target/release/$binary\"\ndone\n",
+        &format!(
+            "#!/bin/sh\nset -eu\nmkdir -p target/release\nfor binary in {binaries}; do\n  printf '#!/bin/sh\\nexit 0\\n' > \"target/release/$binary\"\n  chmod 755 \"target/release/$binary\"\ndone\n"
+        ),
     );
 
     let output = Command::new("make")
@@ -447,7 +448,7 @@ fn packaged_extensions_are_workspace_built_shipped_manifest_valid_and_discoverab
             std::env::join_paths([bin_dir, PathBuf::from("/usr/bin"), PathBuf::from("/bin")])
                 .expect("construct fixture PATH"),
         )
-        .arg("EXTENSIONS=semantic_context agent_memory")
+        .arg(format!("EXTENSIONS={}", packaged.join(" ")))
         .arg(format!("EXT_DEST={}", destination.display()))
         .arg("install-extensions")
         .output()
@@ -458,15 +459,124 @@ fn packaged_extensions_are_workspace_built_shipped_manifest_valid_and_discoverab
     let discovered = read_manifests_from_dir(&destination, &mut errors);
     assert!(errors.is_empty(), "packaged manifest errors: {errors:?}");
     assert_eq!(discovered.len(), packaged.len());
-    for (extension, binary) in packaged {
+    for extension in &packaged {
+        let binary = format!("{extension}_extension");
         let extension_dir = destination.join(extension);
         assert!(extension_dir.join("extension.toml").is_file());
-        assert!(extension_dir.join(binary).is_file());
+        assert!(extension_dir.join(&binary).is_file());
+        let strict_check = Command::new(env!("CARGO_BIN_EXE_tower"))
+            .args(["extension", "check"])
+            .arg(&extension_dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .output()
+            .unwrap_or_else(|error| panic!("strict-check packaged {extension}: {error}"));
+        assert_success(&strict_check, &format!("strict-check packaged {extension}"));
         let (_, manifest) = discovered
             .iter()
             .find(|(directory, _)| directory == &extension_dir)
             .unwrap_or_else(|| panic!("discover packaged {extension} manifest"));
-        assert_eq!(manifest.name, extension);
+        assert_eq!(manifest.name, *extension);
         assert_eq!(manifest.command, [binary]);
     }
+}
+
+#[test]
+fn release_targets_validate_extensions_before_publication() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("core_engine crate belongs to the workspace");
+    let workflow = fs::read_to_string(repo_root.join(".github/workflows/release.yml"))
+        .expect("read release workflow");
+    let makefile = fs::read_to_string(repo_root.join("Makefile")).expect("read Makefile");
+
+    let package = workflow
+        .find("- name: Package release tarball")
+        .expect("release workflow packages an archive");
+    let upload = workflow
+        .find("- name: Upload artifact")
+        .expect("release workflow uploads the validated archive");
+    assert!(package < upload, "publication must follow archive creation");
+    let build_steps = &workflow[package..upload];
+    assert!(!workflow.contains("run: make dist"));
+    let archive_extracted = build_steps
+        .find("tar -xzf \"dist/$ARCHIVE\" -C \"$staging\"")
+        .expect("release workflow extracts the target archive");
+    let extensions_selected = build_steps
+        .find("extensions=$(awk '$1 == \"EXTENSIONS\" && $2 == \"?=\"")
+        .expect("release workflow derives the validator inputs from EXTENSIONS");
+    let archive_validated = build_steps
+        .find("scripts/verify_release_extensions.sh \"$staging\" $extensions")
+        .expect("release workflow validates the extracted target archive");
+    assert!(archive_extracted < extensions_selected);
+    assert!(extensions_selected < archive_validated);
+    let archive = "dist/tower-${{ needs.prepare.outputs.version }}-${{ matrix.target }}.tar.gz";
+    assert!(workflow[upload..].contains(&format!(
+        "path: |\n            {archive}\n            {archive}.sha256\n"
+    )));
+    assert!(!workflow.contains("dist/*"));
+    assert!(build_steps.contains("VERSION: ${{ needs.prepare.outputs.version }}\n        run: make release-extension-validation-performance"));
+    assert!(build_steps.contains("shasum -a 256 -c \"$ARCHIVE.sha256\""));
+
+    let archive_created = makefile
+        .find("tar -czf \"dist/$$archive\"")
+        .expect("dist creates the target archive");
+    let archive_extracted = makefile
+        .find("tar -xzf \"dist/$$archive\"")
+        .expect("dist extracts the target archive");
+    let archive_validated = makefile
+        .find("scripts/verify_release_extensions.sh \"$$extracted\" $(EXTENSIONS)")
+        .expect("dist validates the extracted target archive");
+    let archive_checksummed = makefile
+        .find("sha256sum \"$$archive\"")
+        .expect("dist checksums the validated target archive");
+    assert!(archive_created < archive_extracted);
+    assert!(archive_extracted < archive_validated);
+    assert!(archive_validated < archive_checksummed);
+
+    let download = workflow
+        .find("- name: Download all artifacts")
+        .expect("release job downloads build artifacts");
+    let publish_dev = workflow
+        .find("- name: Publish dev release")
+        .expect("development publication path");
+    let publish_prod = workflow
+        .find("- name: Publish production release")
+        .expect("production publication path");
+    assert!(workflow.contains("needs: [prepare, build]"));
+    assert!(download < publish_dev && download < publish_prod);
+    for publish in [
+        &workflow[publish_dev..publish_prod],
+        &workflow[publish_prod..],
+    ] {
+        assert!(publish.contains("VERSION: ${{ needs.prepare.outputs.version }}"));
+        assert!(
+            publish.contains(
+                r#"gh release create "$VERSION" dist/tower-"$VERSION"-*.tar.gz{,.sha256}"#
+            )
+        );
+    }
+    assert_eq!(workflow.matches("gh release create ").count(), 2);
+}
+
+#[test]
+fn installed_extension_discovery_accepts_legacy_compatible_manifests() {
+    let root = tempfile::tempdir().expect("create installed extension root");
+    let extension_dir = root.path().join("legacy-compatible");
+    fs::create_dir(&extension_dir).expect("create installed extension directory");
+    fs::write(
+        extension_dir.join("extension.toml"),
+        "name = \"legacy-compatible\"\nversion = \"1.0.0\"\ncommand = [\"legacy-sidecar\"]\nactivation = \"lazy\"\n",
+    )
+    .expect("write legacy-compatible manifest");
+
+    let mut errors = Vec::new();
+    let discovered = read_manifests_from_dir(root.path(), &mut errors);
+
+    assert!(errors.is_empty(), "legacy manifest errors: {errors:?}");
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(discovered[0].0, extension_dir);
+    assert_eq!(discovered[0].1.name, "legacy-compatible");
+    assert_eq!(discovered[0].1.command, ["legacy-sidecar"]);
 }

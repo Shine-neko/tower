@@ -173,7 +173,10 @@ impl RawAstChild {
         self.write_frame(serde_json::json!({
             "jsonrpc": "2.0",
             "id": read_file["id"].clone(),
-            "result": std::str::from_utf8(content).expect("test content is UTF-8")
+            "result": {
+                "status": "ok",
+                "content": std::str::from_utf8(content).expect("test content is UTF-8")
+            }
         }));
         let response = self.read_frame();
         assert_eq!(response["id"], request_id, "planner must not log normally");
@@ -196,6 +199,34 @@ impl RawAstChild {
                 }
             }
         }));
+    }
+
+    fn shutdown(&mut self, request_id: u64) {
+        self.write_frame(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "shutdown"
+        }));
+        let persist = self.read_frame();
+        assert_eq!(persist["method"], "index/put");
+        self.write_frame(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": persist["id"].clone(),
+            "result": true
+        }));
+        let response = self.read_frame();
+        assert_eq!(
+            response,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": {"type": "Ack"}
+            })
+        );
+        assert!(
+            self.child.wait().expect("wait for AST shutdown").success(),
+            "AST sidecar must exit cleanly after shutdown"
+        );
     }
 }
 
@@ -972,10 +1003,10 @@ fn safe_delete_declaration_invalid_source_span_returns_invalid_declaration_witho
         "error": { "code": -32603, "message": fault }
     }));
     let log = faulting_child.read_frame();
-    assert_eq!(log["method"], "log");
+    assert_eq!(log["method"], "host/log");
     assert_eq!(
-        log["params"]["msg"],
-        "safe-delete declaration planning failed"
+        log["params"]["msg"], "safe-delete declaration planning failed",
+        "unexpected sanitized log frame: {log}"
     );
     let log_json = log.to_string();
     for secret in [SECRET_SOURCE, SECRET_PATH, SECRET_HASH, BACKEND_DETAIL] {
@@ -991,8 +1022,9 @@ fn safe_delete_declaration_invalid_source_span_returns_invalid_declaration_witho
     }));
     let terminal = faulting_child.read_frame();
     assert_eq!(terminal["id"], 2);
+    assert_eq!(terminal["error"]["code"], -32_000);
     assert_eq!(
-        terminal["result"]["data"]["message"],
+        terminal["error"]["message"],
         "safe-delete declaration planning failed"
     );
     let terminal_json = terminal.to_string();
@@ -1140,6 +1172,7 @@ fn t016_runtime_init_advertises_bare_ast_write_tools_and_request_apply_edits() {
     runtime_tools.retain(|tool| tool.name != "_tower_catch_up_fence");
     runtime_tools.sort_by(|a, b| a.name.cmp(&b.name));
     let mut manifest_tools = static_manifest.tools;
+    manifest_tools.retain(|tool| tool.name != "_tower_catch_up_fence");
     manifest_tools.sort_by(|a, b| a.name.cmp(&b.name));
     assert!(
         runtime_tools
@@ -1756,15 +1789,78 @@ fn ast_public_event_uses_unlimited_host_budget() {
             path: "src/lib.rs".to_owned(),
         })
         .expect("AST fileIndexed must complete without a host request deadline");
-    let result = adapter
-        .call_tool(
-            "search_symbols",
+    let ext_registry = Arc::new(std::sync::RwLock::new(ExtensionRegistry::new()));
+    ext_registry
+        .write()
+        .expect("extension registry lock")
+        .register(adapter)
+        .expect("register event-seeded AST extension");
+    let mut merged = ExtensionMergedRegistry::new(empty_engine_state(), ext_registry);
+    let result = merged
+        .call(
+            "tower_ast_search_symbols",
             serde_json::json!({"name": "make_counter"}),
             &core_engine::domain::NeverCancelled,
         )
-        .expect("search must order after fileIndexed processing");
-    assert!(result.to_string().contains("make_counter"));
-    adapter.shutdown();
+        .expect("public search must order after fileIndexed processing");
+    let matches = result["matches"]
+        .as_array()
+        .expect("search result must contain a matches array");
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0]["path"], "src/lib.rs");
+    assert_eq!(matches[0]["name"], "make_counter");
+    assert_eq!(matches[0]["kind"], "function");
+    drop(merged);
+
+    let mut child = RawAstChild::spawn();
+    child.initialize();
+    child.write_frame(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "deliverEvent",
+        "params": Event::FileIndexed {
+            file_id: 1,
+            path: "src/lib.rs".to_owned(),
+        }
+    }));
+    let read_file = child.read_frame();
+    assert_eq!(read_file["method"], "workspace/readFile");
+    child.write_frame(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "invokeTool",
+        "params": {
+            "name": "search_symbols",
+            "params": {"name": "make_counter"}
+        }
+    }));
+    child.write_frame(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": read_file["id"].clone(),
+        "result": {
+            "status": "ok",
+            "content": std::str::from_utf8(RUST_SOURCE).expect("AST fixture must be UTF-8")
+        }
+    }));
+
+    let event_response = child.read_frame();
+    assert_eq!(event_response["id"], 2);
+    assert_eq!(event_response["result"]["type"], "Ack");
+    let queued_search = child.read_frame();
+    assert_eq!(queued_search["id"], 3);
+    assert_eq!(
+        queued_search["result"]["data"]["matches"][0]["path"],
+        "src/lib.rs"
+    );
+    assert_eq!(
+        queued_search["result"]["data"]["matches"][0]["name"],
+        "make_counter"
+    );
+    assert_eq!(
+        queued_search["result"]["data"]["matches"][0]["kind"],
+        "function"
+    );
+    child.shutdown(4);
 }
 
 /// AC2: fileChanged event triggers reparse; subsequent find_symbols reflects
@@ -2369,7 +2465,7 @@ fn reg_spawn_then_immediate_tool_call_never_deadlocks() {
         let deps = make_deps(InMemoryFs::new());
 
         let mut adapter = SidecarHostAdapter::spawn(manifest, deps, TEST_TIMEOUT, None)
-            .unwrap_or_else(|e| panic!("iteration {iteration}: spawn must succeed, got: {e:?}"));
+            .expect("parallel AST spawn must succeed");
 
         // Call a zero-I/O tool (search_symbols with empty index) immediately after
         // spawn, without any yield/sleep, to maximise scheduling interleave.

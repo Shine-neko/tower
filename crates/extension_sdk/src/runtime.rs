@@ -1,4 +1,4 @@
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 
 use extension_protocol::{InitParams, PROTOCOL_VERSION, ProtocolError, Request, Response};
@@ -71,17 +71,29 @@ pub enum RunError {
 /// }
 /// ```
 pub fn run<P: Plugin>(plugin: P) -> Result<(), RunError> {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
+    run_with_io(plugin, StdinLines(io::stdin()), io::stdout())
+}
 
-    run_with_io(plugin, stdin.lock().lines(), stdout.lock())
+struct StdinLines(io::Stdin);
+
+impl Iterator for StdinLines {
+    type Item = Result<String, io::Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut line = String::new();
+        match self.0.read_line(&mut line) {
+            Ok(0) => None,
+            Ok(_) => Some(Ok(line)),
+            Err(error) => Some(Err(error)),
+        }
+    }
 }
 
 pub(crate) fn run_with_io<P, R, W>(mut plugin: P, reader: R, writer: W) -> Result<(), RunError>
 where
     P: Plugin,
-    R: Iterator<Item = Result<String, io::Error>>,
-    W: Write,
+    R: Iterator<Item = Result<String, io::Error>> + Send + 'static,
+    W: Write + Send + 'static,
 {
     run_with_io_and_response_sender(&mut plugin, reader, writer, send_response)
 }
@@ -94,8 +106,8 @@ fn run_with_io_and_response_sender<P, R, W, S>(
 ) -> Result<(), RunError>
 where
     P: Plugin,
-    R: Iterator<Item = Result<String, io::Error>>,
-    W: Write,
+    R: Iterator<Item = Result<String, io::Error>> + Send + 'static,
+    W: Write + Send + 'static,
     S: FnMut(&Arc<Mutex<W>>, &Option<Value>, &Response) -> Result<(), HarnessError>,
 {
     let descriptor =
@@ -106,40 +118,48 @@ where
         Arc::clone(&out),
         HostCallIdAllocator::new(HOST_CALL_ID_START),
     );
+    let mut active_tool_names = None;
 
     loop {
-        let frame = if let Some(frame) = context.pop_queued() {
-            frame
-        } else {
-            let Some(line) = context.next_line() else {
-                return Ok(());
-            };
-            let line = line.map_err(|source| RunError::Input { source })?;
-            let envelope = match serde_json::from_str::<Value>(&line) {
-                Ok(envelope) => envelope,
-                Err(_) => {
-                    send_fixed_error(&out, Value::Null, PARSE_ERROR, "Parse error")?;
-                    continue;
-                }
-            };
-            match validate_envelope(envelope) {
+        let frame = match context.next_input() {
+            crate::context::RuntimeInput::End => return Ok(()),
+            crate::context::RuntimeInput::Input(source) => {
+                return Err(RunError::Input { source });
+            }
+            crate::context::RuntimeInput::ParseError => {
+                send_fixed_error(&out, Value::Null, PARSE_ERROR, "Parse error")?;
+                continue;
+            }
+            crate::context::RuntimeInput::Envelope(envelope)
+                if envelope.get("method").is_none()
+                    && (envelope.get("result").is_some() || envelope.get("error").is_some()) =>
+            {
+                // A response can outlive its timed-out/best-effort waiter. It
+                // has already retained FIFO position in the SDK input queue,
+                // but it is not a host request and must not receive an
+                // Invalid Request response when the main loop reaches it.
+                continue;
+            }
+            crate::context::RuntimeInput::Envelope(envelope) => match validate_envelope(envelope) {
                 Ok(frame) => frame,
                 Err(id) => {
                     send_fixed_error(&out, id, INVALID_REQUEST, "Invalid Request")?;
                     continue;
                 }
-            }
+            },
         };
 
         if dispatch_frame(
             plugin,
             &descriptor,
+            &mut active_tool_names,
             &mut context,
             &out,
             frame,
             &mut send_response,
         )? == LoopControl::Stop
         {
+            context.close();
             flush_output(&out)?;
             return Ok(());
         }
@@ -210,18 +230,18 @@ fn valid_request_id(id: &Value) -> bool {
     matches!(id, Value::Null | Value::String(_) | Value::Number(_))
 }
 
-fn dispatch_frame<P, R, W, S>(
+fn dispatch_frame<P, W, S>(
     plugin: &mut P,
     descriptor: &PluginDescriptor,
-    context: &mut crate::context::RuntimeContext<R, W>,
+    active_tool_names: &mut Option<Vec<String>>,
+    context: &mut crate::context::RuntimeContext<W>,
     out: &Arc<Mutex<W>>,
     frame: QueuedFrame,
     send_response: &mut S,
 ) -> Result<LoopControl, RunError>
 where
     P: Plugin,
-    R: Iterator<Item = Result<String, io::Error>>,
-    W: Write,
+    W: Write + Send + 'static,
     S: FnMut(&Arc<Mutex<W>>, &Option<Value>, &Response) -> Result<(), HarnessError>,
 {
     let (id, method, params) = match frame {
@@ -255,18 +275,25 @@ where
                 send_request_error(out, &id, INVALID_REQUEST, "Invalid Request")?;
                 return Ok(LoopControl::Continue);
             }
-            let result = plugin
-                .initialize(&params, context)
-                .map(|()| Response::Initialized(descriptor.init_result()));
+            let result = plugin.initialize(&params, context).map(|()| {
+                let mut init_result = descriptor.init_result();
+                if let Some(active_tools) = plugin.active_tools() {
+                    *active_tool_names =
+                        Some(active_tools.iter().map(|tool| tool.name.clone()).collect());
+                    init_result.tools = active_tools;
+                } else {
+                    *active_tool_names = None;
+                }
+                Response::Initialized(init_result)
+            });
             send_hook_result(out, &id, result, send_response)?;
             Ok(LoopControl::Continue)
         }
         Request::InvokeTool { name, params } => {
-            if !descriptor
-                .manifest()
-                .tools
-                .iter()
-                .any(|tool| tool.name == name)
+            if !descriptor.declares_tool(&name)
+                || active_tool_names
+                    .as_ref()
+                    .is_some_and(|tools| !tools.iter().any(|tool| tool == &name))
             {
                 send_request_error(out, &id, METHOD_NOT_FOUND, "Method not found")?;
                 return Ok(LoopControl::Continue);
@@ -297,19 +324,47 @@ where
 
 fn parse_request(method: &str, params: Value) -> Result<Request, RequestError> {
     match method {
-        "initialize" => serde_json::from_value::<InitParams>(params)
-            .map(Request::Initialize)
-            .map_err(|_| RequestError::InvalidParams),
+        "initialize" => {
+            let explicit_null_config = params.get("extension_config") == Some(&Value::Null);
+            serde_json::from_value::<InitParams>(params)
+                .map(|mut params| {
+                    if explicit_null_config {
+                        params.extension_config = Some(Value::Null);
+                    }
+                    Request::Initialize(params)
+                })
+                .map_err(|_| RequestError::InvalidParams)
+        }
         "invokeTool" => serde_json::from_value::<InvokeToolParams>(params)
             .map(|params| Request::InvokeTool {
                 name: params.name,
                 params: params.params,
             })
             .map_err(|_| RequestError::InvalidParams),
-        "deliverEvent" => serde_json::from_value(params)
-            .map(Request::DeliverEvent)
-            .map_err(|_| RequestError::InvalidParams),
-        "shutdown" if params.is_null() => Ok(Request::Shutdown),
+        "deliverEvent" => {
+            let mut event = params.get("data").cloned().unwrap_or(params);
+            if let Some(kind) = event.get_mut("type")
+                && let Some(legacy) = kind.as_str()
+            {
+                *kind = Value::String(
+                    match legacy {
+                        "fileIndexed" => "FileIndexed",
+                        "fileChanged" => "FileChanged",
+                        "fileDeleted" => "FileDeleted",
+                        other => other,
+                    }
+                    .to_owned(),
+                );
+            }
+            serde_json::from_value(event)
+                .map(Request::DeliverEvent)
+                .map_err(|_| RequestError::InvalidParams)
+        }
+        "shutdown"
+            if params.is_null() || params.as_object().is_some_and(serde_json::Map::is_empty) =>
+        {
+            Ok(Request::Shutdown)
+        }
         "shutdown" => Err(RequestError::InvalidParams),
         _ => Err(RequestError::MethodNotFound),
     }
@@ -410,7 +465,10 @@ fn map_harness_write_error(error: HarnessError) -> RunError {
 mod tests {
     use std::error::Error as _;
     use std::io;
+    use std::sync::mpsc::{self, Receiver, SyncSender};
     use std::sync::{Arc, Mutex};
+    use std::thread::JoinHandle;
+    use std::time::Duration;
 
     use extension_protocol::{Event, PROTOCOL_VERSION, ProtocolError};
     use serde_json::{Value, json};
@@ -456,6 +514,7 @@ required = ["read_file"]
     struct TestPlugin {
         manifest: &'static str,
         bindings: &'static [&'static str],
+        active_tools: Option<Vec<extension_protocol::ToolDecl>>,
         behavior: Behavior,
         state: Arc<Mutex<HookState>>,
         timeline: Option<Arc<Mutex<Vec<&'static str>>>>,
@@ -468,6 +527,7 @@ required = ["read_file"]
                 Self {
                     manifest: MANIFEST,
                     bindings: &["echo"],
+                    active_tools: None,
                     behavior,
                     state: Arc::clone(&state),
                     timeline: None,
@@ -480,6 +540,7 @@ required = ["read_file"]
             Self {
                 manifest: INVALID_MANIFEST,
                 bindings: &[],
+                active_tools: None,
                 behavior: Behavior::Echo,
                 state: Arc::new(Mutex::new(HookState::default())),
                 timeline: None,
@@ -488,6 +549,11 @@ required = ["read_file"]
 
         fn with_timeline(mut self, timeline: Arc<Mutex<Vec<&'static str>>>) -> Self {
             self.timeline = Some(timeline);
+            self
+        }
+
+        fn with_active_tools(mut self, active_tools: Vec<extension_protocol::ToolDecl>) -> Self {
+            self.active_tools = Some(active_tools);
             self
         }
 
@@ -505,6 +571,10 @@ required = ["read_file"]
 
         fn tool_bindings(&self) -> &'static [&'static str] {
             self.bindings
+        }
+
+        fn active_tools(&self) -> Option<Vec<extension_protocol::ToolDecl>> {
+            self.active_tools.clone()
         }
 
         fn initialize(
@@ -1072,6 +1142,33 @@ required = ["read_file"]
     }
 
     #[test]
+    fn inactive_tool_returns_method_not_found() {
+        let (plugin, state) = TestPlugin::new(Behavior::Echo);
+        let plugin = plugin.with_active_tools(Vec::new());
+        let input = vec![
+            line(initialize(json!(1), PROTOCOL_VERSION)),
+            line(invoke(json!(2), "echo", json!({"secret": "marker"}))),
+            line(shutdown(json!(3))),
+        ];
+
+        let (result, output) = run_captured(plugin, input);
+
+        assert!(result.is_ok());
+        let mut initialized_without_tools = initialized(json!(1));
+        initialized_without_tools["result"]["data"]["tools"] = json!([]);
+        assert_eq!(
+            output.envelopes(),
+            vec![
+                initialized_without_tools,
+                protocol_error(json!(2), -32_601, "Method not found"),
+                ack(json!(3))
+            ]
+        );
+        assert!(!output.text().contains("marker"));
+        assert!(state.lock().unwrap().invoked.is_empty());
+    }
+
+    #[test]
     fn malformed_tool_params_return_invalid_params() {
         let (plugin, state) = TestPlugin::new(Behavior::Echo);
         let input = vec![
@@ -1400,6 +1497,330 @@ required = ["read_file"]
         assert_eq!(
             *timeline.lock().unwrap(),
             ["initialize:start", "initialize:done", "shutdown"]
+        );
+    }
+
+    struct InteractiveReader {
+        input: Receiver<String>,
+    }
+
+    impl Iterator for InteractiveReader {
+        type Item = Result<String, io::Error>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            match self.input.recv_timeout(Duration::from_secs(2)) {
+                Ok(line) => Some(Ok(line)),
+                Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                Err(mpsc::RecvTimeoutError::Timeout) => Some(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "test input deadline elapsed",
+                ))),
+            }
+        }
+    }
+
+    struct InteractiveWriter {
+        output: SyncSender<String>,
+        buffered: Vec<u8>,
+    }
+
+    impl Write for InteractiveWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.buffered.extend_from_slice(bytes);
+            while let Some(end) = self.buffered.iter().position(|byte| *byte == b'\n') {
+                let line = self.buffered.drain(..=end).collect::<Vec<_>>();
+                let line =
+                    String::from_utf8(line[..line.len() - 1].to_vec()).map_err(io::Error::other)?;
+                self.output
+                    .send(line)
+                    .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "test output closed"))?;
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct BackgroundNotificationPlugin {
+        worker: Option<JoinHandle<Result<(), crate::HostCallError>>>,
+        result: Arc<Mutex<Option<Result<(), crate::HostCallError>>>>,
+    }
+
+    impl Plugin for BackgroundNotificationPlugin {
+        fn manifest_toml(&self) -> &'static str {
+            r#"
+name = "background_notification"
+version = "0.1.0"
+command = ["background_notification_extension"]
+
+[[tools]]
+name = "push"
+description = "Push a resource update"
+schema_json = '{"type":"object","properties":{}}'
+
+[capabilities]
+required = ["notify"]
+"#
+        }
+
+        fn tool_bindings(&self) -> &'static [&'static str] {
+            &["push"]
+        }
+
+        fn invoke_tool(
+            &mut self,
+            _name: &str,
+            _params: Value,
+            host: &mut dyn HostContext,
+        ) -> Result<Value, PluginError> {
+            let sink = host.notification_sink()?;
+            self.worker = Some(std::thread::spawn(move || {
+                sink.notify_resource_updated("file:///src/lib.rs")
+            }));
+            Ok(Value::Bool(true))
+        }
+
+        fn shutdown(&mut self, _host: &mut dyn HostContext) -> Result<(), PluginError> {
+            let result = self
+                .worker
+                .take()
+                .ok_or(PluginError::HostCall {
+                    source: crate::HostCallError::Transport,
+                })?
+                .join()
+                .map_err(|_| PluginError::HostCall {
+                    source: crate::HostCallError::Transport,
+                })?;
+            *self.result.lock().unwrap() = Some(result.clone());
+            result.map_err(PluginError::from)
+        }
+    }
+
+    struct DetachedNotificationPlugin {
+        retained_sink: Arc<Mutex<Option<crate::NotificationSink>>>,
+        result: SyncSender<Result<(), crate::HostCallError>>,
+    }
+
+    impl Plugin for DetachedNotificationPlugin {
+        fn manifest_toml(&self) -> &'static str {
+            r#"
+name = "detached_notification"
+version = "0.1.0"
+command = ["detached_notification_extension"]
+
+[[tools]]
+name = "push"
+description = "Push a resource update"
+schema_json = '{"type":"object","properties":{}}'
+
+[capabilities]
+required = ["notify"]
+"#
+        }
+
+        fn tool_bindings(&self) -> &'static [&'static str] {
+            &["push"]
+        }
+
+        fn initialize(
+            &mut self,
+            _params: &InitParams,
+            host: &mut dyn HostContext,
+        ) -> Result<(), PluginError> {
+            *self.retained_sink.lock().unwrap() = Some(host.notification_sink()?);
+            Ok(())
+        }
+
+        fn invoke_tool(
+            &mut self,
+            _name: &str,
+            _params: Value,
+            host: &mut dyn HostContext,
+        ) -> Result<Value, PluginError> {
+            let sink = host.notification_sink()?;
+            *self.retained_sink.lock().unwrap() = Some(sink.clone());
+            let result = self.result.clone();
+            std::thread::spawn(move || {
+                let _ = result.send(sink.notify_resource_updated("file:///outstanding.rs"));
+            });
+            Ok(Value::Bool(true))
+        }
+    }
+
+    #[test]
+    fn shutdown_routes_outstanding_notification_acknowledgement_before_ack() {
+        let (input_tx, input_rx) = mpsc::sync_channel(8);
+        let (output_tx, output_rx) = mpsc::sync_channel(8);
+        let notification_result = Arc::new(Mutex::new(None));
+        let plugin = BackgroundNotificationPlugin {
+            worker: None,
+            result: Arc::clone(&notification_result),
+        };
+        let runtime = std::thread::spawn(move || {
+            run_with_io(
+                plugin,
+                InteractiveReader { input: input_rx },
+                InteractiveWriter {
+                    output: output_tx,
+                    buffered: Vec::new(),
+                },
+            )
+        });
+        let send = |value: Value| input_tx.send(value.to_string()).unwrap();
+        let receive = || {
+            serde_json::from_str::<Value>(&output_rx.recv_timeout(Duration::from_secs(2)).unwrap())
+                .unwrap()
+        };
+
+        send(initialize(json!(1), PROTOCOL_VERSION));
+        assert_eq!(
+            receive(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "type": "Initialized",
+                    "data": {
+                        "tools": [{
+                            "name": "push",
+                            "description": "Push a resource update",
+                            "schema_json": "{\"type\":\"object\",\"properties\":{}}"
+                        }],
+                        "events": [],
+                        "capabilities": ["notify"]
+                    }
+                }
+            })
+        );
+        send(invoke(json!(2), "push", json!({})));
+
+        let mut saw_tool_result = false;
+        let mut saw_notification = false;
+        while !saw_tool_result || !saw_notification {
+            let envelope = receive();
+            match envelope.get("method").and_then(Value::as_str) {
+                Some("notify/resourceUpdated") => {
+                    assert_eq!(
+                        envelope,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 10_000,
+                            "method": "notify/resourceUpdated",
+                            "params": {
+                                "type": "NotifyResourceUpdated",
+                                "uri": "file:///src/lib.rs"
+                            }
+                        })
+                    );
+                    saw_notification = true;
+                }
+                _ => {
+                    assert_eq!(envelope, tool_result(json!(2), Value::Bool(true)));
+                    saw_tool_result = true;
+                }
+            }
+        }
+
+        send(shutdown(json!(3)));
+        send(json!({"jsonrpc":"2.0","id":10_000,"result":true}));
+        assert_eq!(receive(), ack(json!(3)));
+        drop(input_tx);
+        assert!(runtime.join().unwrap().is_ok());
+        assert_eq!(*notification_result.lock().unwrap(), Some(Ok(())));
+    }
+
+    #[test]
+    fn successful_shutdown_closes_retained_sink_and_drains_waiter() {
+        let (input_tx, input_rx) = mpsc::sync_channel(8);
+        let (output_tx, output_rx) = mpsc::sync_channel(8);
+        let (result_tx, result_rx) = mpsc::sync_channel(1);
+        let retained_sink = Arc::new(Mutex::new(None));
+        let plugin = DetachedNotificationPlugin {
+            retained_sink: Arc::clone(&retained_sink),
+            result: result_tx,
+        };
+        let runtime = std::thread::spawn(move || {
+            run_with_io(
+                plugin,
+                InteractiveReader { input: input_rx },
+                InteractiveWriter {
+                    output: output_tx,
+                    buffered: Vec::new(),
+                },
+            )
+        });
+        let send = |value: Value| input_tx.send(value.to_string()).unwrap();
+        let receive = || {
+            serde_json::from_str::<Value>(&output_rx.recv_timeout(Duration::from_secs(2)).unwrap())
+                .unwrap()
+        };
+
+        send(initialize(json!(1), PROTOCOL_VERSION));
+        let _ = receive();
+        send(invoke(json!(2), "push", json!({})));
+
+        let mut saw_tool_result = false;
+        let mut saw_notification = false;
+        while !saw_tool_result || !saw_notification {
+            let envelope = receive();
+            if envelope.get("method").and_then(Value::as_str) == Some("notify/resourceUpdated") {
+                saw_notification = true;
+            } else {
+                assert_eq!(envelope, tool_result(json!(2), Value::Bool(true)));
+                saw_tool_result = true;
+            }
+        }
+
+        send(shutdown(json!(3)));
+        assert_eq!(receive(), ack(json!(3)));
+        assert!(runtime.join().unwrap().is_ok());
+        assert_eq!(
+            result_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Err(crate::HostCallError::Transport)
+        );
+
+        let sink = retained_sink.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            sink.notify_resource_updated("file:///after-shutdown.rs"),
+            Err(crate::HostCallError::Transport)
+        );
+        assert_eq!(
+            output_rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty),
+            "a retained sink must not emit after the shutdown acknowledgement"
+        );
+    }
+
+    #[test]
+    fn input_failure_closes_retained_sink() {
+        let retained_sink = Arc::new(Mutex::new(None));
+        let (result_tx, _result_rx) = mpsc::sync_channel(1);
+        let plugin = DetachedNotificationPlugin {
+            retained_sink: Arc::clone(&retained_sink),
+            result: result_tx,
+        };
+        let writer = CapturingWriter {
+            capture: Arc::new(Mutex::new(Capture::default())),
+            timeline: None,
+        };
+        let input = vec![
+            Ok(initialize(json!(1), PROTOCOL_VERSION).to_string()),
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "private input detail",
+            )),
+        ];
+
+        assert!(matches!(
+            run_with_io(plugin, input.into_iter(), writer),
+            Err(RunError::Input { .. })
+        ));
+        let sink = retained_sink.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            sink.notify_resource_updated("file:///after-input-error.rs"),
+            Err(crate::HostCallError::Transport)
         );
     }
 }

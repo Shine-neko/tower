@@ -12,7 +12,7 @@ path = "src/lib.rs"
 
 [dependencies]
 extension_protocol = { path = "../../crates/extension_protocol" }
-extension_sidecar_harness = { path = "../../crates/extension_sidecar_harness" }
+extension_sdk = { path = "../../crates/extension_sdk" }
 reqwest = { version = "0.13.1", default-features = false, features = ["json", "rustls"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -21,7 +21,6 @@ sha2 = "0.11.0"
 tokio = { version = "1.48.0", features = ["rt", "time"] }
 
 [dev-dependencies]
-core_engine = { path = "../../crates/core_engine" }
 tempfile = "3"
 tokio = { version = "1.48.0", features = ["rt", "time"] }
 toml = "1.1.2"
