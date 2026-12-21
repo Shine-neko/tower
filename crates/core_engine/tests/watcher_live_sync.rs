@@ -478,3 +478,96 @@ fn live_sync_coalesces_queued_modifications_of_a_file_written_in_chunks() {
         "{processed} of {received} received events for one file were processed"
     );
 }
+
+/// Wait until the indexed record of `rel_path` has the size of `content`.
+/// Callers use contents of distinct lengths, so the size tells them apart.
+#[cfg(target_os = "linux")]
+fn wait_for_indexed_content(
+    workspace: &RwLock<ProjectWorkspace>,
+    rel_path: &str,
+    content: &[u8],
+) -> bool {
+    use core_engine::domain::RelativePath;
+
+    let expected = Some(content.len() as u64);
+    wait_until(DEADLINE, INTERVAL, || {
+        let workspace = workspace.read().unwrap();
+        workspace
+            .get_by_path(&RelativePath::new(rel_path))
+            .and_then(|id| workspace.get(id).ok())
+            .map(|file| file.size)
+            == expected
+    })
+}
+
+/// Editors save atomically: they write a temporary file and rename it over the
+/// tracked one. The replaced file must be re-indexed with its new content.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_sync_reindexes_a_file_replaced_by_a_rename_from_the_same_directory() {
+    use std::fs;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (storage, workspace, index) = SledStorageAdapter::open(&root.join(".tower/db")).unwrap();
+    let workspace = Arc::new(RwLock::new(workspace));
+    let _watcher = start_watcher(
+        root.into(),
+        workspace.clone(),
+        Arc::new(RwLock::new(index)),
+        storage,
+    );
+
+    fs::write(root.join("module.rs"), b"fn before() {}").unwrap();
+    assert!(wait_for_indexed_content(
+        &workspace,
+        "module.rs",
+        b"fn before() {}"
+    ));
+
+    fs::write(root.join(".module.rs.swp"), b"fn after_the_save() {}").unwrap();
+    fs::rename(root.join(".module.rs.swp"), root.join("module.rs")).unwrap();
+
+    assert!(
+        wait_for_indexed_content(&workspace, "module.rs", b"fn after_the_save() {}"),
+        "module.rs must be re-indexed with the content renamed over it"
+    );
+}
+
+/// Some tools write the temporary file outside the watched tree. The watcher
+/// then only sees the destination of the rename, reported as a create of a
+/// path it already tracks.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_sync_reindexes_a_file_replaced_by_a_rename_from_outside_the_workspace() {
+    use std::fs;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let (storage, workspace, index) = SledStorageAdapter::open(&root.join(".tower/db")).unwrap();
+    let workspace = Arc::new(RwLock::new(workspace));
+    let _watcher = start_watcher(
+        root.clone(),
+        workspace.clone(),
+        Arc::new(RwLock::new(index)),
+        storage,
+    );
+
+    fs::write(root.join("module.rs"), b"fn before() {}").unwrap();
+    assert!(wait_for_indexed_content(
+        &workspace,
+        "module.rs",
+        b"fn before() {}"
+    ));
+
+    fs::write(outside.join("module.rs"), b"fn after_the_save() {}").unwrap();
+    fs::rename(outside.join("module.rs"), root.join("module.rs")).unwrap();
+
+    assert!(
+        wait_for_indexed_content(&workspace, "module.rs", b"fn after_the_save() {}"),
+        "module.rs must be re-indexed with the content renamed over it"
+    );
+}

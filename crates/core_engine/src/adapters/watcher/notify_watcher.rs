@@ -928,10 +928,15 @@ mod tests {
                 workspace
                     .update(
                         source_id,
+                        // Indexed records carry their content hash, which
+                        // lets the watcher recognise the rename echo as
+                        // unchanged content.
                         FileMetadata {
                             size: disk_metadata.len(),
                             modified,
-                            content_hash: None,
+                            content_hash: Some(crate::adapters::fs::scan::content_hash_of(
+                                b"before rename",
+                            )),
                         },
                     )
                     .expect("native commit records destination metadata");
@@ -1191,7 +1196,11 @@ mod tests {
                             .unwrap()
                             .as_secs(),
                     ),
-                    content_hash: None,
+                    // Indexed records carry their content hash, which lets the
+                    // watcher recognise the rename echo as unchanged content.
+                    content_hash: Some(crate::adapters::fs::scan::content_hash_of(
+                        b"native rename",
+                    )),
                 },
             )
             .unwrap();

@@ -977,16 +977,23 @@ impl RoutedMcpSession {
         )
         .await
         .map_err(|error| format!("write {name} request: {error}"))?;
-        let line = tokio::time::timeout(
-            response_timeout,
-            read_line_capped(&mut self.connection, 1 << 20),
-        )
-        .await
-        .map_err(|_| format!("{name} response exceeded {response_timeout:?}"))?
-        .map_err(|error| format!("read {name} response: {error}"))?
-        .ok_or_else(|| format!("daemon closed MCP connection during {name}"))?;
-        let response: Value = serde_json::from_str(&line)
-            .map_err(|error| format!("parse {name} response: {error}; raw={line}"))?;
+        let deadline = tokio::time::Instant::now() + response_timeout;
+        let response = loop {
+            let line =
+                tokio::time::timeout_at(deadline, read_line_capped(&mut self.connection, 1 << 20))
+                    .await
+                    .map_err(|_| format!("{name} response exceeded {response_timeout:?}"))?
+                    .map_err(|error| format!("read {name} response: {error}"))?
+                    .ok_or_else(|| format!("daemon closed MCP connection during {name}"))?;
+            let frame: Value = serde_json::from_str(&line)
+                .map_err(|error| format!("parse {name} response: {error}; raw={line}"))?;
+            // Server notifications (e.g. tools/list_changed once an extension
+            // is ready) can arrive between a request and its response.
+            if frame.get("id").is_none() && frame.get("method").is_some() {
+                continue;
+            }
+            break frame;
+        };
         if response["id"] != id {
             return Err(format!(
                 "{name} response id mismatch: expected {id}, got {response}"
@@ -1114,6 +1121,70 @@ fn shutdown_and_reap(guard: &mut ProductionDaemonGuard) {
     assert!(output.status.success(), "shutdown failed: {output:?}");
     let status = guard.wait_and_disarm();
     assert!(status.success(), "daemon exited unsuccessfully: {status}");
+}
+
+/// Poll `tool` until its response mentions `marker`, within the watcher's
+/// normal latency. Returns the last response when the deadline expires.
+#[cfg(target_os = "linux")]
+async fn await_tool_mentions(
+    session: &mut RoutedMcpSession,
+    tool: &str,
+    arguments: Value,
+    marker: &str,
+) -> Result<Value, Value> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let response = session.call(tool, arguments.clone()).await;
+        if response.to_string().contains(marker) {
+            return Ok(response);
+        }
+        if Instant::now() >= deadline {
+            return Err(response);
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Editors save atomically: they write a temporary file and rename it over the
+/// tracked one. The extensions must hear about the new content: the AST symbol
+/// index (fed only by file events, unlike the outline, which reads the file on
+/// demand) must list the saved symbols without a daemon restart.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_file_replaced_by_a_rename_is_reindexed_by_extensions() {
+    let binary = selected_production_binary();
+    let workspace = tempdir().unwrap();
+    fs::create_dir_all(workspace.path().join("src")).unwrap();
+    let file = workspace.path().join("src/lib.rs");
+    fs::write(&file, "pub fn before_the_save() {}\n").unwrap();
+    install_ast_extension(workspace.path());
+
+    let mut daemon = spawn_routing_daemon(&binary, workspace.path());
+    let mut session = RoutedMcpSession::connect(workspace.path()).await;
+    await_tool_mentions(
+        &mut session,
+        "tower_ast_search_symbols",
+        json!({"query": "before_the_save"}),
+        "src/lib.rs",
+    )
+    .await
+    .unwrap_or_else(|last| panic!("the AST index never listed before_the_save: {last}"));
+
+    let temp = workspace.path().join("src/.lib.rs.swp");
+    fs::write(&temp, "pub fn after_the_save() {}\n").unwrap();
+    fs::rename(&temp, &file).unwrap();
+
+    let symbols = await_tool_mentions(
+        &mut session,
+        "tower_ast_search_symbols",
+        json!({"query": "after_the_save"}),
+        "src/lib.rs",
+    )
+    .await;
+    shutdown_and_reap(&mut daemon);
+    if let Err(last) = symbols {
+        panic!("the AST index never listed the saved symbol: {last}");
+    }
 }
 
 #[tokio::test]
