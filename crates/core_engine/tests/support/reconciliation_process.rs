@@ -68,6 +68,30 @@ fn sidecar_ownership_remains_observable_after_process_exit() {
     assert_eq!(harness.sidecar_pids, vec![pid]);
 }
 
+/// Whether no process holds the Sled database lock, probed without leaving
+/// a lock behind. Opening Sled here would take its `flock` and only release it
+/// on close; a process spawned concurrently by a sibling test inherits that
+/// descriptor until it execs, so the lock could outlive the probe and make the
+/// next generation's Sled open fail. An explicit unlock releases the lock for
+/// every inherited copy of the descriptor.
+fn sled_lock_is_free(db_dir: &Path) -> bool {
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(db_dir.join("db"))
+    {
+        Ok(file) => file,
+        // Nothing was ever opened there, so nothing can still hold it.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    if file.try_lock().is_err() {
+        return false;
+    }
+    file.unlock().expect("release Sled lock probe");
+    true
+}
+
 fn child_process_ids(parent_id: u32) -> Vec<u32> {
     // Linux attributes children to the spawning thread, which need not be
     // the daemon's main thread (extensions spawn on its preparation worker).
@@ -1017,11 +1041,7 @@ impl ReconciliationProcessHarness {
             .is_none_or(|child| child.try_wait().expect("poll daemon child").is_some());
         let socket = !socket_path(self.workspace.path()).exists();
         let ownership = matches!(probe_owner(self.workspace.path()), Ok(OwnerLiveness::Dead));
-        let sled = if child_exited {
-            sled::open(self.workspace.path().join(".tower/db")).is_ok()
-        } else {
-            false
-        };
+        let sled = child_exited && sled_lock_is_free(&self.workspace.path().join(".tower/db"));
         let watcher = self.watcher_thread.is_some()
             && self.watcher_thread.iter().all(|(process_id, thread_id)| {
                 !PathBuf::from(format!("/proc/{process_id}/task/{thread_id}")).exists()
