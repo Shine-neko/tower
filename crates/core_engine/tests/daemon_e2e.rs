@@ -4552,25 +4552,33 @@ async fn changes_during_catch_up_converge_before_ready() {
     assert!(!harness.observe_probe().await.released);
 
     // Five watcher transitions; the indexed marker fences modify before delete.
+    // Each change must reach the watcher as one transition: `fs::write`
+    // truncates before it writes, so a watcher that reads the file between
+    // the two syscalls legitimately reports an extra change for the empty
+    // intermediate content. Creates rename a complete file into place and
+    // the modify overwrites the same number of bytes in a single write.
     let workspace = harness.workspace();
-    fs::write(
-        workspace.join("watcher-live.rs"),
-        "pub fn watcher_created() {}\n",
-    )
-    .unwrap();
+    let staging = tempfile::tempdir_in(workspace.parent().expect("workspace parent"))
+        .expect("create staging directory outside the watched workspace");
+    let create_complete = |name: &str, content: &str| {
+        let staged = staging.path().join(name);
+        fs::write(&staged, content).unwrap();
+        fs::rename(&staged, workspace.join(name)).unwrap();
+    };
+    let created = "pub fn watcher_created() {}\n";
+    let changed = "pub fn watcher_changed() {}\n";
+    assert_eq!(created.len(), changed.len());
+    create_complete("watcher-live.rs", created);
     harness
         .await_indexed_path("watcher-live.rs", true, deadline)
         .await;
-    fs::write(
-        workspace.join("watcher-live.rs"),
-        "pub fn watcher_changed() {}\n",
-    )
-    .unwrap();
-    fs::write(
-        workspace.join("watcher-marker.rs"),
-        "// watcher queue marker\n",
-    )
-    .unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(workspace.join("watcher-live.rs"))
+        .unwrap()
+        .write_all(changed.as_bytes())
+        .unwrap();
+    create_complete("watcher-marker.rs", "// watcher queue marker\n");
     harness
         .await_indexed_path("watcher-marker.rs", true, deadline)
         .await;
