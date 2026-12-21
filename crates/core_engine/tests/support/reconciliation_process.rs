@@ -686,15 +686,19 @@ impl ReconciliationProcessHarness {
     fn seed_generation_workspace(&self) {
         fs::create_dir_all(self.workspace.path().join(".tower"))
             .expect("create excluded daemon state directory");
+        // The preparation budget only bounds a generation whose workspace
+        // engine never publishes; no harness test exercises that expiry (it
+        // has its own dedicated test). A tight budget would instead abort a
+        // healthy generation on a loaded machine and close the MCP session
+        // under the test, so every harness generation gets a generous one.
         fs::write(
             self.workspace.path().join(".tower/config.toml"),
             format!(
-                "[daemon]\nidle_timeout_secs = 300\nconnection_timeout_secs = 2\npreparation_timeout_secs = {}\n\
+                "[daemon]\nidle_timeout_secs = 300\nconnection_timeout_secs = 2\npreparation_timeout_secs = 30\n\
                  [extensions]\nrequest_timeout_secs = {}\n\
                  [extensions.readiness]\nslow_start = \"ast\"\n\
                  [extensions.readiness_controls]\nslow_start = [\"probe_catch_up\"]\n\
                  [extensions.initialize.slow_start]\nmode = \"{}\"\n",
-                if self.seed_ready_fixture { 1 } else { 30 },
                 self.request_timeout_secs,
                 self.configuration.as_str(),
             ),
