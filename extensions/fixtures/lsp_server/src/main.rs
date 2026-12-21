@@ -414,12 +414,14 @@ impl Server {
     }
 
     fn publish_diagnostics(&self, uri: &str, diagnostics: Value) -> io::Result<()> {
+        // Trace before sending: once the host has the publication it can
+        // answer the test, which then reads a trace that must already hold it.
+        self.trace("published", json!({"uri": uri}))?;
         wire::send(&json!({
             "jsonrpc": "2.0",
             "method": "textDocument/publishDiagnostics",
             "params": {"uri": uri, "diagnostics": diagnostics},
-        }))?;
-        self.trace("published", json!({"uri": uri}))
+        }))
     }
 
     fn publish_quiescent(&self) -> io::Result<()> {
@@ -657,17 +659,18 @@ impl Server {
                     json!({"uri": uri, "requestId": id}),
                 )?;
                 match self.diagnostics_mode {
+                    // Responses are traced before they are sent, like publications.
                     Some(DiagnosticsMode::PullFull) => {
+                        self.trace("diagnosticResponse", json!({"uri": uri, "requestId": id}))?;
                         wire::reply(
                             id,
                             json!({"kind": "full", "items": [Self::fixture_diagnostic(1, "fixture-syntax", "fixture-lsp", "fixture syntax error")]}),
                         )?;
-                        self.trace("diagnosticResponse", json!({"uri": uri, "requestId": id}))?;
                     }
                     Some(DiagnosticsMode::PullTimeout) => {}
                     Some(DiagnosticsMode::PullUnchanged) => {
-                        wire::reply(id, json!({"kind": "unchanged", "resultId": "ungrounded"}))?;
                         self.trace("diagnosticResponse", json!({"uri": uri, "requestId": id}))?;
+                        wire::reply(id, json!({"kind": "unchanged", "resultId": "ungrounded"}))?;
                     }
                     _ => wire::error(id, -32601, "diagnostics unavailable")?,
                 }
