@@ -42,6 +42,8 @@ use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::Parser;
 use core_engine::adapters::cli::extension::{
@@ -50,12 +52,16 @@ use core_engine::adapters::cli::extension::{
     new_request, scaffold_extension,
 };
 use core_engine::adapters::cli::{
-    Cli, Command, resolve_extensions_dir_arg, resolve_workspace_root,
+    Cli, Command, resolve_extensions_dir_arg, resolve_workspace_root, validate_watch_extension_args,
 };
 use core_engine::adapters::config;
 use core_engine::adapters::extension::ExternalPackageError;
 use core_engine::adapters::extension::discovery::{
     Shadow, decide_shadowing, global_extensions_dir, resolve_extension_dirs,
+};
+use core_engine::adapters::extension_watch::{
+    ExtensionWatchAdapter, ForegroundWatchStatusSink, SessionClock, StagedInstallationAdapter,
+    SupervisedBuildAdapter, WatchInputAdapter, WorkspaceDaemonAdapter, run_watch_extension,
 };
 use core_engine::adapters::fs::scan::{init_towerignore, warn_if_towerignore_absent};
 use core_engine::adapters::instructions::catalog::{
@@ -66,14 +72,19 @@ use core_engine::adapters::instructions::fs::{
 };
 use core_engine::adapters::instructions::{SyncAction, select_instruction_target};
 use core_engine::adapters::mcp::native_tools::NativeToolRegistry;
+use core_engine::domain::CancellationSignal;
 use extension_protocol::ExtensionManifest;
 use extension_protocol::manifest::Activation;
 
 fn main() {
     let cli = Cli::parse();
     let result = match cli.command.unwrap_or(Command::Mcp) {
-        Command::Extension(args) => {
-            let outcome = run_extension_command(&args.command, &ProductionExtensionOperations);
+        Command::Extension(args) => run_extension_command(
+            args.command,
+            &cli.global_opts,
+            &ProductionExtensionOperations,
+        )
+        .map(|outcome| {
             if !outcome.stdout.is_empty() {
                 print!("{}", outcome.stdout);
             }
@@ -83,8 +94,7 @@ fn main() {
             if outcome.exit_code != 0 {
                 std::process::exit(outcome.exit_code);
             }
-            Ok(())
-        }
+        }),
         Command::Init { sync_instructions } => run_init(&cli.global_opts, sync_instructions),
         Command::Mcp => core_engine::adapters::daemon::client::run_mcp_client(&cli.global_opts),
         Command::Daemon { detach } => {
@@ -145,6 +155,73 @@ fn main() {
     }
 }
 
+#[derive(Default)]
+struct WatchCancellation {
+    cancelled: AtomicBool,
+}
+
+impl CancellationSignal for WatchCancellation {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+fn run_watch_extension_command(
+    global_opts: &core_engine::adapters::cli::GlobalOpts,
+    args: core_engine::adapters::cli::WatchExtensionArgs,
+) -> Result<(), String> {
+    let command = validate_watch_extension_args(global_opts, args)
+        .map_err(|_| "invalid extension watch input; inspect paths and arguments".to_owned())?;
+    let policy = config::load(&command.workspace_root)
+        .map_err(|_| {
+            "invalid Tower configuration; inspect configuration files and retry".to_owned()
+        })?
+        .extension_watch;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "could not start the extension watch runtime".to_owned())?;
+    let runtime_handle = runtime.handle().clone();
+    let cancellation = Arc::new(WatchCancellation::default());
+    let signal = Arc::clone(&cancellation);
+    runtime.spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            signal.cancelled.store(true, Ordering::Release);
+        }
+    });
+    let extensions_dir = global_opts.extensions_dir.clone();
+    runtime
+        .block_on(async move {
+            tokio::task::spawn_blocking(move || {
+                let clock = SessionClock::new();
+                let watcher = WatchInputAdapter::new(&command);
+                let builder = SupervisedBuildAdapter::new(&command);
+                let installation = StagedInstallationAdapter::new(command.workspace_root.clone());
+                let daemon = WorkspaceDaemonAdapter::new(
+                    runtime_handle,
+                    command.workspace_root.clone(),
+                    extensions_dir,
+                    clock.clone(),
+                );
+                let mut adapter =
+                    ExtensionWatchAdapter::new(watcher, builder, installation, daemon, clock);
+                let mut status = ForegroundWatchStatusSink::new(std::io::stderr());
+                run_watch_extension(
+                    &mut adapter,
+                    command,
+                    policy,
+                    cancellation.as_ref(),
+                    &mut status,
+                )
+                .map(|_| ())
+                .map_err(|_| ())
+            })
+            .await
+        })
+        .map_err(|_| "extension watch worker terminated unexpectedly".to_owned())?
+        .map_err(|_| "extension watch terminated with a component failure".to_owned())
+}
+
 trait ExtensionOperations {
     fn scaffold(&self, args: &NewArgs) -> Result<ScaffoldOutcome, ScaffoldError>;
     fn check(&self, args: &CheckArgs) -> Result<CheckOutcome, CheckError>;
@@ -158,14 +235,23 @@ struct ExtensionProcessOutcome {
 }
 
 fn run_extension_command(
-    command: &ExtensionCommand,
+    command: ExtensionCommand,
+    global_opts: &core_engine::adapters::cli::GlobalOpts,
     operations: &dyn ExtensionOperations,
-) -> ExtensionProcessOutcome {
-    match command {
-        ExtensionCommand::New(args) => run_extension_new(args, operations),
-        ExtensionCommand::Check(args) => run_extension_check(args, operations),
-        ExtensionCommand::Link(args) => run_extension_link(args, operations),
-    }
+) -> Result<ExtensionProcessOutcome, String> {
+    Ok(match command {
+        ExtensionCommand::New(args) => run_extension_new(&args, operations),
+        ExtensionCommand::Check(args) => run_extension_check(&args, operations),
+        ExtensionCommand::Link(args) => run_extension_link(&args, operations),
+        ExtensionCommand::Watch(args) => {
+            run_watch_extension_command(global_opts, args)?;
+            ExtensionProcessOutcome {
+                exit_code: 0,
+                stdout: "",
+                stderr: "",
+            }
+        }
+    })
 }
 
 fn run_extension_new(
@@ -812,13 +898,24 @@ mod tests {
         assert_eq!(outcome.stderr, stderr);
     }
 
+    fn run_test_extension_command(
+        command: ExtensionCommand,
+        operations: &FakeExtensionOperations,
+    ) -> ExtensionProcessOutcome {
+        let opts = core_engine::adapters::cli::GlobalOpts {
+            workspace_dir: None,
+            extensions_dir: None,
+        };
+        run_extension_command(command, &opts, operations).unwrap()
+    }
+
     fn assert_extension_failure(
         command: ExtensionCommand,
         operations: &FakeExtensionOperations,
         expected_stderr: &'static str,
         sentinels: &[&str],
     ) {
-        let outcome = run_extension_command(&command, operations);
+        let outcome = run_test_extension_command(command, operations);
         assert_extension_outcome(outcome, 1, "", expected_stderr);
         for sentinel in sentinels {
             assert!(!expected_stderr.contains(sentinel));
@@ -952,27 +1049,27 @@ mod tests {
         );
 
         assert_extension_outcome(
-            run_extension_command(&ExtensionCommand::New(new_args.clone()), &operations),
+            run_test_extension_command(ExtensionCommand::New(new_args.clone()), &operations),
             0,
             "tower: extension project created\n\nRun these commands in the new project directory:\n  cargo build\n  tower extension check .\n",
             "",
         );
         assert_extension_outcome(
-            run_extension_command(&ExtensionCommand::Check(check_args.clone()), &operations),
+            run_test_extension_command(ExtensionCommand::Check(check_args.clone()), &operations),
             0,
             "tower: extension package is valid\n",
             "",
         );
         for args in [&unchanged_args, &committed_args] {
             assert_extension_outcome(
-                run_extension_command(&ExtensionCommand::Link(args.clone()), &operations),
+                run_test_extension_command(ExtensionCommand::Link(args.clone()), &operations),
                 0,
                 "tower: extension linked; restart the workspace daemon to apply changes\n",
                 "",
             );
         }
         assert_extension_outcome(
-            run_extension_command(&ExtensionCommand::Link(warning_args.clone()), &operations),
+            run_test_extension_command(ExtensionCommand::Link(warning_args.clone()), &operations),
             0,
             "tower: extension linked; restart the workspace daemon to apply changes\n",
             "tower: warning — extension link committed but parent-directory durability could not be confirmed\n",

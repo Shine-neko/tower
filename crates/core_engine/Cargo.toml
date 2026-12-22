@@ -103,7 +103,7 @@ url = "2.5.8"
 # locate the global extensions dir. Domain stays untouched.
 directories = "6"
 rmcp = { version = "3.9.0", features = ["server", "client", "transport-io"] }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "net", "time", "sync"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "net", "time", "sync", "signal"] }
 # clap (derive) for the binary CLI surface: subcommands + --version/--help.
 # MIT/Apache-2.0; covered by deny.toml allow-list.
 clap = { version = "4", features = ["derive"] }

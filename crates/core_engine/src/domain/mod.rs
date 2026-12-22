@@ -10,6 +10,7 @@ pub mod error;
 /// `ExtensionHostPort` (spec 22). Stores `ExtensionInstance` trait objects,
 /// fans out workspace events, routes tool calls, and enforces quarantine policy.
 pub mod extension_host;
+pub mod extension_watch;
 pub mod file_id;
 pub mod grep;
 pub mod index;

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use extension_protocol::ToolDecl;
 
@@ -12,11 +12,33 @@ pub(crate) struct ExtensionToolCandidate {
     pub eligible: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PublicToolProjection {
+    pub tools: Vec<ToolDesc>,
+    pub published_by_extension: BTreeMap<String, BTreeSet<String>>,
+}
+
 pub(crate) fn project_public_tools(
     native: Vec<ToolDesc>,
-    mut extensions: Vec<ExtensionToolCandidate>,
+    extensions: Vec<ExtensionToolCandidate>,
 ) -> Vec<ToolDesc> {
+    let providers = extensions
+        .iter()
+        .map(|candidate| candidate.extension_id.clone())
+        .collect::<Vec<_>>();
+    project_public_tool_projection(native, extensions, providers).tools
+}
+
+pub(crate) fn project_public_tool_projection(
+    native: Vec<ToolDesc>,
+    mut extensions: Vec<ExtensionToolCandidate>,
+    providers: impl IntoIterator<Item = ExtensionId>,
+) -> PublicToolProjection {
     let mut published_names = HashSet::new();
+    let mut published_by_extension = providers
+        .into_iter()
+        .map(|provider| (provider.as_str().to_owned(), BTreeSet::new()))
+        .collect::<BTreeMap<_, _>>();
     let mut tools = native
         .into_iter()
         .filter(|tool| published_names.insert(tool.name.clone()))
@@ -38,6 +60,11 @@ pub(crate) fn project_public_tools(
             continue;
         }
 
+        published_by_extension
+            .entry(candidate.extension_id.as_str().to_owned())
+            .or_default()
+            .insert(public_name.clone());
+
         tools.push(ToolDesc {
             name: public_name,
             description: candidate.declaration.description,
@@ -47,7 +74,10 @@ pub(crate) fn project_public_tools(
     }
 
     tools.sort_by(|left, right| left.name.cmp(&right.name));
-    tools
+    PublicToolProjection {
+        tools,
+        published_by_extension,
+    }
 }
 
 pub(crate) fn public_extension_tool_name(extension: &str, tool: &str) -> String {
@@ -65,10 +95,12 @@ pub(super) fn owns_shortened_public_name(extension: &str, tool: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
     use extension_protocol::ToolDecl;
     use serde_json::json;
 
-    use super::{ExtensionToolCandidate, project_public_tools};
+    use super::{ExtensionToolCandidate, project_public_tool_projection, project_public_tools};
     use crate::adapters::mcp::types::ToolDesc;
     use crate::domain::extension_host::ExtensionId;
 
@@ -201,6 +233,56 @@ mod tests {
                 },
                 native_last,
             ]
+        );
+    }
+
+    #[test]
+    fn public_tool_projection_attributes_only_winners_and_keeps_empty_providers() {
+        let projection = project_public_tool_projection(
+            vec![ToolDesc {
+                name: "tower_native_collision".to_owned(),
+                description: "native winner".to_owned(),
+                input_schema: json!({}),
+            }],
+            vec![
+                candidate("empty", "hidden", "hidden", "{}", false),
+                candidate("ast", "outline", "outline", "{}", true),
+                candidate("native", "collision", "loser", "{}", true),
+                candidate(
+                    "semantic_context",
+                    "semantic_search",
+                    "short winner",
+                    "{}",
+                    true,
+                ),
+                candidate("semantic", "search", "long loser", "{}", true),
+            ],
+            [
+                ExtensionId::new("empty"),
+                ExtensionId::new("ast"),
+                ExtensionId::new("native"),
+                ExtensionId::new("semantic_context"),
+                ExtensionId::new("semantic"),
+                ExtensionId::new("zero_tools"),
+            ],
+        );
+
+        assert_eq!(
+            projection.published_by_extension,
+            BTreeMap::from([
+                (
+                    "ast".to_owned(),
+                    BTreeSet::from(["tower_ast_outline".to_owned()]),
+                ),
+                ("empty".to_owned(), BTreeSet::new()),
+                ("native".to_owned(), BTreeSet::new()),
+                ("semantic".to_owned(), BTreeSet::new()),
+                (
+                    "semantic_context".to_owned(),
+                    BTreeSet::from(["tower_semantic_search".to_owned()]),
+                ),
+                ("zero_tools".to_owned(), BTreeSet::new()),
+            ])
         );
     }
 }

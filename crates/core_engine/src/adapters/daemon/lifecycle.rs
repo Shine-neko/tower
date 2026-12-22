@@ -105,6 +105,7 @@ impl<'de> Deserialize<'de> for ExtensionReadiness {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ReadinessSnapshot {
     pub generation: u64,
+    pub active_dispatches: usize,
     pub lifecycle: DaemonLifecycle,
     pub workspace: CapabilityReadiness,
     pub ast: CapabilityReadiness,
@@ -194,6 +195,7 @@ impl ReadinessController {
                 state: Mutex::new(ControllerState {
                     snapshot: ReadinessSnapshot {
                         generation,
+                        active_dispatches: 0,
                         lifecycle: DaemonLifecycle::Starting { phase: initial },
                         workspace: CapabilityReadiness::Preparing { phase: initial },
                         ast: CapabilityReadiness::Preparing { phase: initial },
@@ -272,7 +274,7 @@ impl ReadinessController {
             self.shared.changed.notify_all();
             self.shared.async_changed.send_replace(());
         }
-        Ok(state.snapshot.clone())
+        Ok(materialize_snapshot(&state))
     }
 
     pub(crate) fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<()> {
@@ -296,7 +298,8 @@ impl ReadinessController {
     }
 
     pub fn snapshot(&self) -> ReadinessSnapshot {
-        lock_state(&self.shared.state).snapshot.clone()
+        let state = lock_state(&self.shared.state);
+        materialize_snapshot(&state)
     }
 
     pub fn transition_daemon(
@@ -305,7 +308,7 @@ impl ReadinessController {
     ) -> Result<ReadinessSnapshot, LifecycleTransitionError> {
         let mut state = lock_state(&self.shared.state);
         if lifecycle == state.snapshot.lifecycle {
-            return Ok(state.snapshot.clone());
+            return Ok(materialize_snapshot(&state));
         }
         if lifecycle == DaemonLifecycle::Ready && !ready_prerequisites(&state) {
             return Err(LifecycleTransitionError::InvalidDaemonTransition);
@@ -332,7 +335,7 @@ impl ReadinessController {
         let mut state = lock_state(&self.shared.state);
         let current = capability(&state.snapshot, dependency);
         if current == &readiness {
-            return Ok(state.snapshot.clone());
+            return Ok(materialize_snapshot(&state));
         }
         if dependency != CapabilityDependency::Workspace {
             if has_members(&state.snapshot, dependency) {
@@ -398,7 +401,7 @@ impl ReadinessController {
         let mut state = lock_state(&self.shared.state);
         loop {
             match wait_outcome(&state.snapshot, dependency) {
-                Ok(()) => return Ok(state.snapshot.clone()),
+                Ok(()) => return Ok(materialize_snapshot(&state)),
                 Err(WaitStatus::Terminal(error)) => return Err(error),
                 Err(WaitStatus::Preparing(phase)) => {
                     if let Some(end) = end {
@@ -464,7 +467,7 @@ impl ReadinessController {
             let Some((dependency, phase)) = waiting else {
                 state.in_flight += 1;
                 return Ok(DispatchPermit {
-                    snapshot: state.snapshot.clone(),
+                    snapshot: materialize_snapshot(&state),
                     shared: Arc::clone(&self.shared),
                 });
             };
@@ -544,10 +547,16 @@ fn publish(
     shared: &SharedState,
     state: &ControllerState,
 ) -> Result<ReadinessSnapshot, LifecycleTransitionError> {
-    let snapshot = state.snapshot.clone();
+    let snapshot = materialize_snapshot(state);
     shared.changed.notify_all();
     shared.async_changed.send_replace(());
     Ok(snapshot)
+}
+
+fn materialize_snapshot(state: &ControllerState) -> ReadinessSnapshot {
+    let mut snapshot = state.snapshot.clone();
+    snapshot.active_dispatches = state.in_flight;
+    snapshot
 }
 
 fn capability(
@@ -873,6 +882,7 @@ mod tests {
         let snapshot = controller.snapshot();
 
         assert_eq!(snapshot.generation, 41);
+        assert_eq!(snapshot.active_dispatches, 0);
         assert_eq!(snapshot.lifecycle, starting(INITIAL_PHASE));
         assert_eq!(snapshot.workspace, preparing(INITIAL_PHASE));
         assert_eq!(snapshot.ast, preparing(INITIAL_PHASE));
@@ -883,6 +893,7 @@ mod tests {
             serde_json::to_value(&snapshot).unwrap(),
             json!({
                 "generation": 41,
+                "active_dispatches": 0,
                 "lifecycle": {"state": "starting", "phase": "ownership_acquired"},
                 "workspace": {"state": "preparing", "phase": "ownership_acquired"},
                 "ast": {"state": "preparing", "phase": "ownership_acquired"},
@@ -1635,6 +1646,29 @@ mod tests {
         }));
         assert!(unwind.is_err());
         assert!(controller.wait_for_dispatch_drain(Duration::ZERO));
+    }
+
+    #[test]
+    fn daemon_lifecycle_snapshot_counts_active_dispatch_permits() {
+        let controller = controller_with_ready_families();
+        assert_eq!(controller.snapshot().active_dispatches, 0);
+
+        let first = controller.admit_dispatch(&[], Duration::ZERO).unwrap();
+        assert_eq!(controller.snapshot().active_dispatches, 1);
+
+        let second = controller.admit_dispatch(&[], Duration::ZERO).unwrap();
+        assert_eq!(controller.snapshot().active_dispatches, 2);
+
+        let stopping = controller
+            .transition_daemon(DaemonLifecycle::Stopping)
+            .unwrap();
+        assert_eq!(stopping.active_dispatches, 2);
+
+        drop(first);
+        assert_eq!(controller.snapshot().active_dispatches, 1);
+
+        drop(second);
+        assert_eq!(controller.snapshot().active_dispatches, 0);
     }
 
     #[test]

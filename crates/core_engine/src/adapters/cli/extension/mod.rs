@@ -35,6 +35,8 @@ pub enum ExtensionCommand {
     /// Link an external extension package to a Tower workspace.
     #[command(after_help = BUILD_HINT, override_usage = "tower extension link [OPTIONS] <PATH> --workspace-dir <PATH>")]
     Link(LinkArgs),
+    /// Watch a development extension and rebuild it from direct argv input.
+    Watch(super::WatchExtensionArgs),
 }
 
 #[derive(Args, Clone, Debug, Eq, PartialEq)]

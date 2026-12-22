@@ -7,7 +7,10 @@ use std::process::{Child, Command as ProcessCommand, Output};
 
 use clap::{CommandFactory, Parser};
 use core_engine::adapters::cli::extension::ExtensionCommand;
-use core_engine::adapters::cli::{Cli, Command, resolve_workspace_root};
+use core_engine::adapters::cli::{
+    Cli, Command, GlobalOpts, ValidatedWatchExtensionArgs, WatchExtensionArgs,
+    WatchExtensionInputError, resolve_workspace_root, validate_watch_extension_args,
+};
 use core_engine::adapters::mcp::native_tools::NativeToolRegistry;
 use extension_protocol::ExtensionManifest;
 
@@ -17,6 +20,52 @@ use process_binary::selected_binary;
 
 fn parse(args: &[&str]) -> Cli {
     Cli::try_parse_from(args).expect("args parse")
+}
+
+#[derive(Debug, Default, Eq, PartialEq)]
+struct WatchEffectProbe {
+    watcher: usize,
+    process: usize,
+    stage: usize,
+    daemon: usize,
+}
+
+fn validate_before_watch_effects(
+    opts: &GlobalOpts,
+    args: WatchExtensionArgs,
+    probe: &mut WatchEffectProbe,
+) -> Result<ValidatedWatchExtensionArgs, WatchExtensionInputError> {
+    let validated = validate_watch_extension_args(opts, args)?;
+    probe.watcher += 1;
+    probe.process += 1;
+    probe.stage += 1;
+    probe.daemon += 1;
+    Ok(validated)
+}
+
+fn watch_extension_fixture() -> (tempfile::TempDir, GlobalOpts, WatchExtensionArgs) {
+    let workspace = tempfile::tempdir().unwrap();
+    let source = workspace.path().join("extensions/formatter");
+    std::fs::create_dir_all(source.join("src")).unwrap();
+    std::fs::write(source.join("extension.toml"), "name = \"formatter\"\n").unwrap();
+    std::fs::write(source.join("src/lib.rs"), "pub fn format() {}\n").unwrap();
+    let opts = GlobalOpts {
+        workspace_dir: Some(workspace.path().to_path_buf()),
+        extensions_dir: None,
+    };
+    let args = WatchExtensionArgs {
+        extension: "formatter".to_owned(),
+        source: source.clone(),
+        artifact: workspace.path().join("target/debug/formatter_extension"),
+        watch: vec![source.join("src/lib.rs")],
+        build: vec![
+            "cargo".to_owned(),
+            "build".to_owned(),
+            "--package".to_owned(),
+            "formatter_extension".to_owned(),
+        ],
+    };
+    (workspace, opts, args)
 }
 
 fn run_init(workspace: &Path) -> Output {
@@ -269,6 +318,335 @@ fn mcp_subcommand_parses() {
 }
 
 #[test]
+fn watch_extension_command_preserves_direct_build_arguments_and_declared_inputs() {
+    let cli = parse(&[
+        "tower",
+        "--workspace-dir",
+        "workspaces/editor",
+        "extension",
+        "watch",
+        "formatter",
+        "extensions/formatter",
+        "--artifact",
+        "target/debug/formatter_extension",
+        "--watch",
+        "extensions/formatter/src",
+        "--watch",
+        "extensions/formatter/Cargo.toml",
+        "--",
+        "cargo",
+        "build",
+        "--package",
+        "formatter extension",
+    ]);
+
+    assert_eq!(
+        cli.global_opts.workspace_dir.as_deref(),
+        Some(Path::new("workspaces/editor"))
+    );
+    let Some(Command::Extension(core_engine::adapters::cli::extension::ExtensionArgs {
+        command: ExtensionCommand::Watch(args),
+    })) = cli.command
+    else {
+        panic!("extension watch command was not preserved")
+    };
+    assert_eq!(args.extension, "formatter");
+    assert_eq!(args.source, PathBuf::from("extensions/formatter"));
+    assert_eq!(
+        args.artifact,
+        PathBuf::from("target/debug/formatter_extension")
+    );
+    assert_eq!(
+        args.watch,
+        [
+            PathBuf::from("extensions/formatter/src"),
+            PathBuf::from("extensions/formatter/Cargo.toml"),
+        ]
+    );
+    assert_eq!(
+        args.build,
+        ["cargo", "build", "--package", "formatter extension"]
+    );
+}
+
+#[test]
+fn watch_extension_command_rejects_missing_inputs_before_effects() {
+    for (argv, missing) in [
+        (
+            vec![
+                "tower",
+                "extension",
+                "watch",
+                "--artifact",
+                "target/formatter",
+                "--",
+                "cargo",
+            ],
+            "<NAME>",
+        ),
+        (
+            vec![
+                "tower",
+                "extension",
+                "watch",
+                "formatter",
+                "--artifact",
+                "target/formatter",
+                "--",
+                "cargo",
+            ],
+            "<PATH>",
+        ),
+        (
+            vec![
+                "tower",
+                "extension",
+                "watch",
+                "formatter",
+                "extensions/formatter",
+                "--",
+                "cargo",
+            ],
+            "--artifact",
+        ),
+        (
+            vec![
+                "tower",
+                "extension",
+                "watch",
+                "formatter",
+                "extensions/formatter",
+                "--artifact",
+                "target/formatter",
+            ],
+            "<BUILD_ARG>",
+        ),
+    ] {
+        let error = Cli::try_parse_from(argv).expect_err("required input must be rejected");
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        assert!(error.to_string().contains(missing), "{error}");
+    }
+
+    let (_workspace, opts, valid) = watch_extension_fixture();
+    let mut probe = WatchEffectProbe::default();
+
+    let missing_workspace = GlobalOpts {
+        workspace_dir: Some(opts.workspace_dir.as_ref().unwrap().join("missing")),
+        extensions_dir: None,
+    };
+    assert_eq!(
+        validate_before_watch_effects(&missing_workspace, valid.clone(), &mut probe),
+        Err(WatchExtensionInputError::MissingWorkspace)
+    );
+
+    let mut args = valid.clone();
+    args.extension.clear();
+    assert_eq!(
+        validate_before_watch_effects(&opts, args, &mut probe),
+        Err(WatchExtensionInputError::MissingExtension)
+    );
+
+    let mut args = valid.clone();
+    args.build.clear();
+    assert_eq!(
+        validate_before_watch_effects(&opts, args, &mut probe),
+        Err(WatchExtensionInputError::MissingBuildArgv)
+    );
+
+    let mut args = valid.clone();
+    args.artifact = PathBuf::new();
+    assert_eq!(
+        validate_before_watch_effects(&opts, args, &mut probe),
+        Err(WatchExtensionInputError::MissingArtifact)
+    );
+
+    let source_without_manifest = opts.workspace_dir.as_ref().unwrap().join("manifestless");
+    std::fs::create_dir(&source_without_manifest).unwrap();
+    let mut args = valid.clone();
+    args.source = source_without_manifest;
+    assert_eq!(
+        validate_before_watch_effects(&opts, args, &mut probe),
+        Err(WatchExtensionInputError::MissingManifest)
+    );
+
+    let mut args = valid.clone();
+    args.watch.push(
+        opts.workspace_dir
+            .as_ref()
+            .unwrap()
+            .join("missing-watch-input"),
+    );
+    assert_eq!(
+        validate_before_watch_effects(&opts, args, &mut probe),
+        Err(WatchExtensionInputError::MissingWatchInput { index: 1 })
+    );
+
+    #[cfg(unix)]
+    {
+        let loop_path = opts.workspace_dir.as_ref().unwrap().join("watch-loop");
+        std::os::unix::fs::symlink("watch-loop", &loop_path).unwrap();
+        let mut args = valid.clone();
+        args.watch = vec![loop_path];
+        let error = validate_before_watch_effects(&opts, args, &mut probe)
+            .expect_err("a self-referential watch input must be inaccessible");
+        assert_eq!(
+            error,
+            WatchExtensionInputError::Inaccessible { argument: "watch" }
+        );
+        let diagnostic = format!("{error:?}");
+        assert!(!diagnostic.contains(&opts.workspace_dir.as_ref().unwrap().display().to_string()));
+        assert!(!diagnostic.contains("watch-loop"));
+    }
+
+    assert_eq!(probe, WatchEffectProbe::default());
+
+    let workspace_root = std::fs::canonicalize(opts.workspace_dir.as_ref().unwrap()).unwrap();
+    let source_root = std::fs::canonicalize(&valid.source).unwrap();
+    let manifest = std::fs::canonicalize(valid.source.join("extension.toml")).unwrap();
+    let artifact = valid.artifact.clone();
+    let watch_inputs = valid
+        .watch
+        .iter()
+        .map(|path| std::fs::canonicalize(path).unwrap())
+        .collect::<Vec<_>>();
+    let build_argv = valid.build.clone();
+    let validated = validate_watch_extension_args(&opts, valid)
+        .expect("a contained artifact destination may be absent before the build");
+    assert_eq!(validated.extension.as_str(), "formatter");
+    assert_eq!(validated.workspace_root, workspace_root);
+    assert_eq!(validated.source_root, source_root);
+    assert_eq!(validated.manifest, manifest);
+    assert_eq!(validated.artifact, artifact);
+    assert_eq!(validated.watch_inputs, watch_inputs);
+    assert_eq!(validated.build_argv, build_argv);
+    assert!(!validated.artifact.exists());
+}
+
+#[test]
+fn watch_extension_command_rejects_workspace_escape_before_effects() {
+    let (_workspace, opts, valid) = watch_extension_fixture();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(
+        outside.path().join("extension.toml"),
+        "name = \"outside\"\n",
+    )
+    .unwrap();
+    std::fs::write(outside.path().join("watched.rs"), "outside\n").unwrap();
+    let mut probe = WatchEffectProbe::default();
+
+    let mut source_escape = valid.clone();
+    source_escape.source = outside.path().to_path_buf();
+    assert_eq!(
+        validate_before_watch_effects(&opts, source_escape, &mut probe),
+        Err(WatchExtensionInputError::OutsideWorkspace { argument: "source" })
+    );
+
+    let mut watch_escape = valid.clone();
+    watch_escape.watch = vec![outside.path().join("watched.rs")];
+    assert_eq!(
+        validate_before_watch_effects(&opts, watch_escape, &mut probe),
+        Err(WatchExtensionInputError::OutsideWorkspace { argument: "watch" })
+    );
+
+    let mut artifact_escape = valid;
+    artifact_escape.artifact = outside.path().join("formatter_extension");
+    assert_eq!(
+        validate_before_watch_effects(&opts, artifact_escape, &mut probe),
+        Err(WatchExtensionInputError::OutsideWorkspace {
+            argument: "artifact"
+        })
+    );
+    assert_eq!(probe, WatchEffectProbe::default());
+}
+
+#[cfg(unix)]
+#[test]
+fn watch_extension_command_rejects_symlink_escape_before_effects() {
+    let (_workspace, opts, valid) = watch_extension_fixture();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(
+        outside.path().join("extension.toml"),
+        "name = \"outside\"\n",
+    )
+    .unwrap();
+    std::fs::write(outside.path().join("watched.rs"), "outside\n").unwrap();
+    let root = opts.workspace_dir.as_ref().unwrap();
+    let source_link = root.join("source-link");
+    let watch_link = root.join("watch-link");
+    let artifact_link = root.join("artifact-link");
+    std::os::unix::fs::symlink(outside.path(), &source_link).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("watched.rs"), &watch_link).unwrap();
+    std::os::unix::fs::symlink(outside.path(), &artifact_link).unwrap();
+    let mut probe = WatchEffectProbe::default();
+
+    let mut source_escape = valid.clone();
+    source_escape.source = source_link;
+    assert_eq!(
+        validate_before_watch_effects(&opts, source_escape, &mut probe),
+        Err(WatchExtensionInputError::SymlinkEscape { argument: "source" })
+    );
+
+    let mut watch_escape = valid.clone();
+    watch_escape.watch = vec![watch_link];
+    assert_eq!(
+        validate_before_watch_effects(&opts, watch_escape, &mut probe),
+        Err(WatchExtensionInputError::SymlinkEscape { argument: "watch" })
+    );
+
+    let mut artifact_escape = valid;
+    artifact_escape.artifact = artifact_link.join("formatter_extension");
+    assert_eq!(
+        validate_before_watch_effects(&opts, artifact_escape, &mut probe),
+        Err(WatchExtensionInputError::SymlinkEscape {
+            argument: "artifact"
+        })
+    );
+    assert_eq!(probe, WatchEffectProbe::default());
+}
+
+#[test]
+fn watch_extension_command_rejects_parent_components_before_effects() {
+    let (_workspace, opts, valid) = watch_extension_fixture();
+    let root = opts.workspace_dir.as_ref().unwrap();
+    let mut probe = WatchEffectProbe::default();
+
+    for (argument, mutate) in [("source", 0_u8), ("watch", 1_u8), ("artifact", 2_u8)] {
+        let mut args = valid.clone();
+        match mutate {
+            0 => args.source = root.join("extensions/../extensions/formatter"),
+            1 => args.watch = vec![root.join("extensions/formatter/src/../src/lib.rs")],
+            2 => args.artifact = root.join("target/../target/formatter_extension"),
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            validate_before_watch_effects(&opts, args, &mut probe),
+            Err(WatchExtensionInputError::ParentDir { argument })
+        );
+    }
+    assert_eq!(probe, WatchEffectProbe::default());
+}
+
+#[test]
+fn watch_extension_help_describes_direct_argv_artifact_and_repeatable_inputs() {
+    let output = ProcessCommand::new(env!("CARGO_BIN_EXE_tower"))
+        .args(["extension", "watch", "--help"])
+        .output()
+        .expect("run tower extension watch --help");
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(help.contains("Usage: tower extension watch "), "{help}");
+    assert!(help.contains("--artifact <PATH>"), "{help}");
+    assert!(help.contains("--watch <PATH>"), "{help}");
+    assert!(help.contains("direct argv"), "{help}");
+    let trailing_argv = format!("-- <BUILD_ARG>{0}{0}{0}", '.');
+    assert!(help.contains(&trailing_argv), "{help}");
+    assert!(!help.contains("sh -c"), "{help}");
+}
+
+#[test]
 fn extension_commands_parse_their_documented_arguments() {
     let new = parse(&[
         "tower",
@@ -413,7 +791,7 @@ fn extension_help_describes_paths_and_required_options() {
 }
 
 #[test]
-fn extension_help_documents_new_check_and_link() {
+fn extension_help_documents_new_check_link_and_watch() {
     let output = ProcessCommand::new(env!("CARGO_BIN_EXE_tower"))
         .args(["extension", "--help"])
         .output()
@@ -432,6 +810,7 @@ fn extension_help_documents_new_check_and_link() {
             "  new    Generate an independently buildable extension project\n",
             "  check  Validate an extension package without launching it\n",
             "  link   Link an external extension package to a Tower workspace\n",
+            "  watch  Watch a development extension and rebuild it from direct argv input\n",
             "  help   Print this message or the help of the given subcommand(s)\n",
             "\n",
             "Options:\n",

@@ -27,6 +27,7 @@ pub mod daemon;
 /// Capability callbacks are dispatched to `FileSystemPort`, `AstIndexPort`, and
 /// `FormatQueuePort` — no privileged path, golden rule preserved.
 pub mod extension;
+pub mod extension_watch;
 /// Host-side format queue and worker pool (spec 13a).
 ///
 /// Outbound capability surface: `host_request_format(path)` → `Accepted | Dropped`.

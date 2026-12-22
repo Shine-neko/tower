@@ -112,11 +112,12 @@ instruction target and rerun the same command to recover.
 
 ### Extension Development Commands
 
-| Command                                              | Description                                                                               |
-| ---------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| `tower extension new <NAME> <PATH>`                  | Generate a Rust extension in a new or empty directory.                                    |
-| `tower extension check <PATH>`                       | Validate a package directory without launching its executable.                            |
-| `tower extension link <PATH> --workspace-dir <PATH>` | Link the package to the selected workspace. Restart its daemon to discover the extension. |
+| Command                                                                   | Description                                                                               |
+| ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `tower extension new <NAME> <PATH>`                                       | Generate a Rust extension in a new or empty directory.                                    |
+| `tower extension check <PATH>`                                            | Validate a package directory without launching its executable.                            |
+| `tower extension link <PATH> --workspace-dir <PATH>`                      | Link the package to the selected workspace. Restart its daemon to discover the extension. |
+| `tower extension watch <NAME> <PATH> --artifact <PATH> -- <BUILD_ARG>...` | Watch, build, validate, and safely activate one local extension in the foreground.        |
 
 Create and validate a starter extension in a directory outside the Tower repository.
 
@@ -152,6 +153,20 @@ For `link`, the first path identifies the package containing `extension.toml`. A
 the target workspace explicitly, for example `tower extension link . --workspace-dir ../editor` from the project directory.
 The global option also works before `extension`.
 
+To rebuild a local extension after source changes, provide its manifest name, source directory,
+staged artifact path, and direct build arguments. Repeat `--watch` for additional build inputs;
+the build runs without a shell:
+
+```bash
+tower extension watch weather ./weather \
+  --artifact ./target/debug/weather_extension \
+  --watch ./weather/src -- cargo build --manifest-path ./weather/Cargo.toml
+```
+
+The foreground watcher groups rapid changes, validates each staged candidate, and activates it only
+when the workspace is explicitly dedicated to extension development and the daemon safety checks
+pass. Otherwise, it retains the validated candidate and prints manual activation guidance.
+
 Links are stored as canonical package roots in the workspace configuration and are revalidated when
 the daemon starts. The equivalent configuration shape is:
 
@@ -159,6 +174,19 @@ the daemon starts. The equivalent configuration shape is:
 [extensions]
 linked = ["/path/to/external-extension"]
 ```
+
+Extension watch policy is configured per workspace. Automatic daemon restart is disabled by default;
+enable it only for a dedicated development workspace:
+
+```toml
+[extension_watch]
+dedicated_workspace = true
+grouping_interval_ms = 200
+restart_attempt_limit = 3
+```
+
+`grouping_interval_ms` must be positive, and `restart_attempt_limit` controls the shared activation
+and rollback retry budget.
 
 A workspace configuration is not the only source. Tower also reads a user-level file,
 `$XDG_CONFIG_HOME/tower/config.toml`, so a default set once applies to every workspace. When

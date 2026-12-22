@@ -39,6 +39,7 @@ pub mod dependency_source;
 pub mod document_sync;
 pub mod error;
 pub mod extension_host;
+pub mod extension_watch;
 pub mod filesystem;
 pub mod navigation;
 pub mod path_exclusion;

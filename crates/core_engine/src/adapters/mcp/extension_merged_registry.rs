@@ -50,8 +50,8 @@ use crate::adapters::daemon::{
 use crate::adapters::mcp::native_tools::{EngineState, NativeToolRegistry};
 use crate::adapters::mcp::registry::ToolRegistry;
 use crate::adapters::mcp::tool_catalog::{
-    ExtensionToolCandidate, owns_shortened_public_name, project_public_tools,
-    public_extension_tool_name,
+    ExtensionToolCandidate, PublicToolProjection, owns_shortened_public_name,
+    project_public_tool_projection, project_public_tools, public_extension_tool_name,
 };
 use crate::adapters::mcp::types::{
     CapabilityInitializationFailed, CapabilityStopping, CapabilityUnavailable,
@@ -316,33 +316,17 @@ impl ExtensionMergedRegistry {
         }
         dependencies
     }
-}
 
-impl ToolRegistry for ExtensionMergedRegistry {
-    fn tool_list_changes(&self) -> Vec<tokio::sync::watch::Receiver<()>> {
-        self.readiness
-            .as_ref()
-            .map(|gate| gate.controller.subscribe_changes())
-            .into_iter()
-            .collect()
-    }
-
-    /// Return all tools: native `tower_*` tools plus namespaced extension tools.
-    ///
-    /// Called once per `tools/list` request; no caching. Adding or removing
-    /// extensions is reflected immediately in the next `list()` call.
-    fn list(&self) -> Vec<ToolDesc> {
+    fn public_tool_projection(&self) -> PublicToolProjection {
         let readiness_snapshot = self
             .readiness
             .as_ref()
             .map(|gate| gate.controller.snapshot());
-
-        // Recover a poisoned lock: a crashed extension child must not break list().
         let host_guard = self
             .extension_host
             .read()
             .unwrap_or_else(|poison| poison.into_inner());
-
+        let providers = host_guard.registered_extension_ids();
         let extensions = host_guard
             .declared_tools()
             .into_iter()
@@ -361,7 +345,31 @@ impl ToolRegistry for ExtensionMergedRegistry {
             })
             .collect();
 
-        project_public_tools(self.native.list(), extensions)
+        project_public_tool_projection(self.native.list(), extensions, providers)
+    }
+
+    pub(crate) fn published_by_extension(
+        &self,
+    ) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+        self.public_tool_projection().published_by_extension
+    }
+}
+
+impl ToolRegistry for ExtensionMergedRegistry {
+    fn tool_list_changes(&self) -> Vec<tokio::sync::watch::Receiver<()>> {
+        self.readiness
+            .as_ref()
+            .map(|gate| gate.controller.subscribe_changes())
+            .into_iter()
+            .collect()
+    }
+
+    /// Return all tools: native `tower_*` tools plus namespaced extension tools.
+    ///
+    /// Called once per `tools/list` request; no caching. Adding or removing
+    /// extensions is reflected immediately in the next `list()` call.
+    fn list(&self) -> Vec<ToolDesc> {
+        self.public_tool_projection().tools
     }
 
     /// Dispatch a tool call.

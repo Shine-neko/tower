@@ -463,6 +463,15 @@ impl ExtensionRegistry {
             .collect()
     }
 
+    /// Return the identities of every registered extension, including providers
+    /// whose manifest declares no tools.
+    pub(crate) fn registered_extension_ids(&self) -> Vec<ExtensionId> {
+        self.handles
+            .iter()
+            .map(|handle| ExtensionId::new(handle.manifest.name.clone()))
+            .collect()
+    }
+
     /// Invoke a named tool, routing to the owning extension instance (U2 / AC3).
     ///
     /// The `tool_name` is the bare tool name as declared in the extension's
