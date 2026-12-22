@@ -31,6 +31,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use crate::adapters::path_identity::lexical_normalize;
@@ -375,6 +376,12 @@ pub enum ExtensionConfigurationReason {
     NonJsonInitializeValue,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtensionWatchConfigurationReason {
+    Zero,
+    OutOfRange,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct ProjectId(String);
@@ -592,6 +599,7 @@ pub struct TowerConfig {
     pub daemon: DaemonConfig,
     pub projects: ProjectsConfig,
     pub dependencies: DependenciesConfig,
+    pub extension_watch: ExtensionWatchConfig,
 }
 
 #[derive(Deserialize)]
@@ -619,6 +627,8 @@ struct RawTowerConfig {
     projects: Option<toml::Value>,
     #[serde(default)]
     dependencies: RawDependenciesConfig,
+    #[serde(default)]
+    extension_watch: RawExtensionWatchConfig,
 }
 
 impl<'de> Deserialize<'de> for TowerConfig {
@@ -629,6 +639,12 @@ impl<'de> Deserialize<'de> for TowerConfig {
         let value = toml::Value::deserialize(deserializer)?;
         validate_timeout_values(&value).map_err(serde::de::Error::custom)?;
         let raw: RawTowerConfig = value.try_into().map_err(serde::de::Error::custom)?;
+        let extension_watch =
+            parse_extension_watch_config(raw.extension_watch).map_err(|(field, reason)| {
+                serde::de::Error::custom(format_args!(
+                    "invalid extension watch configuration {field}: {reason:?}"
+                ))
+            })?;
         let _ = (raw.projects, raw.dependencies);
         Ok(Self {
             formatter: raw.formatter,
@@ -642,6 +658,7 @@ impl<'de> Deserialize<'de> for TowerConfig {
             daemon: raw.daemon,
             projects: ProjectsConfig::default(),
             dependencies: DependenciesConfig::default(),
+            extension_watch,
         })
     }
 }
@@ -671,6 +688,135 @@ impl TowerConfig {
         }
         Ok(maximum)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionWatchConfig {
+    pub dedicated_workspace: bool,
+    pub grouping_interval_ms: u64,
+    pub restart_attempt_limit: u32,
+}
+
+impl ExtensionWatchConfig {
+    #[must_use]
+    pub fn grouping_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.grouping_interval_ms)
+    }
+
+    #[must_use]
+    pub fn restart_attempt_limit(&self) -> NonZeroU32 {
+        NonZeroU32::new(self.restart_attempt_limit)
+            .expect("loaded extension watch restart limit is positive")
+    }
+}
+
+impl Default for ExtensionWatchConfig {
+    fn default() -> Self {
+        Self {
+            dedicated_workspace: false,
+            grouping_interval_ms: 200,
+            restart_attempt_limit: 3,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawExtensionWatchConfig {
+    #[serde(default)]
+    dedicated_workspace: bool,
+    #[serde(default = "default_extension_watch_grouping_interval_ms")]
+    grouping_interval_ms: i64,
+    #[serde(default = "default_extension_watch_restart_attempt_limit")]
+    restart_attempt_limit: i64,
+}
+
+impl Default for RawExtensionWatchConfig {
+    fn default() -> Self {
+        Self {
+            dedicated_workspace: false,
+            grouping_interval_ms: default_extension_watch_grouping_interval_ms(),
+            restart_attempt_limit: default_extension_watch_restart_attempt_limit(),
+        }
+    }
+}
+
+const fn default_extension_watch_grouping_interval_ms() -> i64 {
+    200
+}
+
+const fn default_extension_watch_restart_attempt_limit() -> i64 {
+    3
+}
+
+fn parse_extension_watch_config(
+    raw: RawExtensionWatchConfig,
+) -> Result<ExtensionWatchConfig, (&'static str, ExtensionWatchConfigurationReason)> {
+    let grouping_interval_ms = match raw.grouping_interval_ms {
+        0 => {
+            return Err((
+                "grouping_interval_ms",
+                ExtensionWatchConfigurationReason::Zero,
+            ));
+        }
+        value if value < 0 => {
+            return Err((
+                "grouping_interval_ms",
+                ExtensionWatchConfigurationReason::OutOfRange,
+            ));
+        }
+        value => value as u64,
+    };
+    let restart_attempt_limit = match raw.restart_attempt_limit {
+        0 => {
+            return Err((
+                "restart_attempt_limit",
+                ExtensionWatchConfigurationReason::Zero,
+            ));
+        }
+        value if value < 0 || value > i64::from(u32::MAX) => {
+            return Err((
+                "restart_attempt_limit",
+                ExtensionWatchConfigurationReason::OutOfRange,
+            ));
+        }
+        value => value as u32,
+    };
+
+    Ok(ExtensionWatchConfig {
+        dedicated_workspace: raw.dedicated_workspace,
+        grouping_interval_ms,
+        restart_attempt_limit,
+    })
+}
+
+fn validate_extension_watch_values(raw: &toml::Value) -> Result<(), ConfigError> {
+    let Some(extension_watch) = raw.get("extension_watch") else {
+        return Ok(());
+    };
+    let Some(extension_watch) = extension_watch.as_table() else {
+        return Ok(());
+    };
+
+    for (field, maximum) in [
+        ("grouping_interval_ms", i64::MAX),
+        ("restart_attempt_limit", i64::from(u32::MAX)),
+    ] {
+        let Some(value) = extension_watch.get(field).and_then(toml::Value::as_integer) else {
+            continue;
+        };
+        let reason = if value == 0 {
+            Some(ExtensionWatchConfigurationReason::Zero)
+        } else if value < 0 || value > maximum {
+            Some(ExtensionWatchConfigurationReason::OutOfRange)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Err(ConfigError::InvalidExtensionWatchConfiguration { field, reason });
+        }
+    }
+    Ok(())
 }
 
 /// `[extensions]` section (spec 24 — supervision & fault model; spec 25 — disable list).
@@ -898,6 +1044,10 @@ pub enum ConfigError {
         field: &'static str,
         reason: ExtensionConfigurationReason,
     },
+    InvalidExtensionWatchConfiguration {
+        field: &'static str,
+        reason: ExtensionWatchConfigurationReason,
+    },
     InvalidShellConfiguration {
         field: &'static str,
         reason: ShellConfigurationReason,
@@ -980,6 +1130,12 @@ impl std::fmt::Display for ConfigError {
             ),
             ConfigError::InvalidExtensionConfiguration { field, reason } => {
                 write!(f, "invalid extension configuration {field}: {reason:?}")
+            }
+            ConfigError::InvalidExtensionWatchConfiguration { field, reason } => {
+                write!(
+                    f,
+                    "invalid extension watch configuration {field}: {reason:?}"
+                )
             }
             ConfigError::InvalidShellConfiguration { field, reason } => {
                 write!(f, "invalid shell configuration {field}: {reason:?}")
@@ -1181,6 +1337,7 @@ fn parse_source(contents: &str, path: &Path) -> Result<(), ConfigError> {
     let raw = parse_document(contents, path)?;
     reject_legacy_plugins(&raw, path)?;
     reject_non_json_initialize(&raw)?;
+    validate_extension_watch_values(&raw)?;
     check_projects_schema(&raw, path)?;
     let parsed: Result<TowerConfig, toml::de::Error> = raw.try_into();
     match parsed {
@@ -1328,6 +1485,8 @@ fn load_with_path_canonicalizer(
     reject_legacy_plugins(&raw, &path)?;
 
     reject_non_json_initialize(&raw)?;
+
+    validate_extension_watch_values(&raw)?;
 
     validate_timeout_values(&raw).map_err(|source| ConfigError::Parse {
         path: path.clone(),
@@ -2528,6 +2687,108 @@ mod tests {
         let dir = root.join(".tower");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("config.toml"), body).unwrap();
+    }
+
+    #[test]
+    fn extension_watch_policy_defaults_safe_and_rejects_invalid_bounds() {
+        let fixture = tempdir().unwrap();
+        let defaults = load(fixture.path()).expect("absent watch policy uses safe defaults");
+        assert!(!defaults.extension_watch.dedicated_workspace);
+        assert_eq!(defaults.extension_watch.grouping_interval_ms, 200);
+        assert_eq!(defaults.extension_watch.restart_attempt_limit, 3);
+        assert_eq!(
+            defaults.extension_watch.grouping_interval(),
+            std::time::Duration::from_millis(200)
+        );
+        assert_eq!(defaults.extension_watch.restart_attempt_limit().get(), 3);
+
+        for (body, grouping_interval_ms, restart_attempt_limit) in [
+            (
+                "[extension_watch]\ndedicated_workspace = true\ngrouping_interval_ms = 1\nrestart_attempt_limit = 1\n",
+                1_u64,
+                1_u32,
+            ),
+            (
+                &format!(
+                    "[extension_watch]\ndedicated_workspace = true\ngrouping_interval_ms = {}\nrestart_attempt_limit = {}\n",
+                    i64::MAX,
+                    u32::MAX
+                ),
+                i64::MAX as u64,
+                u32::MAX,
+            ),
+        ] {
+            let fixture = tempdir().unwrap();
+            write_config(fixture.path(), body);
+            let config = load(fixture.path()).expect("inclusive watch-policy bounds must load");
+            assert!(config.extension_watch.dedicated_workspace);
+            assert_eq!(
+                config.extension_watch.grouping_interval_ms,
+                grouping_interval_ms
+            );
+            assert_eq!(
+                config.extension_watch.restart_attempt_limit,
+                restart_attempt_limit
+            );
+            assert_eq!(
+                config.extension_watch.grouping_interval(),
+                std::time::Duration::from_millis(grouping_interval_ms)
+            );
+            assert_eq!(
+                config.extension_watch.restart_attempt_limit().get(),
+                restart_attempt_limit
+            );
+        }
+
+        for (body, field, reason) in [
+            (
+                "[extension_watch]\ngrouping_interval_ms = 0\n",
+                "grouping_interval_ms",
+                ExtensionWatchConfigurationReason::Zero,
+            ),
+            (
+                "[extension_watch]\ngrouping_interval_ms = -1\n",
+                "grouping_interval_ms",
+                ExtensionWatchConfigurationReason::OutOfRange,
+            ),
+            (
+                "[extension_watch]\nrestart_attempt_limit = 0\n",
+                "restart_attempt_limit",
+                ExtensionWatchConfigurationReason::Zero,
+            ),
+            (
+                "[extension_watch]\nrestart_attempt_limit = -1\n",
+                "restart_attempt_limit",
+                ExtensionWatchConfigurationReason::OutOfRange,
+            ),
+            (
+                "[extension_watch]\nrestart_attempt_limit = 4294967296\n",
+                "restart_attempt_limit",
+                ExtensionWatchConfigurationReason::OutOfRange,
+            ),
+        ] {
+            let fixture = tempdir().unwrap();
+            write_config(fixture.path(), body);
+            assert!(matches!(
+                load(fixture.path()),
+                Err(ConfigError::InvalidExtensionWatchConfiguration {
+                    field: actual_field,
+                    reason: actual_reason,
+                }) if actual_field == field && actual_reason == reason
+            ));
+        }
+
+        for body in [
+            "[extension_watch]\ngrouping_interval_ms = \"200\"\n",
+            "[extension_watch]\ngrouping_interval_ms = 9223372036854775808\n",
+        ] {
+            let fixture = tempdir().unwrap();
+            write_config(fixture.path(), body);
+            assert!(matches!(
+                load(fixture.path()),
+                Err(ConfigError::Parse { .. })
+            ));
+        }
     }
 
     /// The production loader without the user file: a developer's own

@@ -23,6 +23,7 @@ use crate::adapters::daemon::wire::{
     ClientRole, ControlRequest, ControlResponse, StatusSnapshot, read_handshake, read_line_capped,
     write_line,
 };
+use crate::adapters::mcp::ExtensionMergedRegistry;
 use crate::adapters::mcp::chain_registry::ChainRegistry;
 use crate::adapters::mcp::diagnostics::NoOpDiagnosticsReader;
 use crate::adapters::mcp::extension_merged_registry::ReadinessAwareRegistry;
@@ -89,11 +90,22 @@ impl DaemonCtx {
                     .unwrap_or_else(|p| p.into_inner())
                     .declared_tools()
                     .into_iter()
-                    .map(|(_, decl)| decl.name)
+                    .map(|(_, declaration)| declaration.name)
                     .collect()
             })
             .unwrap_or_default();
         let readiness = self.early.readiness().snapshot();
+        let published_by_extension = prepared.as_ref().map(|engine| {
+            ExtensionMergedRegistry::with_readiness(
+                engine.state(),
+                engine.extension_registry(),
+                engine.rename_coordinator(),
+                self.early.readiness(),
+                self.early.dependency_policy(),
+                self.early.preparation_timeout(),
+            )
+            .published_by_extension()
+        });
         StatusSnapshot {
             uptime_secs: self.started.elapsed().as_secs(),
             mcp_clients: self.registry.keep_alive_count(),
@@ -101,6 +113,8 @@ impl DaemonCtx {
             extensions,
             instrumentation: self.early.instrumentation_snapshot(),
             generation: self.generation,
+            active_dispatches: readiness.active_dispatches,
+            published_by_extension,
             lifecycle: readiness.lifecycle,
             workspace: readiness.workspace,
             ast: readiness.ast,
@@ -522,7 +536,7 @@ mod shutdown_signal_tests {
         let owner = WorkspaceDaemonOwner::acquire(workspace.path()).expect("acquire daemon owner");
         let opts = GlobalOpts {
             workspace_dir: Some(workspace.path().to_path_buf()),
-            extensions_dir: None,
+            extensions_dir: Some(workspace.path().join(".tower/extensions")),
         };
         let config = TowerConfig {
             shell,
@@ -559,6 +573,74 @@ mod shutdown_signal_tests {
             Err(crate::adapters::mcp::ToolError::NotFound(name))
                 if name == "tower_run_command"
         ));
+    }
+
+    #[test]
+    fn daemon_status_maps_a_live_dispatch_permit_to_active_work() {
+        let workspace = TempDir::new().expect("create daemon workspace");
+        let (ctx, _owner) = daemon_context(&workspace, ShellConfig::default());
+
+        assert_eq!(ctx.snapshot().active_dispatches, 0);
+        let permit = ctx
+            .early
+            .readiness()
+            .admit_dispatch(&[], Duration::ZERO)
+            .expect("admit live dispatch");
+        assert_eq!(ctx.snapshot().active_dispatches, 1);
+
+        drop(permit);
+        assert_eq!(ctx.snapshot().active_dispatches, 0);
+    }
+
+    #[test]
+    fn daemon_status_reports_providers_with_and_without_published_tools() {
+        let workspace = TempDir::new().expect("create daemon workspace");
+        let tool = r#"
+[[tools]]
+name = "ping"
+description = "Test ping"
+schema_json = '{"type":"object"}'
+"#;
+        // Lazy providers expose their manifests without launching a sidecar.
+        for (name, tools) in [("empty", ""), ("probe", tool)] {
+            let dir = workspace.path().join(".tower/extensions").join(name);
+            std::fs::create_dir_all(&dir).expect("create extension directory");
+            std::fs::write(
+                dir.join("extension.toml"),
+                format!(
+                    r#"name = "{name}"
+version = "0.1.0"
+command = ["unused"]
+activation = "lazy"
+{tools}"#
+                ),
+            )
+            .expect("write extension manifest");
+        }
+        let (ctx, _owner) = daemon_context(&workspace, ShellConfig::default());
+
+        let preparation =
+            start_workspace_preparation(Arc::clone(&ctx.early)).expect("start daemon preparation");
+        let _prepared = preparation.join().expect("prepare daemon engine");
+        let ownership = ctx
+            .snapshot()
+            .published_by_extension
+            .expect("prepared status publishes eligible tool ownership");
+        let (handler, _subscriptions) = build_handler(&ctx);
+        let listed = handler
+            .test_list_tools()
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(
+            ownership
+                .values()
+                .flatten()
+                .all(|published| listed.contains(published)),
+            "status ownership and MCP list must use the same projection"
+        );
+        assert!(ownership["empty"].is_empty());
+        assert!(ownership["probe"].contains("tower_probe_ping"));
     }
 
     #[test]

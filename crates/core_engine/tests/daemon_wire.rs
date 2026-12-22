@@ -77,6 +77,8 @@ fn control_response_status_round_trips() {
         extensions: vec!["tower_ast_get_outline".into()],
         instrumentation: Default::default(),
         generation: 0,
+        active_dispatches: 3,
+        published_by_extension: None,
         lifecycle: DaemonLifecycle::Starting {
             phase: StartupPhase::OwnershipAcquired,
         },
@@ -111,6 +113,11 @@ fn status_snapshot_round_trips_exact_readiness_wire_shape() {
         extensions: vec!["ast".to_owned()],
         instrumentation: Default::default(),
         generation: 41,
+        active_dispatches: 3,
+        published_by_extension: Some(std::collections::BTreeMap::from([(
+            "ast".to_owned(),
+            std::collections::BTreeSet::from(["tower_ast_outline".to_owned()]),
+        )])),
         lifecycle: DaemonLifecycle::Degraded {
             failure_class: StartupFailureClass::ExtensionTimeout,
         },
@@ -129,6 +136,8 @@ fn status_snapshot_round_trips_exact_readiness_wire_shape() {
         "extensions": ["ast"],
         "instrumentation": {"phases": [], "extension_replays": []},
         "generation": 41,
+        "active_dispatches": 3,
+        "published_by_extension": {"ast": ["tower_ast_outline"]},
         "lifecycle": {"state": "degraded", "failure_class": "extension_timeout"},
         "workspace": {"state": "ready"},
         "ast": {"state": "preparing", "phase": "capabilities_catching_up"},
@@ -141,6 +150,28 @@ fn status_snapshot_round_trips_exact_readiness_wire_shape() {
             .unwrap(),
         expected
     );
+}
+
+#[test]
+fn status_snapshot_active_dispatches_defaults_to_zero_for_older_payloads() {
+    let older_wire_payload = json!({
+        "uptime_secs": 5,
+        "mcp_clients": 1,
+        "indexed_files": 2,
+        "extensions": ["tower_ast_outline"],
+        "instrumentation": {"phases": [], "extension_replays": []},
+        "generation": 7,
+        "lifecycle": {"state": "ready"},
+        "workspace": {"state": "ready"},
+        "ast": {"state": "ready"},
+        "lsp": {"state": "unavailable"}
+    });
+
+    let snapshot: StatusSnapshot = serde_json::from_value(older_wire_payload).unwrap();
+
+    assert_eq!(snapshot.active_dispatches, 0);
+    assert_eq!(snapshot.published_by_extension, None);
+    assert_eq!(snapshot.generation, 7);
 }
 
 #[test]

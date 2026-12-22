@@ -340,3 +340,43 @@
 {"ts":1797432226,"op":"assert","clause":"arch_convention('conv_extension_link_atomicity', 'extension scaffolding and link persistence', 'stage complete generated projects and atomically replace workspace configuration only after validation and durable writes succeed', 'feature_142_cli_for_developing_extensions_outside_th')"}
 {"ts":1797432226,"op":"retractall","clause":"arch_convention('conv_extension_cli_redaction', _, _, _)"}
 {"ts":1797432226,"op":"assert","clause":"arch_convention('conv_extension_cli_redaction', 'extension CLI diagnostics', 'map handler failures to stable actionable diagnostics without exposing package paths workspace paths or underlying error text', 'feature_142_cli_for_developing_extensions_outside_th')"}
+{"ts":1797959239,"op":"retractall","clause":"arch_component(_,_,_,'feature_168_automatic_local_extension_rebuild_and_')"}
+{"ts":1797959239,"op":"retractall","clause":"arch_port(_,_,'feature_168_automatic_local_extension_rebuild_and_')"}
+{"ts":1797959239,"op":"retractall","clause":"arch_decision(_,_,_,_,'feature_168_automatic_local_extension_rebuild_and_')"}
+{"ts":1797959240,"op":"retractall","clause":"arch_convention(_,_,_,'feature_168_automatic_local_extension_rebuild_and_')"}
+{"ts":1797959240,"op":"retractall","clause":"arch_adr(_,_,'feature_168_automatic_local_extension_rebuild_and_')"}
+{"ts":1797959240,"op":"retractall","clause":"arch_feature('feature_168_automatic_local_extension_rebuild_and_',_,_)"}
+{"ts":1797959240,"op":"retractall","clause":"arch_component('adapters', _, _, _)"}
+{"ts":1797959240,"op":"assert","clause":"arch_component('adapters', infrastructure, '', 'feature_168_automatic_local_extension_rebuild_and_')"}
+{"ts":1797959240,"op":"retractall","clause":"arch_component('extension', _, _, _)"}
+{"ts":1797959240,"op":"assert","clause":"arch_component('extension', infrastructure, '', 'feature_168_automatic_local_extension_rebuild_and_')"}
+{"ts":1797959240,"op":"retractall","clause":"arch_component('config', _, _, _)"}
+{"ts":1797959240,"op":"assert","clause":"arch_component('config', infrastructure, '', 'feature_168_automatic_local_extension_rebuild_and_')"}
+{"ts":1797959240,"op":"retractall","clause":"arch_component('daemon', _, _, _)"}
+{"ts":1797959240,"op":"assert","clause":"arch_component('daemon', infrastructure, '', 'feature_168_automatic_local_extension_rebuild_and_')"}
+{"ts":1797959240,"op":"retractall","clause":"arch_component('mcp', _, _, _)"}
+{"ts":1797959240,"op":"assert","clause":"arch_component('mcp', infrastructure, '', 'feature_168_automatic_local_extension_rebuild_and_')"}
+{"ts":1797959240,"op":"retractall","clause":"arch_component('extension_host', _, _, _)"}
+{"ts":1797959240,"op":"assert","clause":"arch_component('extension_host', domain, '', 'feature_168_automatic_local_extension_rebuild_and_')"}
+{"ts":1797959241,"op":"retractall","clause":"arch_component('domain', _, _, _)"}
+{"ts":1797959241,"op":"assert","clause":"arch_component('domain', domain, '', 'feature_168_automatic_local_extension_rebuild_and_')"}
+{"ts":1797959241,"op":"retractall","clause":"arch_decision('dec_extension_watch_reducer', _, _, _, _, _, _, _, _, _, _, _)"}
+{"ts":1797959241,"op":"assert","clause":"arch_decision('dec_extension_watch_reducer', 'extension watch workflow architecture', 'model watch, build, activation, recovery, and cancellation transitions as a pure domain reducer behind port contracts', 'keeps lifecycle invariants deterministic and testable while adapters own filesystem, process, watcher, and daemon I/O', 'feature_168_automatic_local_extension_rebuild_and_da')"}
+{"ts":1797959241,"op":"retractall","clause":"arch_decision('dec_extension_watch_staged_activation', _, _, _, _, _)"}
+{"ts":1797959241,"op":"assert","clause":"arch_decision('dec_extension_watch_staged_activation', 'extension watch activation', 'build and validate candidates in isolated staging before atomically swapping the active installation while retaining one rollback candidate', 'a failed build or validation must leave the working installation and daemon untouched, and failed restart verification needs a recoverable last-known-good installation', 'feature_168_automatic_local_extension_rebuild_and_da')"}
+{"ts":1797959241,"op":"retractall","clause":"arch_decision('dec_extension_watch_guarded_restart', _, _, _, _, _)"}
+{"ts":1797959241,"op":"assert","clause":"arch_decision('dec_extension_watch_guarded_restart', 'automatic daemon restart safety', 'allow automatic restart only for a dedicated development workspace after two client-and-active-work safety checks', 'daemon restart disconnects clients and no restart-reservation protocol exists yet, so safety observations remain advisory and must be rechecked immediately before shutdown', 'feature_168_automatic_local_extension_rebuild_and_da')"}
+{"ts":1797959241,"op":"retractall","clause":"arch_decision('dec_extension_watch_restart_boundary', _, _, _, _, _)"}
+{"ts":1797959241,"op":"assert","clause":"arch_decision('dec_extension_watch_restart_boundary', 'extension activation boundary', 'activate rebuilt extensions by restarting only the selected workspace daemon and verifying the new daemon generation plus the extension''s projected public tools', 'daemon startup is the existing discovery boundary, avoiding a separate hot-reload lifecycle while making successful activation externally observable', 'feature_168_automatic_local_extension_rebuild_and_da')"}
+{"ts":1797959241,"op":"retractall","clause":"arch_decision('dec_extension_watch_shared_recovery_budget', _, _, _, _)"}
+{"ts":1797959241,"op":"assert","clause":"arch_decision('dec_extension_watch_shared_recovery_budget', 'restart recovery', 'use one finite retry budget per validated build across candidate startup and rollback recovery', 'prevents restart loops while giving the previous verified installation bounded recovery attempts', 'feature_168_automatic_local_extension_rebuild_and_da')"}
+{"ts":1797959241,"op":"retractall","clause":"arch_convention('conv_extension_watch_latest_input_wins', _, _, _)"}
+{"ts":1797959241,"op":"assert","clause":"arch_convention('conv_extension_watch_latest_input_wins', 'extension watch domain', 'coalesce change bursts and retain at most one queued rebuild; never activate a result whose input revision is older than the latest observed revision', 'feature_168_automatic_local_extension_rebuild_and_da')"}
+{"ts":1797959241,"op":"retractall","clause":"arch_convention('conv_extension_watch_final_guard_freshness', _, _, _, _)"}
+{"ts":1797959241,"op":"assert","clause":"arch_convention('conv_extension_watch_final_guard_freshness', 'extension watch activation', 'perform the final clear activation guard no more than 500 milliseconds before shutdown, preserving the staged candidate and reporting manual activation guidance on conflict', 'feature_168_automatic_local_extension_rebuild_and_da')"}
+{"ts":1797959242,"op":"retractall","clause":"arch_convention('conv_extension_watch_cancel_linearization', _, _, _, _)"}
+{"ts":1797959242,"op":"assert","clause":"arch_convention('conv_extension_watch_cancel_linearization', 'extension watch lifecycle', 'after cancellation is acknowledged, begin no new activation or daemon restart and preserve any already verified installation and recoverable daemon', 'feature_168_automatic_local_extension_rebuild_and_da')"}
+{"ts":1797959242,"op":"retractall","clause":"arch_convention('conv_extension_watch_tool_set_match', _, _, _)"}
+{"ts":1797959242,"op":"assert","clause":"arch_convention('conv_extension_watch_tool_set_match', 'extension watch restart verification', 'compare the selected extension''s expected public tool names as an exact order-independent set after restart', 'feature_168_automatic_local_extension_rebuild_and_da')"}
+{"ts":1797959242,"op":"retractall","clause":"arch_convention('conv_extension_watch_safe_diagnostics', _, _, _, _, _, _)"}
+{"ts":1797959242,"op":"assert","clause":"arch_convention('conv_extension_watch_safe_diagnostics', 'extension watch reporting', 'bound build diagnostics and redact secrets, sensitive environment values, client payloads, and active-work payloads from user-visible status', 'feature_168_automatic_local_extension_rebuild_and_da')"}

@@ -2,7 +2,8 @@
 //! Also the `status`/`shutdown` control callers.
 #![forbid(unsafe_code)]
 
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -14,14 +15,594 @@ use tokio::net::UnixStream;
 
 use crate::adapters::cli::{GlobalOpts, resolve_workspace_root};
 use crate::adapters::config;
-use crate::adapters::config::{ProjectIdentity, QueryableProject};
+use crate::adapters::config::{ProjectId, ProjectIdentity, QueryableProject};
 use crate::adapters::daemon::socket::{
     OwnerLiveness, OwnershipError, lock_path, log_path, probe_owner, socket_path, try_connect,
 };
 use crate::adapters::daemon::wire::{
-    ClientRole, ControlRequest, ControlResponse, Handshake, read_line_capped, write_line,
+    ClientRole, ControlRequest, ControlResponse, Handshake, StatusSnapshot, read_line_capped,
+    write_line,
 };
-use crate::domain::CancellationSignal;
+use crate::adapters::daemon::{CapabilityReadiness, DaemonLifecycle};
+use crate::domain::{CancellationSignal, ExtensionId, NeverCancelled};
+
+pub(crate) struct WorkspaceDaemonClient {
+    workspace_root: PathBuf,
+    extensions_dir: Option<PathBuf>,
+}
+
+#[allow(dead_code, reason = "retained direct restart-verification contract")]
+pub(crate) struct RestartExpectation {
+    pub project: ProjectIdentity,
+    pub extension: ExtensionId,
+    pub tools: BTreeSet<String>,
+    pub deadline: Option<tokio::time::Instant>,
+}
+
+#[allow(dead_code, reason = "retained direct restart-verification contract")]
+pub(crate) struct RestartEvidence {
+    pub status: StatusSnapshot,
+    pub launch_attempt: bool,
+    pub generation: u64,
+}
+
+pub(crate) struct DaemonProcess {
+    child: Option<std::process::Child>,
+}
+
+pub(crate) enum WorkspaceDaemonClientError {
+    Connect {
+        project: ProjectIdentity,
+        #[allow(dead_code, reason = "preserved as the typed connection failure source")]
+        source: std::io::Error,
+    },
+    Protocol {
+        project: ProjectIdentity,
+        operation: String,
+    },
+    ProcessStart {
+        project: ProjectIdentity,
+        #[allow(
+            dead_code,
+            reason = "preserved as the typed process-start failure source"
+        )]
+        source: std::io::Error,
+    },
+    Wait {
+        project: ProjectIdentity,
+        #[allow(
+            dead_code,
+            reason = "preserved as the typed process-wait failure source"
+        )]
+        source: std::io::Error,
+    },
+    Status {
+        project: ProjectIdentity,
+        #[allow(dead_code, reason = "preserved as typed readiness failure evidence")]
+        reason: String,
+    },
+    #[allow(dead_code, reason = "retained direct restart-verification contract")]
+    ToolMismatch {
+        project: ProjectIdentity,
+        expected: BTreeSet<String>,
+        actual: BTreeSet<String>,
+    },
+    Cancelled {
+        project: ProjectIdentity,
+        operation: String,
+    },
+}
+
+impl std::fmt::Display for WorkspaceDaemonClientError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let project = match self {
+            Self::Connect { project, .. }
+            | Self::Protocol { project, .. }
+            | Self::ProcessStart { project, .. }
+            | Self::Wait { project, .. }
+            | Self::Status { project, .. }
+            | Self::ToolMismatch { project, .. }
+            | Self::Cancelled { project, .. } => project,
+        };
+        write!(
+            formatter,
+            "workspace daemon operation failed for project {} ({})",
+            project.id.as_str(),
+            project.name
+        )?;
+        match self {
+            Self::Connect { .. } => formatter.write_str(" during connect"),
+            Self::Protocol { operation, .. } | Self::Cancelled { operation, .. } => {
+                write!(formatter, " during {operation}")
+            }
+            Self::ProcessStart { .. } => formatter.write_str(" during process start"),
+            Self::Wait { .. } => formatter.write_str(" during wait"),
+            Self::Status { .. } => formatter.write_str(" during status"),
+            Self::ToolMismatch {
+                expected, actual, ..
+            } => write!(
+                formatter,
+                ": expected {} tools {:?}, observed {} tools {:?}",
+                expected.len(),
+                expected,
+                actual.len(),
+                actual
+            ),
+        }
+    }
+}
+
+impl std::fmt::Debug for WorkspaceDaemonClientError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, formatter)
+    }
+}
+
+impl std::error::Error for WorkspaceDaemonClientError {}
+
+impl Drop for DaemonProcess {
+    fn drop(&mut self) {
+        self.terminate_and_reap();
+    }
+}
+
+impl DaemonProcess {
+    fn new(child: std::process::Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn child_mut(&mut self) -> &mut std::process::Child {
+        self.child.as_mut().expect("daemon process remains owned")
+    }
+
+    pub(crate) fn terminate_and_reap(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if child.try_wait().ok().flatten().is_none() {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+    }
+
+    pub(crate) fn verified_handoff(mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+    }
+}
+
+impl WorkspaceDaemonClient {
+    pub(crate) fn new(workspace_root: PathBuf, extensions_dir: Option<PathBuf>) -> Self {
+        Self {
+            workspace_root,
+            extensions_dir,
+        }
+    }
+
+    pub(crate) async fn status(&self) -> Result<StatusSnapshot, WorkspaceDaemonClientError> {
+        match self
+            .send_control_request(ControlRequest::Status, "status")
+            .await?
+        {
+            ControlResponse::Status(status) => Ok(status),
+            ControlResponse::Ok | ControlResponse::Unsupported => {
+                Err(WorkspaceDaemonClientError::Status {
+                    project: self.project_identity(),
+                    reason: "status response was unavailable".to_owned(),
+                })
+            }
+        }
+    }
+
+    pub(crate) async fn shutdown(&self) -> Result<(), WorkspaceDaemonClientError> {
+        match self
+            .send_control_request(ControlRequest::Shutdown, "shutdown")
+            .await?
+        {
+            ControlResponse::Ok => Ok(()),
+            ControlResponse::Status(_) | ControlResponse::Unsupported => {
+                Err(WorkspaceDaemonClientError::Status {
+                    project: self.project_identity(),
+                    reason: "shutdown was not acknowledged".to_owned(),
+                })
+            }
+        }
+    }
+
+    pub(crate) async fn wait_for_predecessor_release(
+        &self,
+        cancellation: &dyn CancellationSignal,
+    ) -> Result<(), WorkspaceDaemonClientError> {
+        loop {
+            if cancellation.is_cancelled() {
+                return Err(WorkspaceDaemonClientError::Cancelled {
+                    project: self.project_identity(),
+                    operation: "restart_and_verify".to_owned(),
+                });
+            }
+            match probe_owner(&self.workspace_root) {
+                Ok(OwnerLiveness::Dead | OwnerLiveness::Absent) => return Ok(()),
+                Ok(OwnerLiveness::Live) => tokio::time::sleep(Duration::from_millis(25)).await,
+                Err(error) => {
+                    return Err(WorkspaceDaemonClientError::Wait {
+                        project: self.project_identity(),
+                        source: std::io::Error::other(error),
+                    });
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn spawn(&self) -> Result<DaemonProcess, WorkspaceDaemonClientError> {
+        spawn_daemon(&self.workspace_root, self.extensions_dir.as_deref())
+            .map(DaemonProcess::new)
+            .map_err(|source| WorkspaceDaemonClientError::ProcessStart {
+                project: self.project_identity(),
+                source,
+            })
+    }
+
+    pub(crate) async fn wait_ready(
+        &self,
+        process: &mut DaemonProcess,
+        cancellation: &dyn CancellationSignal,
+    ) -> Result<StatusSnapshot, WorkspaceDaemonClientError> {
+        self.wait_ready_after_generation(process, cancellation, None)
+            .await
+    }
+
+    async fn wait_ready_after_generation(
+        &self,
+        process: &mut DaemonProcess,
+        cancellation: &dyn CancellationSignal,
+        predecessor_generation: Option<u64>,
+    ) -> Result<StatusSnapshot, WorkspaceDaemonClientError> {
+        let deadline = config::load(&self.workspace_root)
+            .map_err(|_| WorkspaceDaemonClientError::Status {
+                project: self.project_identity(),
+                reason: "daemon configuration is invalid".to_owned(),
+            })?
+            .daemon
+            .connection_timeout()
+            .map(|timeout| tokio::time::Instant::now() + timeout);
+        loop {
+            if cancellation.is_cancelled() {
+                process.terminate_and_reap();
+                return Err(WorkspaceDaemonClientError::Cancelled {
+                    project: self.project_identity(),
+                    operation: "wait_ready".to_owned(),
+                });
+            }
+            if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+                process.terminate_and_reap();
+                return Err(WorkspaceDaemonClientError::Status {
+                    project: self.project_identity(),
+                    reason: "daemon readiness timed out".to_owned(),
+                });
+            }
+            match process.child_mut().try_wait() {
+                Ok(Some(_)) => {
+                    process.terminate_and_reap();
+                    return Err(WorkspaceDaemonClientError::Wait {
+                        project: self.project_identity(),
+                        source: std::io::Error::other(
+                            "daemon process exited before readiness was observed",
+                        ),
+                    });
+                }
+                Err(source) => {
+                    process.terminate_and_reap();
+                    return Err(WorkspaceDaemonClientError::Wait {
+                        project: self.project_identity(),
+                        source,
+                    });
+                }
+                Ok(None) => {}
+            }
+            let status = match await_with_cancellation(cancellation, self.status()).await {
+                Some(status) => status,
+                None => {
+                    process.terminate_and_reap();
+                    return Err(self.cancelled_wait_ready());
+                }
+            };
+            match status {
+                Ok(status)
+                    if status.lifecycle == DaemonLifecycle::Ready
+                        && status.workspace == CapabilityReadiness::Ready
+                        && predecessor_generation != Some(status.generation) =>
+                {
+                    return Ok(status);
+                }
+                Ok(status)
+                    if matches!(
+                        status.lifecycle,
+                        DaemonLifecycle::Failed { .. } | DaemonLifecycle::Stopping
+                    ) =>
+                {
+                    process.terminate_and_reap();
+                    return Err(WorkspaceDaemonClientError::Status {
+                        project: self.project_identity(),
+                        reason: "daemon cannot become ready".to_owned(),
+                    });
+                }
+                Ok(_) | Err(WorkspaceDaemonClientError::Connect { .. }) => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(error) => {
+                    process.terminate_and_reap();
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    #[allow(dead_code, reason = "retained direct restart-verification contract")]
+    pub(crate) async fn restart_and_verify(
+        &self,
+        expectation: &RestartExpectation,
+        cancellation: &dyn CancellationSignal,
+    ) -> Result<RestartEvidence, WorkspaceDaemonClientError> {
+        let operation = async {
+            if cancellation.is_cancelled() {
+                return Err(WorkspaceDaemonClientError::Cancelled {
+                    project: expectation.project.clone(),
+                    operation: "restart_and_verify".to_owned(),
+                });
+            }
+            let predecessor = await_with_cancellation(cancellation, self.status())
+                .await
+                .ok_or_else(|| self.cancelled_wait_ready())?
+                .map_err(|error| error.with_project(expectation.project.clone()))?;
+            await_with_cancellation(cancellation, self.shutdown())
+                .await
+                .ok_or_else(|| self.cancelled_wait_ready())?
+                .map_err(|error| error.with_project(expectation.project.clone()))?;
+            self.wait_for_predecessor_release(cancellation)
+                .await
+                .map_err(|error| error.with_project(expectation.project.clone()))?;
+            let mut process = self
+                .spawn()
+                .await
+                .map_err(|error| error.with_project(expectation.project.clone()))?;
+            let status = self
+                .wait_ready_after_generation(
+                    &mut process,
+                    cancellation,
+                    Some(predecessor.generation),
+                )
+                .await
+                .map_err(|error| error.with_project(expectation.project.clone()))?;
+            let (advertised_status, actual) = self
+                .advertised_tools_snapshot(&expectation.extension, cancellation)
+                .await
+                .map_err(|error| error.with_project(expectation.project.clone()))?;
+            if advertised_status.generation != status.generation {
+                return Err(WorkspaceDaemonClientError::Protocol {
+                    project: expectation.project.clone(),
+                    operation: "wait_ready".to_owned(),
+                });
+            }
+            if actual != expectation.tools {
+                return Err(WorkspaceDaemonClientError::ToolMismatch {
+                    project: expectation.project.clone(),
+                    expected: expectation.tools.clone(),
+                    actual,
+                });
+            }
+            let evidence = RestartEvidence {
+                generation: status.generation,
+                status,
+                launch_attempt: true,
+            };
+            process.verified_handoff();
+            Ok(evidence)
+        };
+        if let Some(deadline) = expectation.deadline {
+            tokio::time::timeout_at(deadline, operation)
+                .await
+                .map_err(|_| WorkspaceDaemonClientError::Status {
+                    project: expectation.project.clone(),
+                    reason: "restart verification timed out".to_owned(),
+                })?
+        } else {
+            operation.await
+        }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "standalone probe for callers without a restart signal"
+    )]
+    pub(crate) async fn advertised_tools(
+        &self,
+        extension: &ExtensionId,
+    ) -> Result<BTreeSet<String>, WorkspaceDaemonClientError> {
+        self.advertised_tools_snapshot(extension, &NeverCancelled)
+            .await
+            .map(|(_, tools)| tools)
+    }
+
+    pub(crate) async fn advertised_tools_snapshot(
+        &self,
+        extension: &ExtensionId,
+        cancellation: &dyn CancellationSignal,
+    ) -> Result<(StatusSnapshot, BTreeSet<String>), WorkspaceDaemonClientError> {
+        let before = await_with_cancellation(cancellation, self.status())
+            .await
+            .ok_or_else(|| self.cancelled_wait_ready())??;
+        let before_ownership = before
+            .published_by_extension
+            .as_ref()
+            .ok_or_else(|| self.protocol_error("wait_ready"))?;
+        let claimed = before_ownership
+            .get(extension.as_str())
+            .cloned()
+            .ok_or_else(|| self.protocol_error("wait_ready"))?;
+
+        let socket = socket_path(&self.workspace_root);
+        let mut stream = await_with_cancellation(cancellation, try_connect(&socket))
+            .await
+            .ok_or_else(|| self.cancelled_wait_ready())?
+            .map_err(|source| WorkspaceDaemonClientError::Connect {
+                project: self.project_identity(),
+                source,
+            })?
+            .ok_or_else(|| WorkspaceDaemonClientError::Connect {
+                project: self.project_identity(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    "workspace daemon is not running",
+                ),
+            })?;
+        await_with_cancellation(
+            cancellation,
+            stream.write_all(Handshake::new(ClientRole::Mcp).to_line().as_bytes()),
+        )
+        .await
+        .ok_or_else(|| self.cancelled_wait_ready())?
+        .map_err(|_| self.protocol_error("wait_ready"))?;
+        await_with_cancellation(cancellation, stream.flush())
+            .await
+            .ok_or_else(|| self.cancelled_wait_ready())?
+            .map_err(|_| self.protocol_error("wait_ready"))?;
+        let client = await_with_cancellation(
+            cancellation,
+            <() as ServiceExt<rmcp::RoleClient>>::serve((), stream),
+        )
+        .await
+        .ok_or_else(|| self.cancelled_wait_ready())?
+        .map_err(|_| self.protocol_error("wait_ready"))?;
+        let listed =
+            await_with_cancellation(cancellation, client.peer().list_tools(Default::default()))
+                .await;
+        let _ = client.cancel().await;
+        let listed = listed
+            .ok_or_else(|| self.cancelled_wait_ready())?
+            .map_err(|_| self.protocol_error("wait_ready"))?
+            .tools
+            .into_iter()
+            .map(|tool| tool.name.to_string())
+            .collect::<BTreeSet<_>>();
+        let after = await_with_cancellation(cancellation, self.status())
+            .await
+            .ok_or_else(|| self.cancelled_wait_ready())??;
+        if after.generation != before.generation
+            || after.published_by_extension != before.published_by_extension
+            || !claimed.is_subset(&listed)
+        {
+            return Err(self.protocol_error("wait_ready"));
+        }
+        Ok((after, claimed))
+    }
+
+    async fn send_control_request(
+        &self,
+        request: ControlRequest,
+        operation: &str,
+    ) -> Result<ControlResponse, WorkspaceDaemonClientError> {
+        let mut connection = try_connect(&socket_path(&self.workspace_root))
+            .await
+            .map_err(|source| WorkspaceDaemonClientError::Connect {
+                project: self.project_identity(),
+                source,
+            })?
+            .ok_or_else(|| WorkspaceDaemonClientError::Connect {
+                project: self.project_identity(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    "workspace daemon is not running",
+                ),
+            })?;
+        connection
+            .write_all(Handshake::new(ClientRole::Control).to_line().as_bytes())
+            .await
+            .map_err(|source| WorkspaceDaemonClientError::Connect {
+                project: self.project_identity(),
+                source,
+            })?;
+        let request =
+            serde_json::to_string(&request).map_err(|_| self.protocol_error(operation))?;
+        write_line(&mut connection, &request)
+            .await
+            .map_err(|source| WorkspaceDaemonClientError::Connect {
+                project: self.project_identity(),
+                source,
+            })?;
+        let response = read_line_capped(&mut connection, 1 << 20)
+            .await
+            .map_err(|source| {
+                if source.kind() == std::io::ErrorKind::InvalidData {
+                    self.protocol_error(operation)
+                } else {
+                    WorkspaceDaemonClientError::Connect {
+                        project: self.project_identity(),
+                        source,
+                    }
+                }
+            })?
+            .ok_or_else(|| WorkspaceDaemonClientError::Connect {
+                project: self.project_identity(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "workspace daemon closed the control connection",
+                ),
+            })?;
+        serde_json::from_str(&response).map_err(|_| self.protocol_error(operation))
+    }
+
+    fn protocol_error(&self, operation: &str) -> WorkspaceDaemonClientError {
+        WorkspaceDaemonClientError::Protocol {
+            project: self.project_identity(),
+            operation: operation.to_owned(),
+        }
+    }
+
+    fn cancelled_wait_ready(&self) -> WorkspaceDaemonClientError {
+        WorkspaceDaemonClientError::Cancelled {
+            project: self.project_identity(),
+            operation: "wait_ready".to_owned(),
+        }
+    }
+
+    fn project_identity(&self) -> ProjectIdentity {
+        let name = self
+            .workspace_root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or("workspace")
+            .to_owned();
+        ProjectIdentity {
+            id: ProjectId::new(name.clone()).expect("non-empty workspace identity"),
+            name,
+        }
+    }
+}
+
+impl WorkspaceDaemonClientError {
+    #[allow(dead_code, reason = "used by the direct restart-verification contract")]
+    fn with_project(self, project: ProjectIdentity) -> Self {
+        match self {
+            Self::Connect { source, .. } => Self::Connect { project, source },
+            Self::Protocol { operation, .. } => Self::Protocol { project, operation },
+            Self::ProcessStart { source, .. } => Self::ProcessStart { project, source },
+            Self::Wait { source, .. } => Self::Wait { project, source },
+            Self::Status { reason, .. } => Self::Status { project, reason },
+            Self::ToolMismatch {
+                expected, actual, ..
+            } => Self::ToolMismatch {
+                project,
+                expected,
+                actual,
+            },
+            Self::Cancelled { operation, .. } => Self::Cancelled { project, operation },
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum ExternalDaemonError {
@@ -355,6 +936,22 @@ async fn cancellation_tick() {
     tokio::time::sleep(Duration::from_millis(5)).await;
 }
 
+async fn await_with_cancellation<T>(
+    cancellation: &dyn CancellationSignal,
+    future: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::pin!(future);
+    loop {
+        if cancellation.is_cancelled() {
+            return None;
+        }
+        tokio::select! {
+            result = &mut future => return Some(result),
+            () = cancellation_tick() => {}
+        }
+    }
+}
+
 /// Override storage for the daemon executable path, used only in tests.
 /// Production code never sets this; `daemon_exe()` falls through to `current_exe()`.
 static TEST_DAEMON_EXE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
@@ -404,7 +1001,14 @@ pub fn register_test_daemon_exe(path: &std::path::Path) {
 ///    so the test binary can distinguish itself from the real `tower` binary.
 /// 2. `TOWER_TEST_BIN` env var — legacy test override via environment.
 /// 3. `current_exe()` — production path: the running binary IS `tower`.
-fn daemon_exe() -> std::io::Result<std::path::PathBuf> {
+fn daemon_exe(_workspace_root: &Path) -> std::io::Result<std::path::PathBuf> {
+    #[cfg(test)]
+    {
+        let workspace_override = _workspace_root.join(".tower/test-daemon-exe");
+        if let Ok(path) = std::fs::read_to_string(workspace_override) {
+            return Ok(PathBuf::from(path));
+        }
+    }
     if let Some(p) = TEST_DAEMON_EXE.get() {
         return Ok(p.clone());
     }
@@ -421,7 +1025,7 @@ fn spawn_daemon(
     workspace_root: &Path,
     extensions_dir: Option<&Path>,
 ) -> std::io::Result<std::process::Child> {
-    let exe = daemon_exe()?;
+    let exe = daemon_exe(workspace_root)?;
     let log_path = log_path(workspace_root);
     if let Some(parent) = log_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -506,9 +1110,10 @@ pub async fn connect_or_spawn_with_extensions_dir(
     .map_err(|error| match error {
         AvailabilityWaitError::Inner(source) => source,
         AvailabilityWaitError::Timeout => connection_timeout_error(),
-        AvailabilityWaitError::Cancelled => {
-            unreachable!("local connections have no cancellation signal")
-        }
+        AvailabilityWaitError::Cancelled => std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "local daemon connection was cancelled",
+        ),
     })
 }
 
@@ -1284,15 +1889,13 @@ mod external_query_tests {
             }
             // The total is 11 seconds; the final phase alone consumed only 3/5.
             // A per-phase reset would leave the future pending here.
-            let outcome = poll_once(call.as_mut()).await;
+            let outcome = poll_once(call.as_mut()).await.map(|result| {
+                assert_availability_timeout(result.unwrap_err());
+            });
             assert!(
                 outcome.is_ready(),
                 "shared 10-second budget reset at {final_stage} after advancing 11 seconds: {outcome:?}"
             );
-            let std::task::Poll::Ready(result) = outcome else {
-                unreachable!()
-            };
-            assert_availability_timeout(result.unwrap_err());
             fixture.join();
         }
     }
@@ -1566,5 +2169,974 @@ mod external_query_tests {
             Sha256::digest(&encoded),
             Sha256::digest(serde_json::to_vec(&expected).expect("expected serializes"))
         );
+    }
+}
+
+#[cfg(test)]
+mod watch_control_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::{UnixListener, UnixStream as StdUnixStream};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use serde_json::{Value, json};
+
+    use super::{
+        DaemonProcess, RestartExpectation, WorkspaceDaemonClient, WorkspaceDaemonClientError,
+    };
+    use crate::adapters::config::{ProjectId, ProjectIdentity};
+    use crate::adapters::daemon::socket::{WorkspaceDaemonOwner, socket_path};
+    use crate::adapters::daemon::wire::{ControlRequest, ControlResponse, StatusSnapshot};
+    use crate::adapters::daemon::{CapabilityReadiness, DaemonLifecycle};
+    use crate::domain::{CancellationSignal, ExtensionId, NeverCancelled};
+
+    #[derive(Clone, Copy)]
+    enum FixtureResponse {
+        Valid,
+        Unsupported,
+        Malformed,
+    }
+
+    struct FixtureState {
+        status: StatusSnapshot,
+        status_response: FixtureResponse,
+        tools_response: FixtureResponse,
+        tools: BTreeSet<String>,
+        advance_generation_on_status: bool,
+        replacement_generation_after_statuses: Option<usize>,
+        pending_replacement_statuses: Option<usize>,
+        workspace_ready_after_statuses: Option<usize>,
+        published_by_extension_on_second_status: Option<BTreeMap<String, BTreeSet<String>>>,
+        status_reads: usize,
+    }
+
+    struct WatchDaemonFixture {
+        _workspace: tempfile::TempDir,
+        workspace_root: PathBuf,
+        stop: Arc<AtomicBool>,
+        events: Arc<Mutex<Vec<String>>>,
+        worker: Option<thread::JoinHandle<()>>,
+    }
+
+    impl WatchDaemonFixture {
+        fn start(state: FixtureState) -> Self {
+            let workspace = tempfile::tempdir().expect("create daemon fixture workspace");
+            let workspace_root = workspace.path().join("watch-fixture");
+            std::fs::create_dir_all(workspace_root.join(".tower"))
+                .expect("create daemon fixture directory");
+            let daemon = workspace_root.join("fixture-daemon.sh");
+            std::fs::write(
+                &daemon,
+                format!(
+                    "#!/bin/sh\necho $$ > '{}'\nsleep 30\n",
+                    workspace_root.join(".tower/fixture-daemon-pid").display()
+                ),
+            )
+            .expect("write daemon process fixture");
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut permissions = std::fs::metadata(&daemon)
+                .expect("read daemon process fixture permissions")
+                .permissions();
+            permissions.set_mode(0o700);
+            std::fs::set_permissions(&daemon, permissions)
+                .expect("make daemon process fixture executable");
+            std::fs::write(
+                workspace_root.join(".tower/test-daemon-exe"),
+                daemon.as_os_str().as_encoded_bytes(),
+            )
+            .expect("select workspace daemon fixture executable");
+            let listener = UnixListener::bind(socket_path(&workspace_root))
+                .expect("bind daemon fixture socket");
+            listener
+                .set_nonblocking(true)
+                .expect("make daemon fixture listener nonblocking");
+            let stop = Arc::new(AtomicBool::new(false));
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let worker_stop = Arc::clone(&stop);
+            let worker_events = Arc::clone(&events);
+            let worker = thread::spawn(move || {
+                let state = Mutex::new(state);
+                while !worker_stop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            handle_connection(stream, &state, &worker_events);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(error) => panic!("accept daemon fixture connection: {error}"),
+                    }
+                }
+            });
+            Self {
+                _workspace: workspace,
+                workspace_root,
+                stop,
+                events,
+                worker: Some(worker),
+            }
+        }
+
+        fn valid() -> Self {
+            Self::start(FixtureState {
+                status: status_snapshot(),
+                status_response: FixtureResponse::Valid,
+                tools_response: FixtureResponse::Valid,
+                tools: BTreeSet::from([
+                    "tower_status".to_owned(),
+                    "tower_ast_outline".to_owned(),
+                    "tower_ast_extra".to_owned(),
+                    "tower_foreign_ping".to_owned(),
+                    "tower_collision".to_owned(),
+                ]),
+                advance_generation_on_status: false,
+                replacement_generation_after_statuses: Some(1),
+                pending_replacement_statuses: None,
+                workspace_ready_after_statuses: None,
+                published_by_extension_on_second_status: None,
+                status_reads: 0,
+            })
+        }
+
+        fn path(&self) -> &Path {
+            &self.workspace_root
+        }
+
+        fn events(&self) -> Vec<String> {
+            self.events.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for WatchDaemonFixture {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let _ = StdUnixStream::connect(socket_path(&self.workspace_root));
+            if let Some(worker) = self.worker.take() {
+                worker.join().expect("daemon fixture worker exits cleanly");
+            }
+            if let Ok(pid) =
+                std::fs::read_to_string(self.workspace_root.join(".tower/fixture-daemon-pid"))
+            {
+                let _ = Command::new("kill").args(["-KILL", pid.trim()]).status();
+            }
+        }
+    }
+
+    fn handle_connection(
+        stream: StdUnixStream,
+        state: &Mutex<FixtureState>,
+        events: &Mutex<Vec<String>>,
+    ) {
+        let mut reader = BufReader::new(stream.try_clone().expect("clone daemon fixture stream"));
+        let mut writer = stream;
+        let mut line = String::new();
+        if reader.read_line(&mut line).expect("read daemon handshake") == 0 {
+            return;
+        }
+        if line.contains("\"role\":\"control\"") {
+            handle_control(&mut reader, &mut writer, state, events);
+        } else if line.contains("\"role\":\"mcp\"") {
+            handle_mcp(&mut reader, &mut writer, state, events);
+        } else {
+            panic!("unexpected daemon handshake: {line}");
+        }
+    }
+
+    fn handle_control(
+        reader: &mut BufReader<StdUnixStream>,
+        writer: &mut StdUnixStream,
+        state: &Mutex<FixtureState>,
+        events: &Mutex<Vec<String>>,
+    ) {
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read control request");
+        let request: ControlRequest = serde_json::from_str(&line).expect("valid control request");
+        let mut state = state.lock().unwrap();
+        let (event, response) = match request {
+            ControlRequest::Status => {
+                events.lock().unwrap().push("status".to_owned());
+                if let Some(remaining) = state.pending_replacement_statuses {
+                    if remaining == 0 {
+                        state.status.generation += 1;
+                        state.pending_replacement_statuses = None;
+                    } else {
+                        state.pending_replacement_statuses = Some(remaining - 1);
+                    }
+                    events
+                        .lock()
+                        .unwrap()
+                        .push(format!("status_generation:{}", state.status.generation));
+                }
+                if let Some(remaining) = state.workspace_ready_after_statuses {
+                    if remaining == 0 {
+                        state.status.workspace = CapabilityReadiness::Ready;
+                        state.workspace_ready_after_statuses = None;
+                    } else {
+                        state.workspace_ready_after_statuses = Some(remaining - 1);
+                    }
+                }
+                if state.status_reads == 1
+                    && let Some(published_by_extension) =
+                        state.published_by_extension_on_second_status.take()
+                {
+                    state.status.published_by_extension = Some(published_by_extension);
+                }
+                state.status_reads += 1;
+                if state.advance_generation_on_status {
+                    state.status.generation += 1;
+                }
+                (
+                    "status",
+                    match state.status_response {
+                        FixtureResponse::Valid => {
+                            serde_json::to_string(&ControlResponse::Status(state.status.clone()))
+                                .unwrap()
+                        }
+                        FixtureResponse::Unsupported => {
+                            serde_json::to_string(&ControlResponse::Unsupported).unwrap()
+                        }
+                        FixtureResponse::Malformed => "not-json".to_owned(),
+                    },
+                )
+            }
+            ControlRequest::Shutdown => {
+                events.lock().unwrap().push("shutdown".to_owned());
+                state.pending_replacement_statuses = state.replacement_generation_after_statuses;
+                (
+                    "shutdown",
+                    match state.status_response {
+                        FixtureResponse::Valid => {
+                            serde_json::to_string(&ControlResponse::Ok).unwrap()
+                        }
+                        FixtureResponse::Unsupported => {
+                            serde_json::to_string(&ControlResponse::Unsupported).unwrap()
+                        }
+                        FixtureResponse::Malformed => "not-json".to_owned(),
+                    },
+                )
+            }
+        };
+        writeln!(writer, "{response}").unwrap_or_else(|error| panic!("write {event}: {error}"));
+        writer.flush().expect("flush control response");
+    }
+
+    fn handle_mcp(
+        reader: &mut BufReader<StdUnixStream>,
+        writer: &mut StdUnixStream,
+        state: &Mutex<FixtureState>,
+        events: &Mutex<Vec<String>>,
+    ) {
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => {
+                    events.lock().unwrap().push("mcp_released".to_owned());
+                    return;
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {
+                    events.lock().unwrap().push("mcp_released".to_owned());
+                    return;
+                }
+                Err(error) => panic!("read MCP request: {error}"),
+            }
+            let frame: Value = serde_json::from_str(&line).expect("valid MCP request");
+            let Some(method) = frame.get("method").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(id) = frame.get("id").cloned() else {
+                continue;
+            };
+            let response = match method {
+                "initialize" => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "watch-fixture", "version": "1"}
+                    }
+                }),
+                "tools/list" => {
+                    events.lock().unwrap().push("tools/list".to_owned());
+                    let state = state.lock().unwrap();
+                    match state.tools_response {
+                        FixtureResponse::Valid => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": state.tools.iter().map(|name| json!({
+                                    "name": name,
+                                    "description": "fixture tool",
+                                    "inputSchema": {"type": "object"}
+                                })).collect::<Vec<_>>()
+                            }
+                        }),
+                        FixtureResponse::Unsupported => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {"code": -32601, "message": "unsupported"}
+                        }),
+                        FixtureResponse::Malformed => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {"tools": "not-a-list"}
+                        }),
+                    }
+                }
+                _ => continue,
+            };
+            writeln!(writer, "{response}").expect("write MCP response");
+            writer.flush().expect("flush MCP response");
+        }
+    }
+
+    fn status_snapshot() -> StatusSnapshot {
+        StatusSnapshot {
+            uptime_secs: 9,
+            mcp_clients: 0,
+            indexed_files: 4,
+            extensions: vec!["ast".to_owned(), "foreign".to_owned(), "empty".to_owned()],
+            instrumentation: Default::default(),
+            generation: 41,
+            active_dispatches: 2,
+            published_by_extension: Some(BTreeMap::from([
+                (
+                    "ast".to_owned(),
+                    BTreeSet::from(["tower_ast_extra".to_owned(), "tower_ast_outline".to_owned()]),
+                ),
+                (
+                    "foreign".to_owned(),
+                    BTreeSet::from([
+                        "tower_collision".to_owned(),
+                        "tower_foreign_ping".to_owned(),
+                    ]),
+                ),
+                ("empty".to_owned(), BTreeSet::new()),
+            ])),
+            lifecycle: DaemonLifecycle::Ready,
+            workspace: CapabilityReadiness::Ready,
+            ast: CapabilityReadiness::Ready,
+            lsp: CapabilityReadiness::Unavailable,
+        }
+    }
+
+    fn project() -> ProjectIdentity {
+        ProjectIdentity {
+            id: ProjectId::new("watch-fixture".to_owned()).expect("valid project id"),
+            name: "Watch fixture".to_owned(),
+        }
+    }
+
+    struct Cancelled;
+
+    impl CancellationSignal for Cancelled {
+        fn is_cancelled(&self) -> bool {
+            true
+        }
+    }
+
+    struct ProcessCleanup(u32);
+
+    impl Drop for ProcessCleanup {
+        fn drop(&mut self) {
+            let _ = Command::new("kill")
+                .args(["-KILL", &self.0.to_string()])
+                .status();
+        }
+    }
+
+    fn process_is_alive(pid: u32) -> bool {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    fn stop_process(process: &mut DaemonProcess) {
+        process.terminate_and_reap();
+    }
+
+    fn assert_protocol(error: WorkspaceDaemonClientError, operation: &str) {
+        assert!(matches!(
+            error,
+            WorkspaceDaemonClientError::Protocol {
+                project: ref actual,
+                operation: ref actual_operation,
+            } if actual.id == project().id && actual_operation == operation
+        ));
+    }
+
+    #[tokio::test]
+    async fn workspace_daemon_client_status_reports_connection_protocol_and_status_failures() {
+        let fixture = WatchDaemonFixture::valid();
+        let status = WorkspaceDaemonClient::new(fixture.path().to_path_buf(), None)
+            .status()
+            .await
+            .expect("read selected workspace status");
+        assert_eq!(status.generation, 41);
+        assert_eq!(status.active_dispatches, 2);
+        assert_eq!(fixture.events(), ["status"]);
+
+        let absent = tempfile::tempdir().unwrap();
+        let error = WorkspaceDaemonClient::new(absent.path().to_path_buf(), None)
+            .status()
+            .await
+            .unwrap_err();
+        assert!(matches!(error, WorkspaceDaemonClientError::Connect { .. }));
+
+        let malformed = WatchDaemonFixture::start(FixtureState {
+            status_response: FixtureResponse::Malformed,
+            ..fixture_state()
+        });
+        let error = WorkspaceDaemonClient::new(malformed.path().to_path_buf(), None)
+            .status()
+            .await
+            .unwrap_err();
+        assert_protocol(error, "status");
+
+        let unsupported = WatchDaemonFixture::start(FixtureState {
+            status_response: FixtureResponse::Unsupported,
+            ..fixture_state()
+        });
+        let error = WorkspaceDaemonClient::new(unsupported.path().to_path_buf(), None)
+            .status()
+            .await
+            .unwrap_err();
+        assert!(matches!(error, WorkspaceDaemonClientError::Status { .. }));
+
+        let sensitive_errors = [
+            WorkspaceDaemonClientError::Connect {
+                project: project(),
+                source: std::io::Error::other("RAW_CONNECT_DETAIL"),
+            },
+            WorkspaceDaemonClientError::ProcessStart {
+                project: project(),
+                source: std::io::Error::other("RAW_PROCESS_DETAIL"),
+            },
+            WorkspaceDaemonClientError::Wait {
+                project: project(),
+                source: std::io::Error::other("RAW_WAIT_DETAIL"),
+            },
+            WorkspaceDaemonClientError::Status {
+                project: project(),
+                reason: "RAW_STATUS_DETAIL".to_owned(),
+            },
+        ];
+        for error in sensitive_errors {
+            let rendered = format!("{error} {error:?}");
+            assert!(rendered.contains(project().id.as_str()));
+            assert!(!rendered.contains("RAW_"));
+        }
+        let mismatch = WorkspaceDaemonClientError::ToolMismatch {
+            project: project(),
+            expected: BTreeSet::from(["tower_expected".to_owned()]),
+            actual: BTreeSet::from(["tower_actual".to_owned()]),
+        };
+        let rendered = mismatch.to_string();
+        assert!(rendered.contains("expected 1 tools"));
+        assert!(rendered.contains("tower_expected"));
+        assert!(rendered.contains("actual"));
+    }
+
+    #[tokio::test]
+    async fn workspace_daemon_client_shutdown_preserves_control_failures() {
+        let fixture = WatchDaemonFixture::valid();
+        WorkspaceDaemonClient::new(fixture.path().to_path_buf(), None)
+            .shutdown()
+            .await
+            .expect("shutdown selected workspace daemon");
+        assert_eq!(fixture.events(), ["shutdown"]);
+
+        let absent = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            WorkspaceDaemonClient::new(absent.path().to_path_buf(), None)
+                .shutdown()
+                .await,
+            Err(WorkspaceDaemonClientError::Connect { .. })
+        ));
+
+        let malformed = WatchDaemonFixture::start(FixtureState {
+            status_response: FixtureResponse::Malformed,
+            ..fixture_state()
+        });
+        assert_protocol(
+            WorkspaceDaemonClient::new(malformed.path().to_path_buf(), None)
+                .shutdown()
+                .await
+                .unwrap_err(),
+            "shutdown",
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_daemon_client_spawn_reports_process_start_failures() {
+        let workspace = tempfile::tempdir().unwrap();
+        let extensions = tempfile::tempdir().unwrap();
+        let arguments = workspace.path().join("daemon-arguments");
+        let daemon = write_argument_capturing_daemon(&workspace, &arguments);
+        super::register_test_daemon_exe(&daemon);
+        let mut spawned = WorkspaceDaemonClient::new(
+            workspace.path().to_path_buf(),
+            Some(extensions.path().to_path_buf()),
+        )
+        .spawn()
+        .await
+        .expect("spawn selected workspace daemon process");
+        assert_ne!(spawned.child_mut().id(), 0);
+        let captured = wait_for_arguments(&arguments);
+        assert_eq!(
+            captured,
+            vec![
+                "daemon".to_owned(),
+                "--detach".to_owned(),
+                "--workspace-dir".to_owned(),
+                workspace.path().display().to_string(),
+                "--extensions-dir".to_owned(),
+                extensions.path().display().to_string(),
+            ]
+        );
+        stop_process(&mut spawned);
+
+        let invalid_root = workspace.path().join("not-a-directory");
+        std::fs::write(&invalid_root, "fixture").unwrap();
+        let result = WorkspaceDaemonClient::new(invalid_root, None).spawn().await;
+        assert!(matches!(
+            result,
+            Err(WorkspaceDaemonClientError::ProcessStart { .. })
+        ));
+
+        let child = Command::new("sh")
+            .args(["-c", "sleep 30"])
+            .spawn()
+            .expect("spawn owned child fixture");
+        let pid = child.id();
+        let cleanup = ProcessCleanup(pid);
+        drop(DaemonProcess::new(child));
+        for _ in 0..50 {
+            if !process_is_alive(pid) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            !process_is_alive(pid),
+            "dropping ownership must reap the child"
+        );
+        std::mem::forget(cleanup);
+    }
+
+    #[tokio::test]
+    async fn workspace_daemon_client_wait_reports_wait_status_and_cancellation_failures() {
+        let fixture = WatchDaemonFixture::valid();
+        let mut live = short_lived_process();
+        let status = WorkspaceDaemonClient::new(fixture.path().to_path_buf(), None)
+            .wait_ready(&mut live, &NeverCancelled)
+            .await
+            .expect("observe ready selected daemon");
+        assert_eq!(status.generation, 41);
+        stop_process(&mut live);
+
+        let preparing = WatchDaemonFixture::start(FixtureState {
+            status: StatusSnapshot {
+                workspace: CapabilityReadiness::Preparing {
+                    phase: crate::adapters::daemon::StartupPhase::OwnershipAcquired,
+                },
+                ..status_snapshot()
+            },
+            workspace_ready_after_statuses: Some(1),
+            ..fixture_state()
+        });
+        let mut live = short_lived_process();
+        let status = WorkspaceDaemonClient::new(preparing.path().to_path_buf(), None)
+            .wait_ready(&mut live, &NeverCancelled)
+            .await
+            .expect("wait for workspace readiness after daemon lifecycle readiness");
+        assert_eq!(status.workspace, CapabilityReadiness::Ready);
+        assert!(
+            preparing
+                .events()
+                .iter()
+                .filter(|event| event.as_str() == "status")
+                .count()
+                >= 2,
+            "workspace preparation must be sampled until it is ready"
+        );
+        stop_process(&mut live);
+
+        let workspace = tempfile::tempdir().unwrap();
+        let mut exited = DaemonProcess::new(Command::new("false").spawn().unwrap());
+        thread::sleep(Duration::from_millis(20));
+        assert!(matches!(
+            WorkspaceDaemonClient::new(workspace.path().to_path_buf(), None)
+                .wait_ready(&mut exited, &NeverCancelled)
+                .await,
+            Err(WorkspaceDaemonClientError::Wait { .. })
+        ));
+
+        let unsupported = WatchDaemonFixture::start(FixtureState {
+            status_response: FixtureResponse::Unsupported,
+            ..fixture_state()
+        });
+        let mut live = short_lived_process();
+        assert!(matches!(
+            WorkspaceDaemonClient::new(unsupported.path().to_path_buf(), None)
+                .wait_ready(&mut live, &NeverCancelled)
+                .await,
+            Err(WorkspaceDaemonClientError::Status { .. })
+        ));
+        stop_process(&mut live);
+
+        let malformed = WatchDaemonFixture::start(FixtureState {
+            status_response: FixtureResponse::Malformed,
+            ..fixture_state()
+        });
+        let mut live = short_lived_process();
+        let malformed_result = tokio::time::timeout(
+            Duration::from_millis(250),
+            WorkspaceDaemonClient::new(malformed.path().to_path_buf(), None)
+                .wait_ready(&mut live, &NeverCancelled),
+        )
+        .await
+        .expect("malformed status must fail without readiness retries");
+        assert_protocol(malformed_result.unwrap_err(), "status");
+        stop_process(&mut live);
+
+        let mut live = short_lived_process();
+        assert!(matches!(
+            WorkspaceDaemonClient::new(fixture.path().to_path_buf(), None)
+                .wait_ready(&mut live, &Cancelled)
+                .await,
+            Err(WorkspaceDaemonClientError::Cancelled { .. })
+        ));
+        stop_process(&mut live);
+    }
+
+    #[tokio::test]
+    async fn restart_waits_for_predecessor_ownership_release() {
+        let workspace = tempfile::tempdir().expect("create owned daemon workspace");
+        let owner = WorkspaceDaemonOwner::acquire(workspace.path())
+            .expect("acquire predecessor daemon ownership");
+        let client = WorkspaceDaemonClient::new(workspace.path().to_path_buf(), None);
+
+        let release = client.wait_for_predecessor_release(&NeverCancelled);
+        tokio::pin!(release);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), release.as_mut())
+                .await
+                .is_err(),
+            "restart must not spawn while predecessor ownership remains live"
+        );
+        drop(owner);
+        tokio::time::timeout(Duration::from_secs(1), release.as_mut())
+            .await
+            .expect("ownership release is observed")
+            .expect("released predecessor permits restart");
+
+        let owner = WorkspaceDaemonOwner::acquire(workspace.path())
+            .expect("reacquire predecessor daemon ownership");
+        let error = client
+            .wait_for_predecessor_release(&Cancelled)
+            .await
+            .expect_err("cancellation interrupts ownership wait");
+        assert!(matches!(
+            error,
+            WorkspaceDaemonClientError::Cancelled { operation, .. }
+                if operation == "restart_and_verify"
+        ));
+        drop(owner);
+    }
+
+    #[tokio::test]
+    async fn workspace_daemon_client_restart_verification_reports_tool_mismatch() {
+        let fixture = WatchDaemonFixture::valid();
+        let client = WorkspaceDaemonClient::new(fixture.path().to_path_buf(), None);
+        let advertised = client
+            .advertised_tools(&ExtensionId::new("ast"))
+            .await
+            .expect("read selected provider's advertised tools");
+        assert_eq!(
+            advertised,
+            BTreeSet::from(["tower_ast_extra".to_owned(), "tower_ast_outline".to_owned(),])
+        );
+        assert!(!advertised.contains("tower_status"));
+        assert!(!advertised.contains("tower_foreign_ping"));
+
+        let non_prefix = WatchDaemonFixture::start(FixtureState {
+            status: StatusSnapshot {
+                published_by_extension: Some(BTreeMap::from([
+                    (
+                        "ast".to_owned(),
+                        BTreeSet::from([
+                            "tower_ast_outline".to_owned(),
+                            "tower_collision".to_owned(),
+                        ]),
+                    ),
+                    (
+                        "foreign".to_owned(),
+                        BTreeSet::from(["tower_foreign_ping".to_owned()]),
+                    ),
+                    ("empty".to_owned(), BTreeSet::new()),
+                ])),
+                ..status_snapshot()
+            },
+            ..fixture_state()
+        });
+        assert_eq!(
+            WorkspaceDaemonClient::new(non_prefix.path().to_path_buf(), None)
+                .advertised_tools(&ExtensionId::new("ast"))
+                .await
+                .expect("ownership map, rather than a name prefix, selects tools"),
+            BTreeSet::from(["tower_ast_outline".to_owned(), "tower_collision".to_owned(),])
+        );
+
+        let empty = client
+            .advertised_tools(&ExtensionId::new("empty"))
+            .await
+            .expect("loaded provider with zero tools remains attributable");
+        assert!(empty.is_empty());
+
+        let absent_workspace = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            WorkspaceDaemonClient::new(absent_workspace.path().to_path_buf(), None)
+                .advertised_tools(&ExtensionId::new("ast"))
+                .await,
+            Err(WorkspaceDaemonClientError::Connect { .. })
+        ));
+
+        let malformed = WatchDaemonFixture::start(FixtureState {
+            tools_response: FixtureResponse::Malformed,
+            ..fixture_state()
+        });
+        assert_protocol(
+            WorkspaceDaemonClient::new(malformed.path().to_path_buf(), None)
+                .advertised_tools(&ExtensionId::new("ast"))
+                .await
+                .unwrap_err(),
+            "wait_ready",
+        );
+
+        let ownership_drift = WatchDaemonFixture::start(FixtureState {
+            published_by_extension_on_second_status: Some(BTreeMap::from([
+                (
+                    "ast".to_owned(),
+                    BTreeSet::from(["tower_ast_outline".to_owned()]),
+                ),
+                (
+                    "foreign".to_owned(),
+                    BTreeSet::from([
+                        "tower_ast_extra".to_owned(),
+                        "tower_collision".to_owned(),
+                        "tower_foreign_ping".to_owned(),
+                    ]),
+                ),
+                ("empty".to_owned(), BTreeSet::new()),
+            ])),
+            ..fixture_state()
+        });
+        assert_protocol(
+            WorkspaceDaemonClient::new(ownership_drift.path().to_path_buf(), None)
+                .advertised_tools(&ExtensionId::new("ast"))
+                .await
+                .unwrap_err(),
+            "wait_ready",
+        );
+
+        let missing_provider = WatchDaemonFixture::start(FixtureState {
+            status: StatusSnapshot {
+                published_by_extension: Some(BTreeMap::new()),
+                ..status_snapshot()
+            },
+            ..fixture_state()
+        });
+        assert_protocol(
+            WorkspaceDaemonClient::new(missing_provider.path().to_path_buf(), None)
+                .advertised_tools(&ExtensionId::new("ast"))
+                .await
+                .unwrap_err(),
+            "wait_ready",
+        );
+
+        let unstable = WatchDaemonFixture::start(FixtureState {
+            advance_generation_on_status: true,
+            ..fixture_state()
+        });
+        assert_protocol(
+            WorkspaceDaemonClient::new(unstable.path().to_path_buf(), None)
+                .advertised_tools(&ExtensionId::new("ast"))
+                .await
+                .unwrap_err(),
+            "wait_ready",
+        );
+
+        let missing_claim = WatchDaemonFixture::start(FixtureState {
+            tools: BTreeSet::from(["tower_ast_outline".to_owned()]),
+            ..fixture_state()
+        });
+        assert_protocol(
+            WorkspaceDaemonClient::new(missing_claim.path().to_path_buf(), None)
+                .advertised_tools(&ExtensionId::new("ast"))
+                .await
+                .unwrap_err(),
+            "wait_ready",
+        );
+
+        let success_expectation = RestartExpectation {
+            project: project(),
+            extension: ExtensionId::new("ast"),
+            tools: ["tower_ast_outline", "tower_ast_extra"]
+                .into_iter()
+                .rev()
+                .map(str::to_owned)
+                .collect(),
+            deadline: None,
+        };
+        let evidence = client
+            .restart_and_verify(&success_expectation, &NeverCancelled)
+            .await
+            .expect("restart verification accepts the exact tool set in either input order");
+        assert_eq!(evidence.status.generation, 42);
+        assert_eq!(evidence.generation, 42);
+        assert!(evidence.launch_attempt);
+        let launched_pid = wait_for_pid(&fixture.workspace_root.join(".tower/fixture-daemon-pid"));
+        let _launched_cleanup = ProcessCleanup(launched_pid);
+        assert!(
+            process_is_alive(launched_pid),
+            "verified handoff must not terminate the new daemon"
+        );
+
+        let expectation = RestartExpectation {
+            project: project(),
+            extension: ExtensionId::new("ast"),
+            tools: BTreeSet::from(["tower_ast_outline".to_owned()]),
+            deadline: None,
+        };
+        let error = match client
+            .restart_and_verify(&expectation, &NeverCancelled)
+            .await
+        {
+            Ok(_) => panic!("mismatched tool set must reject restart verification"),
+            Err(error) => error,
+        };
+        assert!(matches!(
+            error,
+            WorkspaceDaemonClientError::ToolMismatch {
+                expected,
+                actual,
+                ..
+            } if expected == expectation.tools
+                && actual == BTreeSet::from([
+                    "tower_ast_extra".to_owned(),
+                    "tower_ast_outline".to_owned(),
+                ])
+        ));
+
+        let events = fixture.events();
+        let restart_shutdown = events
+            .iter()
+            .position(|event| event == "shutdown")
+            .expect("restart shutdown was observed");
+        let predecessor_after_shutdown = events[restart_shutdown + 1..]
+            .iter()
+            .position(|event| event == "status_generation:41")
+            .expect("the acknowledged predecessor remained briefly reachable");
+        let replacement_after_shutdown = events[restart_shutdown + 1..]
+            .iter()
+            .position(|event| event == "status_generation:42")
+            .expect("replacement generation was sampled");
+        assert!(predecessor_after_shutdown < replacement_after_shutdown);
+        let tools = events
+            .iter()
+            .position(|event| event == "tools/list")
+            .expect("tools/list was observed");
+        let released = events
+            .iter()
+            .position(|event| event == "mcp_released")
+            .expect("MCP probe was released");
+        let trailing_status = events
+            .iter()
+            .rposition(|event| event == "status")
+            .expect("trailing status was observed");
+        assert!(tools < released && released < trailing_status);
+    }
+
+    fn fixture_state() -> FixtureState {
+        FixtureState {
+            status: status_snapshot(),
+            status_response: FixtureResponse::Valid,
+            tools_response: FixtureResponse::Valid,
+            tools: BTreeSet::from([
+                "tower_status".to_owned(),
+                "tower_ast_outline".to_owned(),
+                "tower_ast_extra".to_owned(),
+                "tower_foreign_ping".to_owned(),
+                "tower_collision".to_owned(),
+            ]),
+            advance_generation_on_status: false,
+            replacement_generation_after_statuses: Some(1),
+            pending_replacement_statuses: None,
+            workspace_ready_after_statuses: None,
+            published_by_extension_on_second_status: None,
+            status_reads: 0,
+        }
+    }
+
+    fn write_argument_capturing_daemon(workspace: &tempfile::TempDir, arguments: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let daemon = workspace.path().join("capture-daemon-arguments.sh");
+        std::fs::write(
+            &daemon,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nsleep 30\n",
+                arguments.display()
+            ),
+        )
+        .expect("write argument-capturing daemon");
+        let mut permissions = std::fs::metadata(&daemon)
+            .expect("read daemon permissions")
+            .permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&daemon, permissions).expect("make daemon executable");
+        daemon
+    }
+
+    fn wait_for_arguments(arguments: &Path) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            if let Ok(captured) = std::fs::read_to_string(arguments) {
+                return captured.lines().map(str::to_owned).collect();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "daemon did not record its arguments"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn wait_for_pid(path: &Path) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            if let Ok(pid) = std::fs::read_to_string(path) {
+                return pid.trim().parse().expect("daemon fixture pid is numeric");
+            }
+            assert!(Instant::now() < deadline, "daemon did not record its pid");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn short_lived_process() -> DaemonProcess {
+        DaemonProcess::new(
+            Command::new("sh")
+                .args(["-c", "sleep 2"])
+                .spawn()
+                .expect("spawn short-lived process fixture"),
+        )
     }
 }

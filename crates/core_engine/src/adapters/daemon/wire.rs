@@ -6,6 +6,8 @@
 //! the first newline.
 #![forbid(unsafe_code)]
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -232,6 +234,10 @@ pub struct StatusSnapshot {
     pub instrumentation: StartupInstrumentationSnapshot,
     #[serde(default)]
     pub generation: u64,
+    #[serde(default)]
+    pub active_dispatches: usize,
+    #[serde(default)]
+    pub published_by_extension: Option<BTreeMap<String, BTreeSet<String>>>,
     #[serde(default = "conservative_lifecycle")]
     pub lifecycle: DaemonLifecycle,
     #[serde(default = "conservative_preparing")]

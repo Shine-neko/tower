@@ -527,3 +527,9 @@
 {"ts":1797717489,"op":"assert","clause":"trigger('public_extension_contracts_use_shared_runner','',project)"}
 {"ts":1797717490,"op":"assert","clause":"rule('release_publish_only_verified_archives',pitfall,'Require every development and production release path to publish only artifacts that passed the extracted-archive extension verification gate.',high,'implement')"}
 {"ts":1797717490,"op":"assert","clause":"trigger('release_publish_only_verified_archives','',project)"}
+{"ts":1797955097,"op":"assert","clause":"rule('extension_watch_validate_before_promote',pitfall,'Always validate extension-watch manifests and build artifacts in isolated staging before atomically promoting an installation.',high,'implement')"}
+{"ts":1797955098,"op":"assert","clause":"trigger('extension_watch_validate_before_promote','',project)"}
+{"ts":1797955098,"op":"assert","clause":"rule('extension_watch_cancellation_is_terminal',pitfall,'Ensure extension-watch cancellation cleans up staged artifacts and prevents subsequent installation or daemon-recovery effects.',high,'implement')"}
+{"ts":1797955099,"op":"assert","clause":"trigger('extension_watch_cancellation_is_terminal','',project)"}
+{"ts":1797955099,"op":"assert","clause":"rule('daemon_status_dispatch_count_confidential',architecture,'Never expose request content when reporting active daemon dispatch counts in readiness or status snapshots.',high,'implement')"}
+{"ts":1797955100,"op":"assert","clause":"trigger('daemon_status_dispatch_count_confidential','',project)"}
