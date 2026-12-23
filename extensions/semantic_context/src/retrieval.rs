@@ -1,6 +1,6 @@
 use crate::{
-    EmbeddingVector, RankedHit, RelatedFile, SemanticDomainError, SemanticSearchRequest,
-    SemanticSnapshot, TaskContext,
+    EmbeddingVector, RankedHit, RelatedFile, SemanticChunk, SemanticDomainError,
+    SemanticSearchRequest, SemanticSnapshot, TaskContext, task_query::TaskIdentifiers,
 };
 use std::{
     cmp::Ordering,
@@ -46,7 +46,7 @@ where
             }
         });
         let final_score =
-            lexical_score.map_or(cosine_score, |lexical| 0.8 * cosine_score + 0.2 * lexical);
+            lexical_score.map_or(cosine_score, |lexical| blend(cosine_score, lexical));
         hits.push(RankedHit {
             chunk: indexed.chunk.clone(),
             rank: 0,
@@ -64,6 +64,81 @@ where
         hit.rank = index + 1;
     }
     check_active()?;
+    Ok(hits)
+}
+
+/// Rank the chunks for a task split into sub-queries, in one pass over the
+/// index: each chunk keeps its best cosine score over the sub-query vectors,
+/// so a chunk which answers one step of the task strongly is not diluted by
+/// the others, then the lexical rerank blends in how strongly the chunk
+/// matches the identifiers the task names. Only the hits kept after ranking
+/// and the `limit` cut are cloned, so peak memory does not grow with the
+/// number of sub-queries.
+pub fn fused_task_search(
+    snapshot: &SemanticSnapshot,
+    queries: &[EmbeddingVector],
+    request: &SemanticSearchRequest,
+    identifiers: &TaskIdentifiers,
+) -> Result<Vec<RankedHit>, SemanticDomainError> {
+    fused_task_search_with_check(snapshot, queries, request, identifiers, || Ok(()))
+}
+
+pub fn fused_task_search_with_check<E, F>(
+    snapshot: &SemanticSnapshot,
+    queries: &[EmbeddingVector],
+    request: &SemanticSearchRequest,
+    identifiers: &TaskIdentifiers,
+    mut check_active: F,
+) -> Result<Vec<RankedHit>, E>
+where
+    E: From<SemanticDomainError>,
+    F: FnMut() -> Result<(), E>,
+{
+    struct Scored<'a> {
+        chunk: &'a SemanticChunk,
+        cosine: f32,
+        lexical: f32,
+        score: f32,
+    }
+    let mut scored = Vec::new();
+    for indexed in &snapshot.chunks {
+        check_active()?;
+        if (!request.filters.paths.is_empty()
+            && !request.filters.paths.contains(&indexed.chunk.path))
+            || (!request.filters.languages.is_empty()
+                && !request.filters.languages.contains(&indexed.chunk.language))
+        {
+            continue;
+        }
+        let mut best: Option<f32> = None;
+        for query in queries {
+            let cosine = cosine(query, &indexed.embedding).map_err(E::from)?;
+            best = Some(best.map_or(cosine, |kept| kept.max(cosine)));
+        }
+        let Some(cosine) = best else { continue };
+        let lexical = identifiers.score(&indexed.chunk);
+        scored.push(Scored {
+            chunk: &indexed.chunk,
+            cosine,
+            lexical,
+            score: blend(cosine, lexical),
+        });
+    }
+    check_active()?;
+    scored.sort_by(|left, right| compare_scored(left.score, left.chunk, right.score, right.chunk));
+    check_active()?;
+    scored.truncate(request.limit);
+    let mut hits = Vec::with_capacity(scored.len());
+    for (index, entry) in scored.into_iter().enumerate() {
+        check_active()?;
+        hits.push(RankedHit {
+            chunk: entry.chunk.clone(),
+            rank: index + 1,
+            cosine_score: entry.cosine,
+            lexical_score: Some(entry.lexical),
+            final_score: entry.score,
+        });
+    }
     Ok(hits)
 }
 
@@ -202,6 +277,11 @@ fn cosine(left: &EmbeddingVector, right: &EmbeddingVector) -> Result<f32, Semant
     Ok(score)
 }
 
+/// The lexical rerank: cosine similarity weighted 0.8, lexical match 0.2.
+fn blend(cosine: f32, lexical: f32) -> f32 {
+    0.8 * cosine + 0.2 * lexical
+}
+
 fn tokens(value: &str) -> BTreeSet<String> {
     value
         .split(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
@@ -211,11 +291,24 @@ fn tokens(value: &str) -> BTreeSet<String> {
 }
 
 fn compare_hits(left: &RankedHit, right: &RankedHit) -> Ordering {
-    right
-        .final_score
-        .total_cmp(&left.final_score)
-        .then_with(|| left.chunk.path.cmp(&right.chunk.path))
-        .then_with(|| left.chunk.start_byte.cmp(&right.chunk.start_byte))
-        .then_with(|| left.chunk.end_byte.cmp(&right.chunk.end_byte))
-        .then_with(|| left.chunk.chunk_hash.cmp(&right.chunk.chunk_hash))
+    compare_scored(
+        left.final_score,
+        &left.chunk,
+        right.final_score,
+        &right.chunk,
+    )
+}
+
+fn compare_scored(
+    left_score: f32,
+    left: &SemanticChunk,
+    right_score: f32,
+    right: &SemanticChunk,
+) -> Ordering {
+    right_score
+        .total_cmp(&left_score)
+        .then_with(|| left.path.cmp(&right.path))
+        .then_with(|| left.start_byte.cmp(&right.start_byte))
+        .then_with(|| left.end_byte.cmp(&right.end_byte))
+        .then_with(|| left.chunk_hash.cmp(&right.chunk_hash))
 }
