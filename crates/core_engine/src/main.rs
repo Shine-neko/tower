@@ -422,12 +422,11 @@ struct InitOutcome {
 }
 
 enum InitOperationError {
-    AlreadyExists { path: PathBuf },
+    AlreadyExists,
     Failed { path: PathBuf, cause: String },
 }
 
 enum InitError {
-    IgnoreRefused { path: PathBuf },
     IgnoreWrite { path: PathBuf, cause: String },
     ConfigWrite { path: PathBuf, cause: String },
     InstructionSync(InstructionSyncError),
@@ -436,9 +435,6 @@ enum InitError {
 impl std::fmt::Display for InitError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::IgnoreRefused { path } => {
-                write!(formatter, "refusing to overwrite {}", path.display())
-            }
             Self::IgnoreWrite { path, cause } | Self::ConfigWrite { path, cause } => {
                 write!(formatter, "failed to write {}: {cause}", path.display())
             }
@@ -468,9 +464,7 @@ fn run_init_with_operations(
     if matches!(mode, InitMode::ScaffoldAndSync) {
         match operations.create_ignore(root) {
             Ok(path) => created_paths.push(path),
-            Err(InitOperationError::AlreadyExists { path }) => {
-                return Err(InitError::IgnoreRefused { path });
-            }
+            Err(InitOperationError::AlreadyExists) => {}
             Err(InitOperationError::Failed { path, cause }) => {
                 return Err(InitError::IgnoreWrite { path, cause });
             }
@@ -478,7 +472,7 @@ fn run_init_with_operations(
 
         match operations.create_config(root) {
             Ok(path) => created_paths.push(path),
-            Err(InitOperationError::AlreadyExists { .. }) => {}
+            Err(InitOperationError::AlreadyExists) => {}
             Err(InitOperationError::Failed { path, cause }) => {
                 return Err(InitError::ConfigWrite { path, cause });
             }
@@ -501,10 +495,27 @@ struct ProductionInitOperations {
 
 impl InitOperations for ProductionInitOperations {
     fn create_ignore(&mut self, root: &Path) -> Result<PathBuf, InitOperationError> {
-        let path = init_towerignore(root)
-            .map_err(|error| init_operation_error(root.join(".towerignore"), error))?;
-        self.completed_paths.push(path.clone());
-        Ok(path)
+        let path = root.join(".towerignore");
+        match init_towerignore(root) {
+            Ok(path) => {
+                self.completed_paths.push(path.clone());
+                Ok(path)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && path.is_file() => {
+                println!("note: {error}");
+                Err(InitOperationError::AlreadyExists)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(InitOperationError::Failed {
+                    cause: format!("{} exists but is not a regular file", path.display()),
+                    path,
+                })
+            }
+            Err(error) => Err(InitOperationError::Failed {
+                path,
+                cause: error.to_string(),
+            }),
+        }
     }
 
     fn create_config(&mut self, root: &Path) -> Result<PathBuf, InitOperationError> {
@@ -516,7 +527,7 @@ impl InitOperations for ProductionInitOperations {
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && path.exists() => {
                 println!("note: {error}");
-                Err(InitOperationError::AlreadyExists { path })
+                Err(InitOperationError::AlreadyExists)
             }
             Err(error) => Err(InitOperationError::Failed {
                 path,
@@ -548,17 +559,6 @@ fn instruction_entry_exists(path: &Path) -> Result<bool, InstructionSyncError> {
             path: path.to_path_buf(),
             source,
         }),
-    }
-}
-
-fn init_operation_error(path: PathBuf, error: std::io::Error) -> InitOperationError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        InitOperationError::AlreadyExists { path }
-    } else {
-        InitOperationError::Failed {
-            path,
-            cause: error.to_string(),
-        }
     }
 }
 
@@ -766,10 +766,12 @@ fn adjacent_debug_extension_binary() -> Option<PathBuf> {
 ///
 /// tower's file walker is authoritative and independent of git: it consults only
 /// `.towerignore` (never `.gitignore`). `tower init` writes a sensible default.
-/// It refuses to overwrite an existing `.towerignore` (returns an error; the
-/// caller exits non-zero) so user edits are never clobbered. The `config.toml`
-/// seed (default formatter tools) is best-effort: a pre-existing config is left
-/// untouched rather than failing the command.
+/// Neither an existing `.towerignore` nor an existing `config.toml` (default
+/// formatter tools) is ever overwritten: each is left untouched with a note, and
+/// the command still creates whichever file is missing and synchronizes the
+/// agent instructions.
+/// A `.towerignore` that exists but is not a regular file (a directory, for
+/// instance) is never read as ignore rules, so it stops the command instead.
 fn run_init(
     opts: &core_engine::adapters::cli::GlobalOpts,
     sync_instructions: bool,
@@ -1399,9 +1401,7 @@ mod tests {
         }
 
         let mut existing_config = FakeInitOperations::successful(root, SyncAction::Updated);
-        existing_config.config = Some(Err(InitOperationError::AlreadyExists {
-            path: root.join(".tower/config.toml"),
-        }));
+        existing_config.config = Some(Err(InitOperationError::AlreadyExists));
         let outcome = init_succeeds(run_init_with_operations(
             root,
             InitMode::ScaffoldAndSync,
@@ -1417,6 +1417,24 @@ mod tests {
         );
         assert_eq!(outcome.created_paths, [root.join(".towerignore")]);
         assert_eq!(outcome.sync.action, SyncAction::Updated);
+
+        let mut existing_ignore = FakeInitOperations::successful(root, SyncAction::Updated);
+        existing_ignore.ignore = Some(Err(InitOperationError::AlreadyExists));
+        let outcome = init_succeeds(run_init_with_operations(
+            root,
+            InitMode::ScaffoldAndSync,
+            &mut existing_ignore,
+        ));
+        assert_eq!(
+            existing_ignore.trace,
+            [
+                Operation::CreateIgnore,
+                Operation::CreateConfig,
+                Operation::SyncInstructions,
+            ]
+        );
+        assert_eq!(outcome.created_paths, [root.join(".tower/config.toml")]);
+        assert_eq!(outcome.sync.action, SyncAction::Updated);
     }
 
     #[test]
@@ -1425,21 +1443,6 @@ mod tests {
         let ignore_path = root.join(".towerignore");
         let config_path = root.join(".tower/config.toml");
         let selected_path = root.join("AGENTS.md");
-
-        let mut refused = FakeInitOperations::successful(root, SyncAction::Created);
-        refused.ignore = Some(Err(InitOperationError::AlreadyExists {
-            path: ignore_path.clone(),
-        }));
-        let error = init_fails(run_init_with_operations(
-            root,
-            InitMode::ScaffoldAndSync,
-            &mut refused,
-        ));
-        assert!(matches!(
-            error,
-            InitError::IgnoreRefused { path } if path == ignore_path
-        ));
-        assert_eq!(refused.trace, [Operation::CreateIgnore]);
 
         let mut ignore_failure = FakeInitOperations::successful(root, SyncAction::Created);
         ignore_failure.ignore = Some(Err(InitOperationError::Failed {

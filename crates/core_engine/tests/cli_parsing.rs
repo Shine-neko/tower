@@ -944,14 +944,9 @@ fn dependency_configuration_startup_diagnostic_redacts_path_and_os_error() {
 
 #[test]
 fn init_preserves_all_config_and_ignore_existence_combinations() {
-    let cases = [
-        (false, false, true),
-        (true, false, true),
-        (false, true, false),
-        (true, true, false),
-    ];
-
-    for (config_exists, ignore_exists, succeeds) in cases {
+    for (config_exists, ignore_exists) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
         let workspace = tempfile::tempdir().unwrap();
         let config_path = workspace.path().join(".tower/config.toml");
         let ignore_path = workspace.path().join(".towerignore");
@@ -964,93 +959,75 @@ fn init_preserves_all_config_and_ignore_existence_combinations() {
         }
         if ignore_exists {
             std::fs::write(&ignore_path, ignore_bytes).unwrap();
-            std::fs::write(
-                workspace.path().join("AGENTS.md"),
-                b"agents refusal sentinel\n",
-            )
-            .unwrap();
-            std::fs::write(
-                workspace.path().join("CLAUDE.md"),
-                b"claude refusal sentinel\n",
-            )
-            .unwrap();
         }
-        let instructions_before = instruction_inventory(workspace.path());
 
         let output = run_init(workspace.path());
-        assert_eq!(
-            output.status.success(),
-            succeeds,
-            "config_exists={config_exists}, ignore_exists={ignore_exists}, stderr={}",
-            String::from_utf8_lossy(&output.stderr)
-        );
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if succeeds {
-            assert!(stderr.is_empty(), "successful init stderr: {stderr}");
-            assert!(
-                stdout.contains("created"),
-                "successful init stdout: {stdout}"
-            );
-            if config_exists {
-                assert!(stdout.contains("note:"), "existing config stdout: {stdout}");
-            }
-        } else {
-            assert!(stdout.is_empty(), "refused init stdout: {stdout}");
-            assert!(
-                stderr.contains(".towerignore") && stderr.contains("refusing to overwrite"),
-                "refused init stderr: {stderr}"
-            );
-        }
+        assert!(
+            output.status.success(),
+            "config_exists={config_exists}, ignore_exists={ignore_exists}, stderr={stderr}"
+        );
+        assert!(stderr.is_empty(), "successful init stderr: {stderr}");
+        assert!(
+            stdout.contains("created"),
+            "successful init stdout: {stdout}"
+        );
 
         if config_exists {
-            assert_eq!(std::fs::read(&config_path).unwrap(), config_bytes);
-        } else if ignore_exists {
             assert!(
-                !config_path.exists(),
-                "ignore refusal must precede config creation"
+                stdout.contains(&format!("note: {} already exists", config_path.display())),
+                "existing config stdout: {stdout}"
             );
+            assert_eq!(std::fs::read(&config_path).unwrap(), config_bytes);
         } else {
             assert!(config_path.is_file());
         }
         if ignore_exists {
+            assert!(
+                stdout.contains(&format!("note: {} already exists", ignore_path.display())),
+                "existing ignore stdout: {stdout}"
+            );
             assert_eq!(std::fs::read(&ignore_path).unwrap(), ignore_bytes);
         } else {
             assert!(ignore_path.is_file());
         }
 
-        if succeeds {
-            let expected = format!("{}\n", expected_guidance_block(&native_tool_rows(), "\n"));
-            assert_eq!(
-                instruction_inventory(workspace.path()),
-                BTreeMap::from([("AGENTS.md".to_owned(), expected.into_bytes())])
-            );
-        } else {
-            assert_eq!(instruction_inventory(workspace.path()), instructions_before);
-        }
-
-        let expected = if !ignore_exists {
+        let expected = format!("{}\n", expected_guidance_block(&native_tool_rows(), "\n"));
+        assert_eq!(
+            instruction_inventory(workspace.path()),
+            BTreeMap::from([("AGENTS.md".to_owned(), expected.into_bytes())])
+        );
+        assert_eq!(
+            generated_files(workspace.path()),
             vec![
                 PathBuf::from(".tower/config.toml"),
                 PathBuf::from(".towerignore"),
                 PathBuf::from("AGENTS.md"),
             ]
-        } else if config_exists {
-            vec![
-                PathBuf::from(".tower/config.toml"),
-                PathBuf::from(".towerignore"),
-                PathBuf::from("AGENTS.md"),
-                PathBuf::from("CLAUDE.md"),
-            ]
-        } else {
-            vec![
-                PathBuf::from(".towerignore"),
-                PathBuf::from("AGENTS.md"),
-                PathBuf::from("CLAUDE.md"),
-            ]
-        };
-        assert_eq!(generated_files(workspace.path()), expected);
+        );
     }
+}
+
+#[test]
+fn init_refuses_a_towerignore_that_is_not_a_regular_file() {
+    let workspace = tempfile::tempdir().unwrap();
+    let ignore_path = workspace.path().join(".towerignore");
+    std::fs::create_dir(&ignore_path).unwrap();
+
+    let output = run_init(workspace.path());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "stdout={stdout}, stderr={stderr}");
+    assert!(stdout.is_empty(), "refused init stdout: {stdout}");
+    assert!(
+        stderr.contains(ignore_path.to_string_lossy().as_ref())
+            && stderr.contains("not a regular file"),
+        "refused init stderr: {stderr}"
+    );
+    assert!(ignore_path.is_dir());
+    assert!(!workspace.path().join(".tower/config.toml").exists());
+    assert!(instruction_inventory(workspace.path()).is_empty());
 }
 
 #[test]
