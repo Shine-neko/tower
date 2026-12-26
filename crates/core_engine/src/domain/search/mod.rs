@@ -2,7 +2,8 @@ use std::collections::BTreeSet;
 use std::num::{NonZeroU64, NonZeroUsize};
 
 use crate::domain::RelativePath;
-use crate::domain::token::tokenize;
+use crate::domain::index::{FileMatchKind, FileQuery, RankedFiles};
+use crate::domain::token::{query_words, tokenize};
 use crate::ports::inbound::Match;
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -342,6 +343,7 @@ pub struct ScopedFileResult {
     pub locator: SearchResultLocator,
     pub path: RelativePath,
     pub origin: SearchResultOrigin,
+    pub match_kind: FileMatchKind,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -355,7 +357,10 @@ pub struct ScopedTextMatch {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ScopedFileSearchResult {
+    /// Best hits first, cut to the requested limit.
     pub results: Vec<ScopedFileResult>,
+    /// Number of hits before the limit was applied.
+    pub total: usize,
     pub dependency_report: DependencyIndexReport,
 }
 
@@ -365,50 +370,115 @@ pub struct ScopedTextSearchResult {
     pub dependency_report: DependencyIndexReport,
 }
 
+/// Merge ranked workspace hits with dependency hits for the same `query`.
+///
+/// Both sets rank together: by match kind, then by how many query words a path
+/// shares, then workspace before dependency, then by locator (a dependency's
+/// root, then its path). A `limit` therefore keeps the best hits whatever their
+/// origin; `total` counts every hit before it.
+///
+/// `workspace` may already be cut to `limit` (as [`FileSearch`] does): the
+/// best `limit` hits overall are among the best `limit` of each origin.
+/// Dependency hits are ranked as borrowed keys and only the kept ones are
+/// materialized.
+///
+/// [`FileSearch`]: crate::domain::index::FileSearch
 pub fn compose_filename_results(
-    workspace_hits: Vec<RelativePath>,
+    workspace: RankedFiles,
     snapshot: &DependencyIndexSnapshot,
-    query: &str,
+    query: &FileQuery,
     scope: SearchScope,
+    limit: Option<NonZeroUsize>,
 ) -> ScopedFileSearchResult {
-    let mut results = Vec::new();
-    let mut seen = BTreeSet::new();
-    if !query.trim().is_empty() {
-        if scope.workspace {
-            for path in workspace_hits {
-                let locator = SearchResultLocator::Workspace(path.clone());
-                if seen.insert(locator.clone()) {
-                    results.push(ScopedFileResult {
-                        locator,
-                        path,
-                        origin: SearchResultOrigin::Workspace,
-                    });
-                }
+    // Sort key: (kind, more shared words first, `Origin::key`: workspace
+    // before dependency, then the locator's path).
+    enum Origin<'a> {
+        Workspace(RelativePath),
+        Dependency(&'a IndexedDependencyFile),
+    }
+    impl Origin<'_> {
+        fn key(&self) -> (u8, Option<&RelativePath>, Option<&DependencyPath>) {
+            match self {
+                Self::Workspace(path) => (0, Some(path), None),
+                Self::Dependency(file) => (1, None, Some(&file.path)),
             }
         }
+    }
+    let mut ranked: Vec<(FileMatchKind, core::cmp::Reverse<u32>, Origin<'_>)> = Vec::new();
+    let mut total = 0;
+    if !query.is_empty() {
+        if scope.workspace {
+            let mut seen = BTreeSet::new();
+            let mut duplicates = 0;
+            for hit in workspace.matches {
+                if seen.insert(hit.path.clone()) {
+                    ranked.push((
+                        hit.kind,
+                        core::cmp::Reverse(hit.shared_words),
+                        Origin::Workspace(hit.path),
+                    ));
+                } else {
+                    duplicates += 1;
+                }
+            }
+            total += workspace.total.saturating_sub(duplicates);
+        }
         if scope.dependencies {
-            let query_tokens = tokenize(query);
-            let mut files = snapshot.files.iter().collect::<Vec<_>>();
-            files.sort_by(|left, right| left.path.cmp(&right.path));
-            for file in files {
-                let file_tokens = tokenize(file.path.relative_path().as_str());
-                if query_tokens.iter().any(|token| file_tokens.contains(token)) {
-                    let locator = SearchResultLocator::Dependency(file.path.clone());
-                    if seen.insert(locator.clone()) {
-                        results.push(ScopedFileResult {
-                            locator,
-                            path: file.path.relative_path().clone(),
-                            origin: SearchResultOrigin::Dependency {
-                                root_id: file.path.root_id().clone(),
-                            },
-                        });
-                    }
+            let words = query.text_str().map(query_words).unwrap_or_default();
+            let mut seen = BTreeSet::new();
+            for file in &snapshot.files {
+                let relative = file.path.relative_path();
+                let shared = if words.is_empty() {
+                    0
+                } else {
+                    let file_tokens = tokenize(relative.as_str());
+                    words.iter().filter(|w| file_tokens.contains(w)).count()
+                };
+                let shared = u32::try_from(shared).unwrap_or(u32::MAX);
+                let kind = match query.classify(relative.as_str()) {
+                    Some(kind) => kind,
+                    None if shared > 0 => FileMatchKind::Fuzzy,
+                    None => continue,
+                };
+                if seen.insert(&file.path) {
+                    total += 1;
+                    ranked.push((kind, core::cmp::Reverse(shared), Origin::Dependency(file)));
                 }
             }
         }
     }
+    let compare = |left: &(FileMatchKind, core::cmp::Reverse<u32>, Origin<'_>),
+                   right: &(FileMatchKind, core::cmp::Reverse<u32>, Origin<'_>)| {
+        (left.0, left.1, left.2.key()).cmp(&(right.0, right.1, right.2.key()))
+    };
+    if let Some(limit) = limit
+        && limit.get() < ranked.len()
+    {
+        ranked.select_nth_unstable_by(limit.get() - 1, compare);
+        ranked.truncate(limit.get());
+    }
+    ranked.sort_unstable_by(compare);
     ScopedFileSearchResult {
-        results,
+        results: ranked
+            .into_iter()
+            .map(|(kind, _, origin)| match origin {
+                Origin::Workspace(path) => ScopedFileResult {
+                    locator: SearchResultLocator::Workspace(path.clone()),
+                    path,
+                    origin: SearchResultOrigin::Workspace,
+                    match_kind: kind,
+                },
+                Origin::Dependency(file) => ScopedFileResult {
+                    locator: SearchResultLocator::Dependency(file.path.clone()),
+                    path: file.path.relative_path().clone(),
+                    origin: SearchResultOrigin::Dependency {
+                        root_id: file.path.root_id().clone(),
+                    },
+                    match_kind: kind,
+                },
+            })
+            .collect(),
+        total,
         dependency_report: snapshot.report.clone(),
     }
 }

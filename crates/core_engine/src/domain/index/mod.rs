@@ -21,11 +21,12 @@
 //!  │ workspace: &ProjectWorkspace                          │
 //!  │                                                       │
 //!  │ find_file(query):                                     │
-//!  │   tokens = tokenize(query)          (spec 03a)        │
-//!  │   candidates = union of posting lists                 │
-//!  │   resolve FileId → RelativePath via workspace         │
-//!  │   rank: exact filename > prefix > substring           │
-//!  │   return Vec<RelativePath>          (EV3)             │
+//!  │   query = FileQuery::parse (text or compiled glob)    │
+//!  │   words = query_words(query) → shared-word counts     │
+//!  │   one pass over workspace paths: classify each path   │
+//!  │   rank: exact name > path suffix > prefix > substring │
+//!  │         > fuzzy (more shared words first)             │
+//!  │   return ranked paths, cut to `limit`     (EV3)       │
 //!  └──────────────────────────────────────────────────────┘
 //! ```
 //!
@@ -49,18 +50,13 @@
 //!
 //! # Ranking decision
 //!
-//! Three tiers (lower = better rank):
-//!
-//! - **0 — exact filename**: the query (case-insensitive) equals the file's
-//!   last path component.
-//! - **1 — filename prefix**: the filename starts with the query (case-
-//!   insensitive).
-//! - **2 — substring / token match**: anything else that appears in the
-//!   posting list.
-//!
-//! Within a tier, paths are sorted lexicographically for determinism (AC2).
+//! See [`file_query`] for the match kinds and their order, and
+//! [`search::FileSearch`] for how they combine with the token index. Within a
+//! kind, paths sharing more query words come first, then paths sort
+//! lexicographically for determinism (AC2).
 #![forbid(unsafe_code)]
 
+pub mod file_query;
 pub mod search;
 
 use std::collections::{HashMap, HashSet};
@@ -69,6 +65,7 @@ use std::sync::Arc;
 use super::file_id::FileId;
 use super::token::Token;
 
+pub use file_query::{FileMatch, FileMatchKind, FileQuery, InvalidFileQuery, RankedFiles};
 pub use search::FileSearch;
 
 // ── InvertedIndex ─────────────────────────────────────────────────────────────

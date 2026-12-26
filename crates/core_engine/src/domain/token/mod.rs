@@ -127,28 +127,9 @@ impl AsRef<str> for Token {
 /// ```
 #[must_use]
 pub fn tokenize(input: &str) -> Vec<Token> {
-    // Step 1: split on separator characters, keeping non-empty, non-whitespace
-    // segments. Whitespace characters are not separators per the spec, but a
-    // path segment that consists entirely of whitespace carries no information
-    // and must not produce tokens (spec UN1 / AC4).
-    let separator_parts: Vec<&str> = input
-        .split(is_separator)
-        .filter(|s| !s.trim().is_empty())
-        .collect();
-
-    if separator_parts.is_empty() {
+    let lowercased = lowercase_words(input);
+    if lowercased.is_empty() {
         return Vec::new();
-    }
-
-    // Step 2: split camelCase boundaries, then lowercase each piece.
-    let mut lowercased: Vec<String> = Vec::new();
-    for part in separator_parts {
-        for word in split_camel_case(part) {
-            let lc = word.to_lowercase();
-            if !lc.is_empty() {
-                lowercased.push(lc);
-            }
-        }
     }
 
     // Step 3: collect all strings for which we also emit prefix tokens.
@@ -181,7 +162,50 @@ pub fn tokenize(input: &str) -> Vec<Token> {
     raw.into_iter().map(Token::new).collect()
 }
 
+/// Split `input` into its lowercase words, without the prefix tokens that
+/// [`tokenize`] adds.
+///
+/// Used on the query side of a file-name search: the index already holds every
+/// prefix of every path word, so looking up the query's whole words keeps
+/// prefix recall (`"cli"` finds `client.rs`) without the noise of the query's
+/// own short prefixes (`"handler"` would otherwise also look up `"han"`).
+/// Deduplicated and sorted, like [`tokenize`].
+///
+/// # Examples
+///
+/// ```
+/// use core_engine::domain::token::{query_words, Token};
+///
+/// let words = query_words("RefsPushedHandler.php");
+/// let words: Vec<&str> = words.iter().map(Token::as_str).collect();
+/// assert_eq!(words, ["handler", "php", "pushed", "refs"]);
+/// ```
+#[must_use]
+pub fn query_words(input: &str) -> Vec<Token> {
+    let words: std::collections::BTreeSet<String> = lowercase_words(input).into_iter().collect();
+    words.into_iter().map(Token::new).collect()
+}
+
 // ── Helpers ──────────────────────────────────────────────────────────────────
+
+/// Steps 1 and 2 of the pipeline: separator split, camelCase split, lowercase.
+fn lowercase_words(input: &str) -> Vec<String> {
+    // Step 1: split on separator characters, keeping non-empty, non-whitespace
+    // segments. Whitespace characters are not separators per the spec, but a
+    // path segment that consists entirely of whitespace carries no information
+    // and must not produce tokens (spec UN1 / AC4).
+    // Step 2: split camelCase boundaries, then lowercase each piece.
+    let mut lowercased: Vec<String> = Vec::new();
+    for part in input.split(is_separator).filter(|s| !s.trim().is_empty()) {
+        for word in split_camel_case(part) {
+            let lc = word.to_lowercase();
+            if !lc.is_empty() {
+                lowercased.push(lc);
+            }
+        }
+    }
+    lowercased
+}
 
 /// Returns `true` for the four separator characters `/ _ - .`.
 #[inline]

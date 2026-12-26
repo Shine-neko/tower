@@ -330,6 +330,11 @@ impl ProjectWorkspace {
         Ok(())
     }
 
+    /// Iterate over every live file without allocating.
+    pub fn files(&self) -> impl Iterator<Item = &VirtualFile> + '_ {
+        self.slots.iter().filter_map(|s| s.occupant.as_ref())
+    }
+
     /// Return a snapshot of all live [`FileId`]s currently in the workspace.
     ///
     /// The snapshot is taken under a read of the internal slot vector so

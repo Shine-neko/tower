@@ -19,6 +19,7 @@ use extension_protocol::messages::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::domain::index::{FileQuery, RankedFiles};
 use crate::domain::refactor::{
     PathRenameError, PathRenamePlan, PathRenameRequest, PathRenameResult, SafeDeleteSnapshot,
 };
@@ -234,19 +235,40 @@ pub enum WorkspaceApplyEditsErrorCode {
 ///
 /// Object-safe by design: all methods take `&self` and return owned values.
 pub trait SearchUseCase {
+    /// [`SearchUseCase::find_file_ranked`] over the workspace, the configured
+    /// dependency roots, or both, ranked together and cut to `limit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] if the workspace state is inconsistent.
     fn find_file_scoped(
         &self,
-        query: &str,
+        query: &FileQuery,
         scope: SearchScope,
+        limit: Option<NonZeroUsize>,
     ) -> Result<ScopedFileSearchResult, DomainError>;
 
-    /// Find files whose path contains `query` (fuzzy or substring — algorithm
-    /// decided in spec 03b).
+    /// Find files matching `query`, best first (see [`FileQuery`] for the
+    /// ranking). A query with glob characters that does not compile is
+    /// searched as literal text.
     ///
     /// # Errors
     ///
     /// Returns [`DomainError`] if the workspace state is inconsistent.
     fn find_file(&self, query: &str) -> Result<Vec<RelativePath>, DomainError>;
+
+    /// Find files matching a parsed `query`, best first, each with its
+    /// [`crate::domain::index::FileMatchKind`]. `limit` cuts the list;
+    /// [`RankedFiles::total`] still counts every hit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] if the workspace state is inconsistent.
+    fn find_file_ranked(
+        &self,
+        query: &FileQuery,
+        limit: Option<NonZeroUsize>,
+    ) -> Result<RankedFiles, DomainError>;
 
     /// Return all text matches of `pattern` across indexed file content.
     ///

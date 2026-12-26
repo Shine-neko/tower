@@ -11,7 +11,7 @@
 //!
 //! ```text
 //! register_native_tools(registry, state):
-//!   tower_find_file       {query}              → SearchUseCase.find_file
+//!   tower_find_file       {query, limit?}      → SearchUseCase.find_file_ranked
 //!   tower_list_dir        {path,recursive}     → SearchUseCase.list_dir
 //!   tower_search_text     {pattern}            → SearchUseCase.search_text
 //!   tower_read_file       {path}               → FileSystemPort.read
@@ -82,7 +82,7 @@ use crate::adapters::fs::dependency_source::{DependencyScanError, FsDependencySo
 use crate::adapters::mcp::registry::ToolRegistry;
 use crate::adapters::mcp::types::{ToolDesc, ToolError};
 use crate::adapters::watcher::RenameCoordinator;
-use crate::domain::index::{FileSearch, InvertedIndex};
+use crate::domain::index::{FileQuery, FileSearch, InvertedIndex, RankedFiles};
 use crate::domain::mutation::{FileMutationService, compute_content_version};
 use crate::domain::refactor::{
     PathRenameError, PathRenamePlan, PathRenameRequest, PathRenameResult, PathRenameSemanticPolicy,
@@ -91,7 +91,7 @@ use crate::domain::refactor::{
 use crate::domain::search::{
     DependencyIndexIssueReason, DependencyIndexLimits, DependencyIndexReport,
     DependencyIndexSnapshot, DependencyLimitReason, DependencyPath, DependencyRootId,
-    SearchResultLocator, SearchResultOrigin, SearchScope,
+    SearchResultLocator, SearchResultOrigin, SearchScope, compose_filename_results,
 };
 use crate::domain::token::tokenize;
 use crate::domain::virtual_file::FileMetadata;
@@ -646,13 +646,24 @@ fn hex_value(value: u8) -> Option<u8> {
 fn tool_find_file_desc() -> ToolDesc {
     ToolDesc {
         name: "tower_find_file".to_owned(),
-        description: "Find files in the workspace whose path matches the query string.".to_owned(),
+        description: "Find files in the workspace whose path matches the query, best match first. \
+            A text query ranks exact file names (case-sensitive, then case-insensitive), then \
+            path suffixes, file-name prefixes, substrings and fuzzy word matches; a query with \
+            `*` or `?` is a glob and returns only matching paths. `match_kinds` gives each \
+            path's match kind and `total` the hit count before `limit`."
+            .to_owned(),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Substring or fuzzy query to match against file paths."
+                    "description": "File name, path suffix, substring or fuzzy text; or a glob when it contains `*` or `?` (`*` and `?` stay within one path segment, `**` crosses directories; a glob without `/` matches the file name anywhere)."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": FIND_FILE_MAX_LIMIT,
+                    "description": "Return at most this many results (best first). Omit for all matches."
                 },
                 "scope": search_scope_schema()
             },
@@ -949,22 +960,52 @@ fn tool_safe_delete_symbol_desc() -> ToolDesc {
 
 // ── Handler implementations ───────────────────────────────────────────────────
 
+/// Largest `limit` accepted by `tower_find_file`.
+const FIND_FILE_MAX_LIMIT: usize = 1000;
+
 fn call_find_file(state: &Arc<RwLock<EngineState>>, args: Value) -> Result<Value, ToolError> {
-    let query = require_str(&args, "query")?;
+    let raw_query = require_str(&args, "query")?;
     let scoped = optional_search_scope(&args)?;
+    let limit = optional_non_zero_usize(&args, "limit")?;
+    if let Some(limit) = limit
+        && limit.get() > FIND_FILE_MAX_LIMIT
+    {
+        return Err(ToolError::InvalidArgs(format!(
+            "field 'limit' must be at most {FIND_FILE_MAX_LIMIT}"
+        )));
+    }
+    let query = FileQuery::parse(raw_query)
+        .map_err(|err| ToolError::InvalidArgs(format!("field 'query': {err}")))?;
 
     let guard = state.read().map_err(lock_poisoned)?;
     let ws_arc = Arc::clone(&guard.workspace);
     let idx_arc = Arc::clone(&guard.index);
     let dependency_snapshot = guard.dependency_snapshot();
     drop(guard); // release outer read-lock before acquiring inner read-locks
-    let ws = ws_arc.read().map_err(lock_poisoned)?;
-    let idx = idx_arc.read().map_err(lock_poisoned)?;
-    let search = FileSearch::new(&idx, &ws).with_dependency_snapshot(&dependency_snapshot);
+
+    // Hold the workspace and index read-locks only while ranking workspace
+    // paths; dependency hits come from the owned snapshot.
+    let rank_workspace = || -> Result<RankedFiles, ToolError> {
+        let ws = ws_arc.read().map_err(lock_poisoned)?;
+        let idx = idx_arc.read().map_err(lock_poisoned)?;
+        FileSearch::new(&idx, &ws)
+            .find_file_ranked(&query, limit)
+            .map_err(domain_err_to_tool_error)
+    };
+
     if let Some(request) = scoped {
-        let result = search
-            .find_file_scoped(query, request.scope)
-            .map_err(domain_err_to_tool_error)?;
+        let workspace = if request.scope.workspace {
+            rank_workspace()?
+        } else {
+            RankedFiles::default()
+        };
+        let result = compose_filename_results(
+            workspace,
+            &dependency_snapshot,
+            &query,
+            request.scope,
+            limit,
+        );
         let results = result
             .results
             .iter()
@@ -972,16 +1013,15 @@ fn call_find_file(state: &Arc<RwLock<EngineState>>, args: Value) -> Result<Value
             .collect::<Vec<_>>();
         return Ok(json!({
             "results": results,
+            "total": result.total,
             "dependency_report": dependency_report_json(&result.dependency_report),
         }));
     }
-    let paths = search.find_file(query).map_err(domain_err_to_tool_error)?;
+    let ranked = rank_workspace()?;
 
-    let paths_json: Vec<Value> = paths
-        .iter()
-        .map(|p| Value::String(p.as_str().to_owned()))
-        .collect();
-    Ok(json!({ "paths": paths_json }))
+    let paths: Vec<&str> = ranked.matches.iter().map(|m| m.path.as_str()).collect();
+    let match_kinds: Vec<&str> = ranked.matches.iter().map(|m| m.kind.as_str()).collect();
+    Ok(json!({ "paths": paths, "match_kinds": match_kinds, "total": ranked.total }))
 }
 
 fn call_list_dir(state: &Arc<RwLock<EngineState>>, args: Value) -> Result<Value, ToolError> {
@@ -1486,6 +1526,7 @@ fn scoped_file_result_json(result: &crate::domain::search::ScopedFileResult) -> 
         "locator": canonical_search_locator(&result.locator),
         "path": result.path.as_str(),
         "origin": search_origin_name(&result.origin),
+        "match_kind": result.match_kind.as_str(),
     });
     if let SearchResultOrigin::Dependency { root_id } = &result.origin {
         value["root_id"] = Value::String(root_id.as_str().to_owned());
@@ -2354,8 +2395,8 @@ mod tests {
 
     use super::{
         DependencyScanError, DependencySnapshotSource, EXPECTED_NATIVE_TOOL_NAMES, EngineState,
-        LocatorParseError, NativeToolRegistry, canonical_search_locator, classify_search_locator,
-        optional_search_scope, tool_find_file_desc, tool_search_text_desc,
+        FIND_FILE_MAX_LIMIT, LocatorParseError, NativeToolRegistry, canonical_search_locator,
+        classify_search_locator, optional_search_scope, tool_find_file_desc, tool_search_text_desc,
         workspace_path_from_search_locator,
     };
     use crate::adapters::mcp::registry::ToolRegistry;
@@ -2993,8 +3034,8 @@ mod tests {
         assert_eq!(
             response["results"],
             json!([
-                {"locator": "src/client.rs", "path": "src/client.rs", "origin": "workspace"},
-                {"locator": "dependency://lib%20%231/src/a%20b.rs", "path": "src/a b.rs", "origin": "dependency", "root_id": "lib #1"}
+                {"locator": "src/client.rs", "path": "src/client.rs", "origin": "workspace", "match_kind": "substring"},
+                {"locator": "dependency://lib%20%231/src/a%20b.rs", "path": "src/a b.rs", "origin": "dependency", "root_id": "lib #1", "match_kind": "substring"}
             ])
         );
         assert_eq!(response["dependency_report"]["indexed_files"], 1);
@@ -3656,6 +3697,174 @@ mod tests {
             .unwrap();
         let paths = val["paths"].as_array().unwrap();
         assert!(paths.is_empty(), "no-match query must return empty paths");
+    }
+
+    // ── tower_find_file: ranking, globs, limit ───────────────────────────────
+
+    /// State with an exact-name target among files that only share its
+    /// extension or a word.
+    fn state_with_php_files() -> Arc<RwLock<EngineState>> {
+        let mut workspace = ProjectWorkspace::new();
+        let mut index = InvertedIndex::new();
+        for p in [
+            "bin/phpunit",
+            "config/bundles.php",
+            "src/MessageHandler/RefsPushedHandler.php",
+            "src/MessageHandler/IssueClosedHandler.php",
+        ] {
+            let id = workspace
+                .insert(RelativePath::new(p), FileMetadata::default())
+                .unwrap();
+            index.insert(id, &tokenize(p));
+        }
+        Arc::new(RwLock::new(EngineState::new(
+            workspace,
+            index,
+            Box::new(InMemoryStorage::new()),
+            Box::new(InMemoryFs::new()),
+        )))
+    }
+
+    fn find_file(args: Value) -> Result<Value, ToolError> {
+        make_registry(state_with_php_files()).call(
+            "tower_find_file",
+            args,
+            &crate::domain::NeverCancelled,
+        )
+    }
+
+    #[test]
+    fn find_file_schema_declares_an_optional_bounded_limit() {
+        let schema = tool_find_file_desc().input_schema;
+        assert_eq!(
+            schema["properties"]["limit"],
+            json!({
+                "type": "integer",
+                "minimum": 1,
+                "maximum": FIND_FILE_MAX_LIMIT,
+                "description": "Return at most this many results (best first). Omit for all matches."
+            })
+        );
+        assert_eq!(schema["required"], json!(["query"]));
+    }
+
+    #[test]
+    fn find_file_ranks_exact_name_first_and_reports_match_kinds() {
+        let val = find_file(json!({ "query": "RefsPushedHandler.php" })).unwrap();
+        assert_eq!(
+            val["paths"][0],
+            json!("src/MessageHandler/RefsPushedHandler.php")
+        );
+        assert_eq!(val["match_kinds"][0], json!("exact_name"));
+        let paths = val["paths"].as_array().unwrap();
+        assert_eq!(val["match_kinds"].as_array().unwrap().len(), paths.len());
+        assert_eq!(val["total"], json!(paths.len()));
+    }
+
+    #[test]
+    fn find_file_glob_returns_only_matching_paths() {
+        let val = find_file(json!({ "query": "**/RefsPushedHandler.php" })).unwrap();
+        assert_eq!(
+            val,
+            json!({
+                "paths": ["src/MessageHandler/RefsPushedHandler.php"],
+                "match_kinds": ["glob"],
+                "total": 1
+            })
+        );
+    }
+
+    #[test]
+    fn find_file_limit_cuts_results_but_keeps_the_total() {
+        let val = find_file(json!({ "query": "*.php", "limit": 1 })).unwrap();
+        assert_eq!(val["paths"].as_array().unwrap().len(), 1);
+        assert_eq!(val["total"], json!(3));
+
+        let scoped = find_file(json!({
+            "query": "*.php",
+            "limit": 2,
+            "scope": {"workspace": true, "dependencies": false}
+        }))
+        .unwrap();
+        assert_eq!(scoped["results"].as_array().unwrap().len(), 2);
+        assert_eq!(scoped["total"], json!(3));
+        assert_eq!(scoped["results"][0]["match_kind"], json!("glob"));
+    }
+
+    #[test]
+    fn scoped_find_file_limit_keeps_the_best_hit_across_workspace_and_dependencies() {
+        let mut workspace = ProjectWorkspace::new();
+        let mut index = InvertedIndex::new();
+        let id = workspace
+            .insert(RelativePath::new("src/Server.rs"), FileMetadata::default())
+            .unwrap();
+        index.insert(id, &tokenize("src/Server.rs"));
+        let state = Arc::new(RwLock::new(EngineState::new(
+            workspace,
+            index,
+            Box::new(InMemoryStorage::new()),
+            Box::new(InMemoryFs::new()),
+        )));
+        let root_id = DependencyRootId::new("lib".to_owned()).unwrap();
+        let snapshot = Arc::new(DependencyIndexSnapshot::new(
+            vec![IndexedDependencyFile::new(
+                DependencyPath::new(root_id, RelativePath::new("src/Client.rs")).unwrap(),
+                1,
+                "x".to_owned(),
+            )],
+            DependencyIndexReport {
+                indexed_files: 1,
+                indexed_bytes: 1,
+                skipped_files: 0,
+                truncated: false,
+                limit_reasons: Vec::new(),
+                issues: Vec::new(),
+            },
+        ));
+        state.write().unwrap().configure_dependency_index(
+            Arc::new(super::EmptyDependencySnapshotSource),
+            DependencyIndexLimits::new(10, 1024, 4096).unwrap(),
+            snapshot,
+        );
+
+        let val = make_registry(state)
+            .call(
+                "tower_find_file",
+                json!({
+                    "query": "Client.rs",
+                    "limit": 1,
+                    "scope": {"workspace": true, "dependencies": true}
+                }),
+                &crate::domain::NeverCancelled,
+            )
+            .unwrap();
+        assert_eq!(val["total"], json!(2));
+        assert_eq!(
+            val["results"],
+            json!([{
+                "locator": "dependency://lib/src/Client.rs",
+                "path": "src/Client.rs",
+                "origin": "dependency",
+                "root_id": "lib",
+                "match_kind": "exact_name"
+            }])
+        );
+    }
+
+    #[test]
+    fn find_file_rejects_out_of_range_limit_and_invalid_glob() {
+        for args in [
+            json!({ "query": "x", "limit": 0 }),
+            json!({ "query": "x", "limit": FIND_FILE_MAX_LIMIT + 1 }),
+            json!({ "query": "x", "limit": "ten" }),
+            json!({ "query": "src/[*.php" }),
+        ] {
+            let err = find_file(args.clone()).expect_err("must be rejected");
+            assert!(
+                matches!(err, ToolError::InvalidArgs(_)),
+                "{args} must be InvalidArgs; got {err:?}"
+            );
+        }
     }
 
     // ── AC3: tower_create_file then tower_find_file finds it ─────────────────
